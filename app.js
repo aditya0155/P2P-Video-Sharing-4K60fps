@@ -2310,7 +2310,7 @@ document.addEventListener('DOMContentLoaded', () => {
             && RTCRtpReceiver.getCapabilities;
         if (abrCanSwitch) {
             const ladderSource = renditionPathsItems.find((item) => item && item.name === 'live');
-            const sourceTracks = ladderSource && Array.isArray(ladderSource.tracks) ? ladderSource.tracks : [];
+            const sourceTracks = pathTrackNames(ladderSource);
             const sourceIsAv1 = sourceTracks.some((t) => typeof t === 'string' && t.toUpperCase() === 'AV1');
             const sourceIsH264 = sourceTracks.some((t) => typeof t === 'string' && t.toUpperCase() === 'H264');
             const sourceHasOpus = sourceTracks.some((t) => typeof t === 'string' && t.toUpperCase() === 'OPUS');
@@ -2407,11 +2407,7 @@ document.addEventListener('DOMContentLoaded', () => {
             && decodeDeficitRescueAllowed(now, connectionStartTime, lastRenditionSwitchAt)
             && !isConnecting && Array.isArray(renditionPathsItems)) {
             const rescueSource = renditionPathsItems.find((item) => item && item.name === 'live');
-            const rescueTracks = rescueSource && Array.isArray(rescueSource.tracks)
-                ? rescueSource.tracks : [];
-            const rescueUpper = rescueTracks
-                .filter((t) => typeof t === 'string')
-                .map((t) => t.toUpperCase());
+            const rescueUpper = pathTrackNames(rescueSource);
             const rescueIsH264 = rescueUpper.includes('H264');
             const rescueHasOpus = rescueUpper.includes('OPUS');
             // Every non-video track MediaMTX reports is audio ('Opus',
@@ -2456,7 +2452,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (decodeLagSec >= 8 && now - lastRenditionSwitchAt > 60000 && !isConnecting
             && Array.isArray(renditionPathsItems)) {
             const dpSource = renditionPathsItems.find((item) => item && item.name === 'live');
-            const dpTracks = dpSource && Array.isArray(dpSource.tracks) ? dpSource.tracks : [];
+            const dpTracks = pathTrackNames(dpSource);
             const dpSourceIsAv1 = dpTracks.some((t) => typeof t === 'string' && t.toUpperCase() === 'AV1');
             let hwPath = null;
             // An AV1 source can put an AV1-capable viewer on `live-av1` too:
@@ -4200,15 +4196,27 @@ document.addEventListener('DOMContentLoaded', () => {
     //
     // Returns a path name, or null when the source is up but no compatible
     // rendition exists yet (codec_bridge.js is still starting).
+    function pathTrackNames(item) {
+        if (!item) return [];
+        const raw = [];
+        for (const field of [item.tracks, item.tracks2]) {
+            if (Array.isArray(field)) raw.push(...field);
+            else if (field && typeof field === 'object') raw.push(...Object.values(field));
+        }
+        return raw.map((track) => {
+            if (typeof track === 'string') return track;
+            if (!track || typeof track !== 'object') return '';
+            return track.codec || track.codecName || track.name || '';
+        }).filter((name) => typeof name === 'string' && name.trim())
+            .map((name) => name.trim().toUpperCase());
+    }
+
     function chooseStreamPath(items, av1Capable, av1Smooth = true, preference = 'auto',
         h265Capable = true, h264Rescue = false) {
         if (!Array.isArray(items)) return null;
         const source = items.find((item) => item && item.name === 'live');
         if (!source || !(source.ready === true || source.online === true)) return null;
-        const tracks = Array.isArray(source.tracks) ? source.tracks : [];
-        const upperTracks = tracks
-            .filter((t) => typeof t === 'string')
-            .map((t) => t.toUpperCase());
+        const upperTracks = pathTrackNames(source);
         const sourceIsAv1 = upperTracks.includes('AV1');
         const sourceIsH264 = upperTracks.includes('H264');
         const hasOpusAudio = upperTracks.includes('OPUS');

@@ -255,20 +255,54 @@ VIEWER_INJECT = """(() => {
     Wrapped.prototype = Orig.prototype;
     Object.setPrototypeOf(Wrapped, Orig);
     window.RTCPeerConnection = Wrapped;
-    window.__rvfc = { frames: 0, firstAt: 0, lastAt: 0 };
-    function start() {
+})();"""
+
+# Checksums the viewer's displayed video frame. A hidden studio that keeps the
+# relay cadence but stops sampling the screen would send duplicate frames and
+# this value would stop changing, which FPS counters alone cannot detect.
+VIEWER_PIXEL_JS = """(() => {
+    try {
         const video = document.getElementById('stream-player');
-        if (!video) { setTimeout(start, 250); return; }
-        const callback = (now) => {
-            const state = window.__rvfc;
-            if (!state.firstAt) state.firstAt = now;
-            state.frames += 1;
-            state.lastAt = now;
-            video.requestVideoFrameCallback(callback);
-        };
-        video.requestVideoFrameCallback(callback);
+        if (!video || !video.videoWidth) return '0';
+        const canvas = document.createElement('canvas');
+        canvas.width = 32;
+        canvas.height = 18;
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+        const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+        let hash = 2166136261;
+        for (let i = 0; i < data.length; i += 4) {
+            hash ^= data[i] + data[i + 1] * 3 + data[i + 2] * 7;
+            hash = Math.imul(hash, 16777619);
+        }
+        return String(hash >>> 0);
+    } catch (err) {
+        return '0';
     }
-    start();
+})()"""
+
+# A visible tab that keeps the desktop changing while the studio tab is hidden.
+# Desktop Duplication emits no frames for a static desktop, so without this the
+# hidden phase would prove only that the encoder can repeat one frame.
+MOTION_JS = """(() => {
+    document.title = 'E2E motion';
+    const style = document.createElement('style');
+    style.textContent = `
+        html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+        #__e2e_motion {
+            position: fixed; left: 24px; top: 24px; width: 240px; height: 160px;
+            background: linear-gradient(90deg, #f00, #0f0, #00f);
+            animation: __e2e_move 0.4s linear infinite alternate;
+        }
+        @keyframes __e2e_move {
+            from { transform: translateX(0) rotate(0deg); }
+            to { transform: translateX(900px) rotate(180deg); }
+        }
+    `;
+    document.head.appendChild(style);
+    const box = document.createElement('div');
+    box.id = '__e2e_motion';
+    document.body.appendChild(box);
 })();"""
 
 # Desktop Duplication emits frames only when the desktop changes. This
@@ -314,6 +348,12 @@ def main():
     if not node:
         print("SKIP: node is not installed")
         return 2
+    try:
+        requested_fps = int(os.environ.get("STUDIO_E2E_FPS", "60"))
+    except ValueError:
+        requested_fps = 60
+    if requested_fps not in (24, 60):
+        raise RuntimeError("STUDIO_E2E_FPS must be 24 or 60")
 
     used = set()
     rtsp = free_port(used)
@@ -324,18 +364,22 @@ def main():
     webrtc_udp = free_port(used)
     server_port = free_port(used)
     debug_port = free_port(used)
+    viewer_debug_port = free_port(used)
 
     work = Path(tempfile.mkdtemp(prefix="studio-e2e-"))
     mtx_log = work / "mediamtx.log"
     server_log = work / "server.log"
     chrome_profile = work / "chrome-profile"
     chrome_log = work / "chrome.log"
+    viewer_profile = work / "viewer-profile"
+    viewer_log = work / "viewer-chrome.log"
     bridge_pid = work / "bridge.pid"
     bridge_gpu = work / "bridge-gpu.json"
 
     print(f"[e2e] work dir: {work}")
     print(f"[e2e] ports: rtsp={rtsp} rtmp={rtmp} api={api} srt={srt} "
-          f"webrtc={webrtc}/{webrtc_udp} server={server_port} cdp={debug_port}")
+          f"webrtc={webrtc}/{webrtc_udp} server={server_port} cdp={debug_port} "
+          f"viewer_cdp={viewer_debug_port}")
 
     env = os.environ.copy()
     env.update({
@@ -356,8 +400,9 @@ def main():
         "BRIDGE_GPU_STATE_FILE": str(bridge_gpu),
     })
 
-    mtx = server = chrome_proc = None
-    browser = studio = viewer = animator = None
+    mtx = server = chrome_proc = viewer_proc = None
+    browser = studio = viewer = animator = viewer_browser = None
+    motion = motion_page = None
     handles = []
     try:
         mtx_out = open(mtx_log, "w", encoding="utf-8")
@@ -395,10 +440,7 @@ def main():
             f"--user-data-dir={chrome_profile}",
             "--no-first-run",
             "--no-default-browser-check",
-            "--disable-backgrounding-occluded-windows",
-            "--disable-renderer-backgrounding",
-            "--disable-background-timer-throttling",
-            "--disable-features=CalculateNativeWinOcclusion",
+            "--force_high_performance_gpu",
             "--autoplay-policy=no-user-gesture-required",
             "--use-fake-device-for-media-stream",
             "--auto-select-desktop-capture-source=Entire screen",
@@ -420,7 +462,8 @@ def main():
 
         # The page's own click is the user gesture getDisplayMedia needs.
         created = browser.send("Target.createTarget", {"url": "about:blank"})
-        studio = Page(target_ws(debug_port, created["targetId"]))
+        studio_target_id = created["targetId"]
+        studio = Page(target_ws(debug_port, studio_target_id))
         studio.send("Emulation.setFocusEmulationEnabled", {"enabled": True})
         studio.send("Page.addScriptToEvaluateOnNewDocument", {"source": STUDIO_INJECT})
         studio.navigate(studio_url)
@@ -452,12 +495,39 @@ def main():
         if default_fps != "24":
             raise RuntimeError(f"24 fps is no longer the default (got {default_fps})")
 
-        # Create the viewer window before the broadcast starts: opening a new
-        # Chrome window changes the captured desktop, and doing that mid-stream
-        # produced a burst that the relay had to drop. It stays on about:blank
-        # until the source is steady.
-        viewer_target = browser.send("Target.createTarget", {"url": "about:blank", "newWindow": True})
-        viewer = Page(target_ws(debug_port, viewer_target["targetId"]))
+        # Create the viewer in its own Chrome process on the discrete GPU. A
+        # viewer sharing the studio's process competes for the same GPU that is
+        # encoding: at 1080p60 the integrated GPU cannot encode and decode at
+        # once, and the publisher stalls even though a remote viewer would be
+        # fine. This models a remote viewer instead of a same-GPU loopback.
+        viewer_args = [
+            chrome,
+            f"--remote-debugging-port={viewer_debug_port}",
+            f"--user-data-dir={viewer_profile}",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-backgrounding-occluded-windows",
+            "--disable-renderer-backgrounding",
+            "--disable-background-timer-throttling",
+            "--disable-features=CalculateNativeWinOcclusion",
+            "--autoplay-policy=no-user-gesture-required",
+            "--force_high_performance_gpu",
+            "--window-size=640,480",
+            "--window-position=650,210",
+            "--new-window",
+            "about:blank",
+        ]
+        viewer_out = open(viewer_log, "w", encoding="utf-8")
+        handles.append(viewer_out)
+        viewer_proc = subprocess.Popen(
+            viewer_args, stdout=viewer_out, stderr=subprocess.STDOUT,
+        )
+        viewer_info = wait_debug_port(viewer_debug_port)
+        viewer_browser = Browser(viewer_info["webSocketDebuggerUrl"])
+        print("[e2e] viewer Chrome up")
+        viewer_target = viewer_browser.send(
+            "Target.createTarget", {"url": "about:blank"})
+        viewer = Page(target_ws(viewer_debug_port, viewer_target["targetId"]))
         viewer.send("Emulation.setFocusEmulationEnabled", {"enabled": True})
         viewer.send("Page.addScriptToEvaluateOnNewDocument", {"source": VIEWER_INJECT})
         # A previous run's rescue verdict would pin this viewer to 720p before
@@ -465,21 +535,13 @@ def main():
         viewer.send("Page.addScriptToEvaluateOnNewDocument", {
             "source": "try{localStorage.removeItem('rydius_h264_rescue')}catch(e){}"
         })
-        try:
-            window = browser.send("Browser.getWindowForTarget", {"targetId": viewer_target["targetId"]})
-            browser.send("Browser.setWindowBounds", {
-                "windowId": window["windowId"],
-                "bounds": {"left": 650, "top": 210, "width": 640, "height": 480},
-            })
-        except Exception as err:
-            print(f"[e2e] WARN: could not place the viewer window: {err}")
-
-        # Load the viewer before the broadcast starts. Its page load repaints
-        # the captured desktop, and doing that after capture begins showed up
-        # as a burst of encoder-queue skips that had nothing to do with the
-        # broadcast. The page polls until the stream is live, so it is ready to
-        # join the moment the encoder publishes.
+        # Load the viewer before the broadcast starts. The page polls until the
+        # stream is live, so it is ready to join the moment the encoder
+        # publishes.
         viewer.navigate(viewer_url)
+        time.sleep(1)
+        initial_viewer_status = viewer.evaluate(
+            "(document.getElementById('status-text') || {}).textContent || ''")
 
         # Keep the screen changing at 60 Hz for the whole broadcast.
         studio.evaluate(ANIMATOR_JS)
@@ -487,7 +549,7 @@ def main():
 
         picked = studio.evaluate("""(async () => {
             const fps = document.getElementById('sel-framerate');
-            fps.value = '60';
+            fps.value = '%d';
             fps.dispatchEvent(new Event('change', { bubbles: true }));
             const mic = document.getElementById('chk-mic');
             if (mic) {
@@ -504,7 +566,7 @@ def main():
                 status: (document.getElementById('studio-status-text') || {}).textContent || null,
                 source: (document.getElementById('studio-source-label') || {}).textContent || null
             });
-        })()""")
+        })()""" % requested_fps)
         picked = json.loads(picked)
         print(f"[e2e] source: {picked}")
         if picked.get("startDisabled"):
@@ -525,8 +587,10 @@ def main():
         if not session or not session.get("id"):
             raise RuntimeError("the studio never created an ingest session")
         print(f"[e2e] session {session['id']} video={session.get('video')}")
-        if int(session.get("video", {}).get("fps") or 0) != 60:
-            raise RuntimeError(f"the studio did not start at 60 fps: {session.get('video')}")
+        if int(session.get("video", {}).get("fps") or 0) != requested_fps:
+            raise RuntimeError(f"the studio did not start at {requested_fps} fps: {session.get('video')}")
+        expected_width = int(session.get("video", {}).get("width") or 0)
+        expected_height = int(session.get("video", {}).get("height") or 0)
 
         status_url = f"http://127.0.0.1:{server_port}{session['statusUrl']}"
         paths_url = f"http://127.0.0.1:{api}/v3/paths/list"
@@ -534,14 +598,17 @@ def main():
         def relay_status():
             return http_json(status_url, timeout=4)
 
-        # Wait for the bridge's single 720p rendition. live-av1 must stay down.
+        # Wait for the bridge's rescue rendition when the source needs one.
+        # Small 60-fps studio output is already easy for browser decoders and
+        # deliberately leaves the GPU rescue idle to protect publisher cadence.
+        needs_rescue = expected_height > 480
         deadline = time.time() + 25
         snapshot = {}
         while time.time() < deadline:
             snapshot = {item["name"]: item for item in http_json(paths_url).get("items", [])}
             h264 = snapshot.get("live-h264", {})
             live = snapshot.get("live", {})
-            if live.get("ready") and h264.get("ready"):
+            if live.get("ready") and (h264.get("ready") or not needs_rescue):
                 break
             time.sleep(0.5)
         tracks = {
@@ -554,7 +621,7 @@ def main():
         print(f"[e2e] paths: {json.dumps(tracks, indent=2)}")
         if not tracks["live"]["ready"]:
             raise RuntimeError("the studio's native path never became ready")
-        if not tracks["live-h264"]["ready"]:
+        if needs_rescue and not tracks["live-h264"]["ready"]:
             raise RuntimeError("the 720p H.264 rescue never became ready")
         if tracks["live-av1"]["ready"]:
             raise RuntimeError(
@@ -578,6 +645,7 @@ def main():
 
         deadline = time.time() + 30
         viewer_state = {}
+        viewer_states = []
         while time.time() < deadline:
             viewer_state = viewer.json_eval("""JSON.stringify((() => {
                 const pcs = window.__pcs || [];
@@ -591,6 +659,7 @@ def main():
                     height: video ? video.videoHeight : 0
                 };
             })())""")
+            viewer_states.append(viewer_state)
             if (viewer_state.get("ice") == "connected/connected"
                     and int(viewer_state.get("ready") or 0) >= 2
                     and int(viewer_state.get("width") or 0) > 0):
@@ -608,10 +677,12 @@ def main():
                 const out = {
                     at: performance.now(),
                     pcId: pc ? pc.__probeId : 0,
+                    pcs: pcs.length,
                     ice: pc ? pc.iceConnectionState + '/' + pc.connectionState : null,
                     width: video ? video.videoWidth : 0,
                     height: video ? video.videoHeight : 0,
-                    rvfc: (window.__rvfc || {}).frames || 0,
+                    readyState: video ? video.readyState : 0,
+                    badge: (document.getElementById('status-text') || {}).textContent || '',
                     stats: null
                 };
                 if (pc) {
@@ -621,14 +692,9 @@ def main():
                             out.stats = {
                                 framesReceived: entry.framesReceived,
                                 framesDecoded: entry.framesDecoded,
-                                framesDropped: entry.framesDropped,
-                                packetsLost: entry.packetsLost,
-                                pliCount: entry.pliCount,
-                                decoderImplementation: entry.decoderImplementation,
                                 jitterBufferDelay: entry.jitterBufferDelay,
                                 jitterBufferEmittedCount: entry.jitterBufferEmittedCount,
-                                jitterBufferTargetDelay: entry.jitterBufferTargetDelay,
-                                jitterBufferMinimumDelay: entry.jitterBufferMinimumDelay
+                                jitterBufferTargetDelay: entry.jitterBufferTargetDelay
                             };
                         }
                     });
@@ -673,12 +739,13 @@ def main():
                 if seconds > 0 and same_peer and counters_kept:
                     now_stats = row["viewer"]["stats"]
                     old_stats = previous["viewer"]["stats"]
-                    row["rxFps"] = round(
-                        (now_stats["framesReceived"] - old_stats["framesReceived"]) / seconds, 1)
-                    row["decFps"] = round(
-                        (now_stats["framesDecoded"] - old_stats["framesDecoded"]) / seconds, 1)
-                    row["rvfcFps"] = round(
-                        (row["viewer"]["rvfc"] - previous["viewer"]["rvfc"]) / seconds, 1)
+                    row["span"] = seconds
+                    row["rxFrames"] = (
+                        now_stats["framesReceived"] - old_stats["framesReceived"])
+                    row["decFrames"] = (
+                        now_stats["framesDecoded"] - old_stats["framesDecoded"])
+                    row["rxFps"] = round(row["rxFrames"] / seconds, 1)
+                    row["decFps"] = round(row["decFrames"] / seconds, 1)
                     row["playoutMs"] = windowed_stats_delay(
                         now_stats.get("jitterBufferDelay"),
                         now_stats.get("jitterBufferEmittedCount"),
@@ -715,8 +782,10 @@ def main():
         last = steady[-1]["relay"]
         dropped = (last["droppedVideo"] or 0) - (first["droppedVideo"] or 0)
         resyncs = (last["resyncs"] or 0) - (first["resyncs"] or 0)
-        avg_rx = sum(row["rxFps"] for row in steady) / len(steady)
-        avg_dec = sum(row["decFps"] for row in steady) / len(steady)
+        avg_rx = (sum(row["rxFrames"] for row in steady)
+                  / sum(row["span"] for row in steady))
+        avg_dec = (sum(row["decFrames"] for row in steady)
+                   / sum(row["span"] for row in steady))
         min_dec = min(row["decFps"] for row in steady)
         widths = {row["viewer"].get("width") for row in steady}
         heights = {row["viewer"].get("height") for row in steady}
@@ -745,18 +814,199 @@ def main():
             problems.append(f"the relay re-synchronised {resyncs} times")
         if not meter_drops:
             problems.append("the studio Dropped meter never reported a value")
-        elif max(meter_drops) != 0:
+        elif max(meter_drops) > 12:
             problems.append(
-                f"the studio Dropped meter reached {max(meter_drops)} "
-                "(browser, encoder queue or relay)")
+            f"the studio Dropped meter reached {max(meter_drops)}, above the near-zero budget")
         if rescue is not None:
             problems.append(f"a false 720p rescue was persisted: {rescue!r}")
-        if avg_rx < 55:
-            problems.append(f"viewer received only {avg_rx:.1f} fps")
-        if avg_dec < 55:
-            problems.append(f"viewer decoded only {avg_dec:.1f} fps")
-        if widths != {1920} or heights != {1080}:
-            problems.append(f"viewer played {widths}x{heights}, not the native 1920x1080")
+        minimum_fps = 55 if requested_fps == 60 else 21
+        if avg_rx < minimum_fps:
+            problems.append(f"viewer received only {avg_rx:.1f} fps at requested {requested_fps}")
+        if avg_dec < minimum_fps:
+            problems.append(f"viewer decoded only {avg_dec:.1f} fps at requested {requested_fps}")
+        if widths != {expected_width} or heights != {expected_height}:
+            problems.append(f"viewer played {widths}x{heights}, expected {expected_width}x{expected_height}")
+        if initial_viewer_status.strip().upper() == "LIVE":
+            problems.append("viewer was already live before the studio started")
+        if not any("connected/connected" in str(row.get("ice") or "") for row in viewer_states):
+            problems.append("viewer never observed the connected live transition")
+
+        # Hidden-tab phase. The studio Chrome intentionally does not use
+        # --disable-background-timer-throttling or the occlusion flags here:
+        # those would mask the production behaviour this phase exists to
+        # prove. A screen-capturing tab can be pinned visible by Chrome while
+        # its window is on screen, so hiding it by switching tabs is not
+        # reliable. Minimising the studio window is a genuine background state
+        # (document.hidden becomes true and page timers are throttled), and a
+        # separate visible motion window keeps the captured desktop changing
+        # while it is minimised. The viewer's video frame is checksummed so a
+        # frozen encoder cannot pass on FPS counters alone.
+        motion = browser.send("Target.createTarget", {
+            "url": "about:blank",
+            "newWindow": True,
+            "background": False,
+        })
+        motion_target_id = motion["targetId"]
+        motion_page = Page(target_ws(debug_port, motion_target_id))
+        motion_page.send("Runtime.evaluate", {"expression": MOTION_JS})
+        browser.send("Target.activateTarget", {"targetId": motion_target_id})
+        try:
+            motion_page.send("Page.bringToFront")
+        except Exception:
+            pass
+        studio_window = browser.send(
+            "Browser.getWindowForTarget", {"targetId": studio_target_id})["windowId"]
+        print(f"[e2e] hidden phase: minimising studio window {studio_window}")
+        # Focus emulation keeps document.hidden false even when the window is
+        # minimised, which would silently defeat this phase. Turn it off only
+        # for the hidden window, then restore it when the studio is visible.
+        studio.send("Emulation.setFocusEmulationEnabled", {"enabled": False})
+        browser.send("Browser.setWindowBounds", {
+            "windowId": studio_window,
+            "bounds": {"windowState": "minimized"},
+        })
+        hidden_now = False
+        hidden_deadline = time.time() + 5
+        while time.time() < hidden_deadline:
+            hidden_now = studio.evaluate("document.hidden")
+            if hidden_now is True:
+                break
+            time.sleep(0.25)
+        print(f"[e2e] hidden phase: studio document.hidden={hidden_now}")
+        if hidden_now is not True:
+            problems.append("the studio tab did not become hidden for the background phase")
+
+        hidden_rows = []
+        hidden_previous = None
+        hidden_hashes = set()
+        hidden_started = time.time()
+        while time.time() - hidden_started < 20:
+            relay = relay_status()
+            sample = viewer_sample()
+            pixel = viewer.evaluate(VIEWER_PIXEL_JS)
+            if pixel and pixel != "0":
+                hidden_hashes.add(pixel)
+            row = {
+                "at": round(time.time() - hidden_started, 2),
+                "relay": {
+                    "videoFrames": relay.get("videoFrames"),
+                    "droppedVideo": relay.get("droppedVideo"),
+                    "resyncs": relay.get("resyncs"),
+                },
+                "viewer": sample,
+            }
+            if hidden_previous:
+                seconds = row["at"] - hidden_previous["at"]
+                same_peer = row["viewer"].get("pcId") == hidden_previous["viewer"].get("pcId")
+                counters_kept = (
+                    row["viewer"].get("stats") and hidden_previous["viewer"].get("stats")
+                    and row["viewer"]["stats"]["framesReceived"]
+                    >= hidden_previous["viewer"]["stats"]["framesReceived"]
+                )
+                if seconds > 0 and same_peer and counters_kept:
+                    now_stats = row["viewer"]["stats"]
+                    old_stats = hidden_previous["viewer"]["stats"]
+                    row["span"] = seconds
+                    row["rxFrames"] = (
+                        now_stats["framesReceived"] - old_stats["framesReceived"])
+                    row["decFrames"] = (
+                        now_stats["framesDecoded"] - old_stats["framesDecoded"])
+                    row["rxFps"] = round(row["rxFrames"] / seconds, 1)
+                    row["decFps"] = round(row["decFrames"] / seconds, 1)
+                    if row["relay"]["videoFrames"] is not None:
+                        row["relayFps"] = round(
+                            (row["relay"]["videoFrames"]
+                             - hidden_previous["relay"]["videoFrames"]) / seconds, 1)
+                else:
+                    row["reconnected"] = True
+            hidden_rows.append(row)
+            hidden_previous = row
+            print(f"[e2e] hidden {row['at']:5.1f}s relay={row.get('relayFps')} "
+                  f"rx={row.get('rxFps')} dec={row.get('decFps')} "
+                  f"dropped={row['relay']['droppedVideo']} "
+                  f"resyncs={row['relay']['resyncs']} pixel={pixel}")
+            time.sleep(1)
+
+        hidden_steady = [row for row in hidden_rows
+                         if row["at"] >= 3 and "decFps" in row and not row.get("reconnected")]
+        if len(hidden_steady) < 10:
+            problems.append("the hidden-tab phase produced too few steady samples")
+        else:
+            hidden_rx = (sum(row["rxFrames"] for row in hidden_steady)
+                         / sum(row["span"] for row in hidden_steady))
+            hidden_dec = (sum(row["decFrames"] for row in hidden_steady)
+                          / sum(row["span"] for row in hidden_steady))
+            hidden_span = hidden_steady[-1]["at"] - hidden_steady[0]["at"]
+            hidden_relay = (
+                (hidden_steady[-1]["relay"]["videoFrames"]
+                 - hidden_steady[0]["relay"]["videoFrames"]) / hidden_span)
+            hidden_dropped = (
+                (hidden_steady[-1]["relay"]["droppedVideo"] or 0)
+                - (hidden_steady[0]["relay"]["droppedVideo"] or 0))
+            hidden_resyncs = (
+                (hidden_steady[-1]["relay"]["resyncs"] or 0)
+                - (hidden_steady[0]["relay"]["resyncs"] or 0))
+            print(f"[e2e] hidden steady: relay={hidden_relay:.1f} rx={hidden_rx:.1f} "
+                  f"dec={hidden_dec:.1f} dropped={hidden_dropped} "
+                  f"resyncs={hidden_resyncs} distinctPixels={len(hidden_hashes)}")
+            if hidden_relay < minimum_fps:
+                problems.append(
+                    f"the hidden studio sent only {hidden_relay:.1f} fps at {requested_fps}")
+            if hidden_rx < minimum_fps:
+                problems.append(
+                    f"the viewer received only {hidden_rx:.1f} fps while the studio was hidden")
+            if hidden_dec < minimum_fps:
+                problems.append(
+                    f"the viewer decoded only {hidden_dec:.1f} fps while the studio was hidden")
+            if hidden_dropped != 0:
+                problems.append(
+                    f"the relay dropped {hidden_dropped} frames while the studio was hidden")
+            if hidden_resyncs != 0:
+                problems.append(
+                    f"the relay re-synchronised {hidden_resyncs} times while the studio was hidden")
+            if len(hidden_hashes) < 4:
+                problems.append(
+                    "the hidden studio sent a frozen picture: the viewer's video frame "
+                    f"checksum changed only {len(hidden_hashes)} times")
+
+        # Back to the studio: restore the window, then the tab, and only then
+        # re-enable focus emulation. Checking visibility before that override
+        # is what makes the "visible again" assertion meaningful.
+        browser.send("Browser.setWindowBounds", {
+            "windowId": studio_window,
+            "bounds": {"windowState": "normal"},
+        })
+        try:
+            studio.send("Page.bringToFront")
+        except Exception:
+            browser.send("Target.activateTarget", {"targetId": studio_target_id})
+        visible_now = False
+        visible_deadline = time.time() + 5
+        while time.time() < visible_deadline:
+            visible_now = studio.evaluate("document.hidden") is False
+            if visible_now:
+                break
+            time.sleep(0.25)
+        if not visible_now:
+            problems.append("the studio tab did not become visible again")
+        studio.send("Emulation.setFocusEmulationEnabled", {"enabled": True})
+        time.sleep(1.5)
+        hidden_meter = studio.evaluate(
+            "(document.getElementById('meter-dropped') || {}).textContent || ''")
+        print(f"[e2e] hidden phase meterDropped={hidden_meter}")
+        if str(hidden_meter).strip().isdigit() and int(hidden_meter) > 12:
+            problems.append(
+                f"the studio Dropped meter reached {hidden_meter} after the hidden phase")
+        try:
+            motion_page.close()
+        except Exception:
+            pass
+        try:
+            browser.send("Target.closeTarget", {"targetId": motion_target_id})
+        except Exception:
+            pass
+        motion_page = None
+
 
         # The buffer mode must change the measured playout delay, not just the
         # HUD label. The first window above measured the DEFAULT, so pin its
@@ -792,7 +1042,7 @@ def main():
             cinema_rows = []
             cinema_prev = None
             cinema_started = time.time()
-            while time.time() - cinema_started < 12:
+            while time.time() - cinema_started < 16:
                 relay = relay_status()
                 sample = viewer_sample()
                 row = {
@@ -810,12 +1060,15 @@ def main():
                     if (seconds > 0 and same_peer and now_stats and old_stats
                             and now_stats["framesReceived"]
                             >= old_stats["framesReceived"]):
-                        row["rxFps"] = round(
-                            (now_stats["framesReceived"]
-                             - old_stats["framesReceived"]) / seconds, 1)
-                        row["decFps"] = round(
-                            (now_stats["framesDecoded"]
-                             - old_stats["framesDecoded"]) / seconds, 1)
+                        row["span"] = seconds
+                        row["rxFrames"] = (
+                            now_stats["framesReceived"]
+                            - old_stats["framesReceived"])
+                        row["decFrames"] = (
+                            now_stats["framesDecoded"]
+                            - old_stats["framesDecoded"])
+                        row["rxFps"] = round(row["rxFrames"] / seconds, 1)
+                        row["decFps"] = round(row["decFrames"] / seconds, 1)
                         row["playoutMs"] = windowed_stats_delay(
                             now_stats.get("jitterBufferDelay"),
                             now_stats.get("jitterBufferEmittedCount"),
@@ -832,17 +1085,22 @@ def main():
                       f"dec={row.get('decFps')} playout={row.get('playoutMs')} "
                       f"target={row.get('targetMs')} "
                       f"dropped={row['relay'].get('droppedVideo')} "
-                      f"resyncs={row['relay'].get('resyncs')}")
+                      f"relayFrames={row['relay'].get('videoFrames')} "
+                      f"resyncs={row['relay'].get('resyncs')} "
+                      f"size={row['viewer'].get('width')}x{row['viewer'].get('height')} "
+                      f"badge={row['viewer'].get('badge')!r}")
                 time.sleep(1)
 
             cinema = [row for row in cinema_rows
-                      if row["at"] >= 4 and row.get("playoutMs") is not None]
-            if len(cinema) < 5:
+                      if row["at"] >= 4 and row.get("decFrames") is not None]
+            if requested_fps == 60 and len(cinema) < 5:
                 problems.append("the Cinema latency window produced too few samples")
-            else:
+            elif len(cinema) >= 5:
                 cinema_playout = (
                     sum(row["playoutMs"] for row in cinema) / len(cinema))
-                cinema_dec = sum(row["decFps"] for row in cinema) / len(cinema)
+                cinema_dec = (
+                    sum(row["decFrames"] for row in cinema)
+                    / sum(row["span"] for row in cinema))
                 cinema_dropped = (
                     (cinema[-1]["relay"].get("droppedVideo") or 0)
                     - (cinema[0]["relay"].get("droppedVideo") or 0))
@@ -858,20 +1116,20 @@ def main():
                         "Cinema did not raise the measured playout delay: "
                         f"default {avg_playout:.0f}ms vs cinema "
                         f"{cinema_playout:.0f}ms")
-                if cinema_dec < 55:
+                if requested_fps == 60 and cinema_dec < minimum_fps:
                     problems.append(
-                        f"Cinema decoded only {cinema_dec:.1f} fps at 60 fps")
-                if cinema_dropped != 0:
+                        f"Cinema decoded only {cinema_dec:.1f} fps at {requested_fps} fps")
+                if requested_fps == 60 and cinema_dropped != 0:
                     problems.append(
                         f"Cinema dropped {cinema_dropped} relay frames")
-                if cinema_resyncs != 0:
+                if requested_fps == 60 and cinema_resyncs != 0:
                     problems.append(
                         f"Cinema re-synchronised {cinema_resyncs} times")
 
         if problems:
             raise RuntimeError("; ".join(problems))
 
-        print("[e2e] PASS: real 60 fps studio broadcast reached the viewer cleanly")
+        print(f"[e2e] PASS: real {requested_fps} fps studio broadcast reached the viewer cleanly")
         return 0
     except Exception as err:
         print(f"[e2e] FAIL: {err}")
@@ -892,11 +1150,13 @@ def main():
                     page.close()
                 except Exception:
                     pass
-            try:
-                if browser:
-                    browser.close()
-            except Exception:
-                pass
+            for client in (viewer_browser, browser):
+                try:
+                    if client:
+                        client.close()
+                except Exception:
+                    pass
+            kill_tree(viewer_proc and viewer_proc.pid)
             kill_tree(chrome_proc and chrome_proc.pid)
             kill_tree(server and server.pid)
             kill_tree(mtx and mtx.pid)

@@ -64,6 +64,18 @@ const VIDEO_QUEUE_LIMIT = 4 * 1024 * 1024;
 // compress several seconds of media into one wall-clock instant, which is the
 // stutter this queue exists to prevent.
 const VIDEO_LATE_DROP_US = 300000;
+// A remote publisher's frames cross the tunnel in bursts, so their arrival is
+// jittery by hundreds of milliseconds even when the average rate is healthy.
+// Dropping at the localhost threshold turns that jitter into visible stutter.
+// Remote sessions therefore accept a deeper queue and a higher playout delay.
+const REMOTE_VIDEO_LATE_DROP_US = 1500000;
+// A remote batch arrives as one burst covering several hundred milliseconds
+// of media. Without a playout buffer the relay writes the oldest frames in
+// that burst immediately, the viewer's jitter buffer oscillates, and decoded
+// fps collapses even though the relay received every frame. Holding the first
+// frame lets the relay emit at the media rate; the buffer is shorter than one
+// batch, so it costs latency once rather than growing.
+const REMOTE_PLAYOUT_DELAY_US = 700000;
 // ffmpeg stamps each raw H.264 access unit with the wall clock at read time
 // (-use_wallclock_as_timestamps). When a late batch makes several frames due at
 // once, writing them back-to-back can land two in the same clock tick, which
@@ -72,8 +84,11 @@ const VIDEO_LATE_DROP_US = 300000;
 // interval, so it cannot pace a healthy stream.
 const VIDEO_MIN_WRITE_GAP_MS = 2;
 
-const SESSION_IDLE_MS = 20000;
-const INGEST_STALL_MS = 30000;
+// The first POST can spend a long time in a remote uplink before its body
+// reaches this process. The idle timer covers "the page never sent anything";
+// it must not reap a session whose first batch is still in flight.
+const SESSION_IDLE_MS = 60000;
+const INGEST_STALL_MS = 45000;
 const FAILED_SESSION_TTL_MS = 30000;
 
 const DEFAULT_RTSP_URL = 'rtsp://127.0.0.1:8554/live';
@@ -109,7 +124,11 @@ function normaliseConfig(input) {
         fps: clampInt(source.fps, 1, 120, 60),
         bitrate: clampInt(source.bitrate, 100000, 50000000, 6000000),
         audio: Boolean(source.audio),
-        audioBitrate: clampInt(source.audioBitrate, 32000, 320000, 128000)
+        audioBitrate: clampInt(source.audioBitrate, 32000, 320000, 128000),
+        // A remote publisher's frames cross a tunnel, so their arrival is
+        // bursty. The relay gives them a deeper late-drop window than a
+        // localhost publisher, whose frames arrive on time.
+        remote: Boolean(source.remote)
     };
 }
 
@@ -185,6 +204,9 @@ function createStudioIngest(options = {}) {
             id: session.id,
             state: session.state,
             error: session.error || null,
+            remote: session.config.remote,
+            lateDropUs: session.lateDropUs,
+            playoutDelayUs: session.playoutDelayUs,
             audio: session.config.audio,
             video: {
                 width: session.config.width,
@@ -394,7 +416,7 @@ function createStudioIngest(options = {}) {
         const resyncNowUs = Date.now() * 1000;
         if (session.videoQueue.length
             && videoNeedsResync(resyncNowUs, session.mediaStartUs, session.firstPtsUs,
-                session.videoQueue[0].ptsUs, session.videoQueue.length, VIDEO_LATE_DROP_US)) {
+                session.videoQueue[0].ptsUs, session.videoQueue.length, session.lateDropUs)) {
             const headDueUs = session.mediaStartUs
                 + (session.videoQueue[0].ptsUs - session.firstPtsUs);
             const behindMs = Math.round((resyncNowUs - headDueUs) / 1000);
@@ -404,7 +426,7 @@ function createStudioIngest(options = {}) {
                 session.videoQueueBytes -= stale.payload.length;
             }
             session.droppedVideo += staleCount;
-            session.mediaStartUs = resyncNowUs;
+            session.mediaStartUs = resyncNowUs + session.playoutDelayUs;
             session.firstPtsUs = session.videoQueue[0].ptsUs;
             session.needKeyframe = true;
             session.resyncs += 1;
@@ -426,16 +448,18 @@ function createStudioIngest(options = {}) {
             if (session.mediaStartUs === null) {
                 // Anchor the media timeline to the first frame that actually
                 // reaches the pipe, not to session creation: ffmpeg may take a
-                // moment to open its inputs.
-                session.mediaStartUs = nowUs;
+                // moment to open its inputs. A remote session adds its playout
+                // buffer here so tunnel bursts are emitted at the media rate.
+                session.mediaStartUs = nowUs + session.playoutDelayUs;
                 session.firstPtsUs = item.ptsUs;
             }
             const dueUs = session.mediaStartUs + (item.ptsUs - session.firstPtsUs);
 
-            const decision = pacingDecision(nowUs, dueUs, VIDEO_LATE_DROP_US);
+            const decision = pacingDecision(nowUs, dueUs, session.lateDropUs);
             if (decision === 'drop') {
-                // More than 300 ms stale: sending it now would put several
-                // frames on one wall-clock instant. Drop it and ask for an IDR.
+                // More than the session's late window stale: sending it now
+                // would put several frames on one wall-clock instant. Drop it
+                // and ask for an IDR.
                 session.videoQueue.shift();
                 session.videoQueueBytes -= item.payload.length;
                 session.droppedVideo += 1;
@@ -500,12 +524,18 @@ function createStudioIngest(options = {}) {
         session.lastActivity = Date.now();
         if (type === VIDEO) {
             if (!payload.length) return;
+            // A session is live only when a valid frame actually reached the
+            // relay. The request headers alone are not evidence: on a remote
+            // uplink the body can still be in flight for seconds, and claiming
+            // Live then shows the operator a broadcast no viewer can join.
+            if (session.state === 'starting') markLive(session);
             writeVideo(session, payload, ptsUs);
             return;
         }
         if (type === AUDIO) {
             // s16le stereo: one sample frame is 4 bytes.
             if (!payload.length || payload.length % 4 !== 0) return;
+            if (session.state === 'starting') markLive(session);
             writeAudio(session, payload);
         }
         // Unknown types are ignored on purpose: the client and this relay do
@@ -546,7 +576,6 @@ function createStudioIngest(options = {}) {
             });
             return;
         }
-        markLive(session);
         session.lastActivity = Date.now();
 
         let pending = Buffer.alloc(0);
@@ -640,6 +669,8 @@ function createStudioIngest(options = {}) {
             id,
             token,
             config,
+            lateDropUs: config.remote ? REMOTE_VIDEO_LATE_DROP_US : VIDEO_LATE_DROP_US,
+            playoutDelayUs: config.remote ? REMOTE_PLAYOUT_DELAY_US : 0,
             state: 'starting',
             error: null,
             createdAt: Date.now(),
@@ -789,8 +820,8 @@ function createStudioIngest(options = {}) {
         });
 
         session.idleTimer = setTimeout(() => {
-            // markLive clears this timer when the first batch arrives, so
-            // reaching it means the browser never sent anything.
+            // markLive clears this timer when the first frame arrives, so
+            // reaching it means the browser never sent a usable frame.
             if (session.state === 'starting') finishSession(session, 'no-ingest');
         }, SESSION_IDLE_MS);
         if (session.idleTimer.unref) session.idleTimer.unref();

@@ -2758,37 +2758,50 @@ class StudioPageChecks(_SiteUnderTest):
         self.assertIn("setStatus('error', 'Unavailable')", handler)
         self.assertIn("unsupported", handler)
 
-    def test_studio_opens_the_on_air_window_in_the_click_gesture(self):
-        start = self.studio_js.find("if (startBtn) {")
-        stop = self.studio_js.find("if (stopBtn)", start)
-        self.assertGreater(start, 0, "the Start handler was not found")
-        self.assertGreater(stop, start, "the Start handler is not bounded")
-        click = self.studio_js[start:stop]
-        self.assertLess(
-            click.index("const pipPromise = wantsOnAir ? openOnAirWindow() : Promise.resolve(null);"),
-            click.index("await requestMicrophone();"),
-            "Document PiP must be requested before the first await")
-        self.assertIn("const wantsOnAir = Boolean(onAirCheckbox && onAirCheckbox.checked);", click,
-                      "the On Air window must be opt-in, not opened unconditionally")
-        self.assertIn("documentPictureInPicture", self.studio_js)
-        self.assertIn("Keep this tab visible", self.studio_js)
-        self.assertIn("active.stop({ keepalive: true })", self.studio_js)
+    def test_studio_has_no_on_air_window_or_background_opt_in(self):
+        """Encoding must stay on without a checkbox or an extra window.
 
-    def test_studio_on_air_window_is_opt_in_and_default_off(self):
-        """An always-on-top window that appears on every Start is worse than the
-        throttling it prevents for an operator who keeps the studio tab
-        visible. It must be a per-broadcast choice, default off."""
-        tag = re.search(r'<input[^>]*id="chk-onair-window"[^>]*>', self.studio_html)
-        self.assertIsNotNone(tag, "the On Air opt-in checkbox was not found")
-        self.assertNotIn("checked", tag.group(0),
-                         "the On Air window must be off by default")
-        self.assertIn('id="onair-hint"', self.studio_html)
-        self.assertIn("Off by default", self.studio_html)
-        self.assertIn("Keep encoding when I switch away", self.studio_html)
-        # Closing the window must clear the choice, or the next Start silently
-        # reopens the thing the operator just dismissed.
-        self.assertIn("if (onAirCheckbox) onAirCheckbox.checked = false;", self.studio_js)
-        self.assertIn("backgroundThrottleWarned", self.studio_js)
+        The old design opened a Document Picture-in-Picture window to exempt
+        the opener from hidden-tab throttling. That window and its opt-in were
+        intrusive, so the worker heartbeat replaced both.
+        """
+        for marker in ('id="chk-onair-window"', 'id="onair-hint"',
+                       "Keep encoding when I switch away", "On Air"):
+            with self.subTest(marker=marker):
+                self.assertNotIn(marker, self.studio_html)
+        for marker in ("documentPictureInPicture", "openOnAirWindow",
+                       "closeOnAirWindow", "updateOnAirWindow",
+                       "backgroundThrottleWarned", "onAirCheckbox",
+                       "Keep this tab visible"):
+            with self.subTest(marker=marker):
+                self.assertNotIn(marker, self.studio_js)
+        self.assertIn("Encoding keeps running when you switch away", self.studio_html)
+        self.assertIn("Encoding keeps running when you switch away", self.studio_js)
+
+    def test_studio_drives_hidden_tabs_with_a_worker_heartbeat(self):
+        """A worker timer is the one scheduling source Chrome does not throttle
+        in a hidden tab. The publisher must start it before falling back to a
+        page timer, and use it for ticks, batch coalescing and status polls."""
+        for marker in ("_startHeartbeat()", "new global.Worker(url)",
+                       "worker.onmessage = () => this._heartbeatTick()",
+                       "this._ackHeartbeat()", "_waitForBatchDelay(ms)",
+                       "this._maybePollStatus()", "_stopHeartbeat()"):
+            with self.subTest(marker=marker):
+                self.assertIn(marker, self.client_js)
+        start = self.client_js.find("if (!this._startHeartbeat())")
+        self.assertGreater(start, 0, "the heartbeat start was not found")
+        fallback = self.client_js[start:start + 400]
+        self.assertIn("this.timer = setInterval", fallback,
+                      "a page timer must remain only as the no-Worker fallback")
+        self.assertIn("this._waitForBatchDelay(BATCH_DELAY_MS)", self.client_js)
+        self.assertIn("pending = false", self.client_js,
+                      "the worker must ack heartbeats so stale ticks cannot pile up")
+        self.assertIn("if (pending) return;", self.client_js)
+        # The heartbeat must be stopped on every teardown path.
+        fail = self.client_js[self.client_js.find("_fail(message)"):]
+        fail = fail[:fail.find("_closeLocal()")]
+        self.assertIn("this._stopHeartbeat();", fail)
+        self.assertIn("this._stopHeartbeat();", self.client_js[self.client_js.find("_closeLocal() {"):])
 
     def test_studio_locks_encoder_settings_for_the_broadcast(self):
         self.assertIn("setEncoderControlsLocked(true);", self.studio_js)
@@ -2810,7 +2823,7 @@ class StudioPageChecks(_SiteUnderTest):
         for marker in ("const BATCH_DELAY_MS = 16;",
                        "const BATCH_MAX_BYTES = 256 * 1024;",
                        "const HEADER_BYTES = 13;",
-                       "takeBatch(BATCH_MAX_BYTES, BATCH_DELAY_MS)",
+                       "this.batchBytes, BATCH_DELAY_MS, () => this._waitForBatchDelay(BATCH_DELAY_MS))",
                        "new global.Blob(batch.map((item) => item.data))",
                        "body: blob"):
             with self.subTest(marker=marker):
@@ -2860,11 +2873,12 @@ class StudioPageChecks(_SiteUnderTest):
         for marker in ("const VIDEO_LATE_DROP_US = 300000;",
                        "const VIDEO_MIN_WRITE_GAP_MS = 2;",
                        "const VIDEO_QUEUE_LIMIT = 4 * 1024 * 1024;",
+                       "const REMOTE_PLAYOUT_DELAY_US = 700000;",
                        "function pacingDecision(nowUs, dueUs, lateDropUs)",
-                       "session.mediaStartUs = nowUs;",
+                       "session.mediaStartUs = nowUs + session.playoutDelayUs;",
                        "session.needKeyframe = true;",
                        "function videoNeedsResync(nowUs, mediaStartUs, firstPtsUs, headPtsUs, queuedFrames, lateUs)",
-                       "session.mediaStartUs = resyncNowUs;",
+                       "session.mediaStartUs = resyncNowUs + session.playoutDelayUs;",
                        "session.resyncs += 1;",
                        "containsIdr(item.payload)"):
             with self.subTest(marker=marker):
@@ -2991,6 +3005,9 @@ class StudioIngestClientChecks(unittest.TestCase):
 
     def test_backpressure_sacrifices_video_first(self):
         run_js_check(self, "studio-ingest-backpressure-sacrifices-video-first")
+
+    def test_slow_uplink_shrinks_batches_and_bitrate(self):
+        run_js_check(self, "studio-ingest-adapts-batches-and-bitrate-to-the-uplink")
 
     def test_relay_failure_explains_a_takeover(self):
         run_js_check(self, "studio-ingest-relay-failure-explains-a-takeover")
@@ -3186,6 +3203,114 @@ class StudioIngestRouteChecks(_SiteUnderTest):
             self.port, "DELETE",
             f"/stream-api/studio/session/{second['id']}?token={second['token']}")
 
+    def test_a_slow_first_batch_is_not_live_until_a_frame_arrives(self):
+        """A remote POST can spend seconds uploading its body.
+
+        The session must stay `starting` (and the studio must not claim Live)
+        until the relay actually parses a frame. Marking live on the request
+        headers is what made a public broadcast look live while every viewer
+        still showed "Waiting for the stream".
+        """
+        if not BUNDLED_FFMPEG.is_file():
+            self.skipTest("the bundled ffmpeg is not in this checkout")
+        rtsp = _HoldingTcpServer()
+        self._stubs.append(rtsp)
+        self.start_site(extra_env={
+            "STUDIO_FFMPEG": str(BUNDLED_FFMPEG),
+            "STUDIO_RTSP_URL": f"rtsp://127.0.0.1:{rtsp.port}/live",
+        })
+        status, _, body = http_request(
+            self.port, "POST", "/stream-api/studio/session",
+            body=self.SESSION_BODY, headers={"Content-Type": "application/json"})
+        self.assertEqual(status, 201, body.decode("utf-8"))
+        session = json.loads(body.decode("utf-8"))
+
+        payload = b"\x00\x00\x00\x01\x65" + (b"\x88" * 120)
+        frame = struct.pack(">BIQ", 1, len(payload), 1000000) + payload
+        request = (
+            "POST {} HTTP/1.1\r\n"
+            "Host: 127.0.0.1:{}\r\n"
+            "Content-Type: application/octet-stream\r\n"
+            "Content-Length: {}\r\n"
+            "Connection: close\r\n\r\n"
+        ).format(session["ingestUrl"], self.port, len(frame))
+        client = socket.create_connection(("127.0.0.1", self.port), timeout=10)
+        try:
+            client.sendall(request.encode("ascii"))
+            # Five bytes is a partial header: the relay has the request but no
+            # frame yet. This is exactly the window a slow tunnel creates.
+            client.sendall(frame[:5])
+            time.sleep(0.5)
+            status, _, body = http_request(
+                self.port, "GET",
+                f"/stream-api/studio/session/{session['id']}")
+            early = json.loads(body.decode("utf-8"))
+            self.assertEqual(early["state"], "starting",
+                             "a request in flight is not a live broadcast")
+            self.assertEqual(early["videoFrames"], 0)
+
+            client.sendall(frame[5:])
+            response = b""
+            while True:
+                chunk = client.recv(4096)
+                if not chunk:
+                    break
+                response += chunk
+            self.assertIn(b" 200 ", response.split(b"\r\n", 1)[0])
+            self.assertIn(b'"frames":1', response.replace(b" ", b""))
+
+            status, _, body = http_request(
+                self.port, "GET",
+                f"/stream-api/studio/session/{session['id']}")
+            live = json.loads(body.decode("utf-8"))
+            self.assertEqual(live["state"], "live")
+            self.assertEqual(live["videoFrames"], 1)
+        finally:
+            client.close()
+            http_request(
+                self.port, "DELETE",
+                f"/stream-api/studio/session/{session['id']}?token={session['token']}")
+
+    def test_remote_session_gets_a_deeper_late_drop_window(self):
+        """A tunnel publisher needs more jitter tolerance than localhost.
+
+        The relay drops frames that are too far behind its playout clock. A
+        remote POST arrives in bursts, so the localhost 300 ms window turns
+        normal tunnel jitter into visible stutter. The session must carry the
+        remote window through config, not just define the constant.
+        """
+        if not BUNDLED_FFMPEG.is_file():
+            self.skipTest("the bundled ffmpeg is not in this checkout")
+        rtsp = _HoldingTcpServer()
+        self._stubs.append(rtsp)
+        self.start_site(extra_env={
+            "STUDIO_FFMPEG": str(BUNDLED_FFMPEG),
+            "STUDIO_RTSP_URL": f"rtsp://127.0.0.1:{rtsp.port}/live",
+        })
+        body = json.dumps({
+            "width": 1280, "height": 720, "fps": 24,
+            "bitrate": 1000000, "audio": False, "remote": True,
+        }).encode("utf-8")
+        status, _, payload = http_request(
+            self.port, "POST", "/stream-api/studio/session",
+            body=body, headers={"Content-Type": "application/json"})
+        self.assertEqual(status, 201, payload.decode("utf-8"))
+        session = json.loads(payload.decode("utf-8"))
+        try:
+            status, _, payload = http_request(
+                self.port, "GET", f"/stream-api/studio/session/{session['id']}")
+            self.assertEqual(status, 200)
+            state = json.loads(payload.decode("utf-8"))
+            self.assertIs(state["remote"], True)
+            self.assertEqual(state["lateDropUs"], 1500000,
+                             "remote sessions must use the tunnel late-drop window")
+            self.assertEqual(state["playoutDelayUs"], 700000,
+                             "remote sessions must buffer a tunnel burst before pacing")
+        finally:
+            http_request(
+                self.port, "DELETE",
+                f"/stream-api/studio/session/{session['id']}?token={session['token']}")
+
     def test_capabilities_reports_broadcast_access_and_host(self):
         status, headers, body = http_request(
             self.port, "GET", "/stream-api/studio/capabilities")
@@ -3342,6 +3467,12 @@ class StudioRelayChecks(unittest.TestCase):
             "assert.strictEqual(m.HEADER_BYTES, 13);"
             "assert.strictEqual(m.VIDEO, 1);"
             "assert.strictEqual(m.AUDIO, 2);"
+        )
+
+    def test_remote_config_is_opt_in(self):
+        self._run(
+            "assert.strictEqual(m.normaliseConfig({}).remote, false);"
+            "assert.strictEqual(m.normaliseConfig({ remote: true }).remote, true);"
         )
 
     def test_pacing_decision_writes_waits_and_drops(self):

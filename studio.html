@@ -44,8 +44,7 @@
 
         <!-- Standing notice. The local preview plays the raw capture, not the
              encoded stream, so it cannot prove the broadcast is healthy. The
-             meters are the honest feedback; this notice explains the path and
-             the one background-encoding choice the operator has to make. -->
+             meters are the honest feedback; this notice explains the path. -->
         <section class="studio-notice is-info" id="studio-notice" aria-labelledby="studio-notice-title">
             <div class="studio-notice-head">
                 <i class="fa-solid fa-bolt" id="studio-notice-icon" aria-hidden="true"></i>
@@ -61,9 +60,8 @@
 
             <p class="studio-notice-foot" id="studio-notice-foot">
                 Defaults match the OBS profile: 1920&times;1080, 24 fps, CBR 4 Mbps, 1 s keyframes.
-                Chrome throttles a hidden studio tab. Tick <b>Keep encoding when I switch away</b>
-                before starting if you need to use other apps; it opens a small always-on-top
-                <b>On Air</b> window. Leave it off (the default) and keep this tab visible.
+                Encoding keeps running when you switch away from this tab. No extra window opens
+                and there is nothing to tick before you start.
             </p>
         </section>
 
@@ -264,25 +262,6 @@
 
                     <p class="studio-hint" id="encoder-hint">
                         Settings are locked in when you go live. Leave ~25% of your upload free.
-                    </p>
-                </div>
-
-                <div class="studio-group">
-                    <h2 class="studio-group-title"><i class="fa-solid fa-window-restore" aria-hidden="true"></i> While broadcasting</h2>
-
-                    <div class="studio-field">
-                        <label class="studio-check" for="chk-onair-window">
-                            <input type="checkbox" id="chk-onair-window" aria-describedby="onair-hint">
-                            <span class="studio-switch" aria-hidden="true"></span>
-                            <span>Keep encoding when I switch away</span>
-                        </label>
-                    </div>
-                    <p class="studio-hint" id="onair-hint">
-                        Off by default. When ticked, starting a broadcast opens a small always-on-top
-                        <b>On Air</b> window; ticking it while live opens the window immediately.
-                        Chrome throttles a hidden studio tab, and that window is the one reliable
-                        exemption. Leave it off to avoid the extra window &mdash; then keep this tab
-                        visible while you broadcast.
                     </p>
                 </div>
             </aside>

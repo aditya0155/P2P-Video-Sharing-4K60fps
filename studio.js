@@ -23,13 +23,11 @@
 
    Background tabs
    ---------------
-   Chrome throttles a hidden tab hard enough that a 60 Hz loop runs at
-   single-digit rates. The one reliable exemption is a Document
-   Picture-in-Picture window: while one is open the opener keeps a normal
-   scheduling cadence even when its tab is hidden. Start therefore opens a
-   small always-on-top "On Air" window in the same user gesture as the click.
-   If the browser has no Document PiP, broadcasting still works, but only while
-   this tab stays visible.
+   Chrome throttles a hidden tab hard enough that a 60 Hz page timer runs at
+   single-digit rates. The ingest client starts a tiny worker heartbeat, whose
+   timers are exempt, and that heartbeat drives the encoder tick. Encoding
+   therefore continues at full rate when the studio tab is hidden, with no
+   extra window, checkbox, or user action.
 
    Broadcasting is open to remote browsers. The relay still spawns ffmpeg and
    binds named pipes on the machine serving the page, so the server accepts
@@ -71,9 +69,8 @@ document.addEventListener('DOMContentLoaded', () => {
             + '<code>live</code> path OBS uses. No second encode and no WebRTC ceiling. A remote '
             + 'browser sends the encoded frames through the same tunnel as the stream.',
         foot: 'Defaults match the OBS profile: 1920&times;1080, 24 fps, CBR 4 Mbps, 1 s keyframes. '
-            + 'Chrome throttles a hidden studio tab. Tick <b>Keep encoding when I switch away</b> '
-            + 'before starting if you need to use other apps; it opens a small always-on-top '
-            + '<b>On Air</b> window. Leave it off (the default) and keep this tab visible.',
+            + 'Encoding keeps running when you switch away from this tab; no extra window '
+            + 'opens and nothing needs to be ticked before you start.',
         icon: 'fa-bolt',
         kind: 'info'
     };
@@ -124,7 +121,6 @@ document.addEventListener('DOMContentLoaded', () => {
     const cbrCheckbox = document.getElementById('chk-cbr');
     const contentHintSelect = document.getElementById('sel-content-hint');
     const encoderHint = document.getElementById('encoder-hint');
-    const onAirCheckbox = document.getElementById('chk-onair-window');
 
     const noticeEl = document.getElementById('studio-notice');
     const noticeTitle = document.getElementById('studio-notice-title');
@@ -183,6 +179,9 @@ document.addEventListener('DOMContentLoaded', () => {
     // null = still checking, true = broadcasting allowed, false = unavailable
     // or unknown. Start stays disabled until this is true.
     let canBroadcast = null;
+    // True when this page is open on the machine running the relay. Remote
+    // pages get a smaller default because their upload crosses the tunnel.
+    let hostPage = null;
     // True when MediaMTX reports a publisher already on `live` that is not one
     // of our own sessions. Starting then is a takeover fight with OBS, so the
     // page blocks it and explains how to proceed instead of letting ffmpeg die.
@@ -190,18 +189,6 @@ document.addEventListener('DOMContentLoaded', () => {
 
     let audioIsSilent = false;
     let audioTapFailed = false;
-
-    // Document Picture-in-Picture state. The window is opened in the Start
-    // click's user gesture; it is what keeps the opener unthrottled.
-    let onAirWindow = null;
-    let pipSource = null;
-    let pipFps = null;
-    let pipTime = null;
-    let pipStopBtn = null;
-    let pipWarned = false;
-    // One warning per broadcast when the operator backgrounds the tab without
-    // the On Air window. Repeating it on every Alt-Tab would be noise.
-    let backgroundThrottleWarned = false;
 
     // ==========================================================================
     // Small UI helpers
@@ -380,6 +367,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if (!response.ok) throw new Error(`HTTP ${response.status}`);
             const data = await response.json();
             canBroadcast = Boolean(data && data.broadcast === true);
+            hostPage = Boolean(data && data.host === true);
         } catch (err) {
             console.warn('[Studio] Could not verify broadcast access:', err);
             canBroadcast = false;
@@ -616,208 +604,6 @@ document.addEventListener('DOMContentLoaded', () => {
             levelRafId = null;
         }
         if (outgoingLevel) outgoingLevel.style.width = '0%';
-    }
-
-    // ==========================================================================
-    // On Air window (Document Picture-in-Picture)
-    // ==========================================================================
-    // requestWindow() must be called synchronously from a user gesture, so the
-    // Start handler calls openOnAirWindow() before its first await — but only
-    // when the operator ticked the opt-in. The window is small, always-on-top,
-    // and carries a Stop button so the broadcaster can end the stream without
-    // finding the studio tab again.
-
-    function openOnAirWindow() {
-        if (!('documentPictureInPicture' in window)) return Promise.resolve(null);
-        if (onAirWindow && !onAirWindow.closed) return Promise.resolve(onAirWindow);
-
-        let request;
-        try {
-            request = window.documentPictureInPicture.requestWindow({
-                width: 300,
-                height: 190,
-                disallowReturnToOpener: false
-            });
-        } catch (err) {
-            console.warn('[Studio] On Air window could not open:', err);
-            return Promise.resolve(null);
-        }
-
-        return request.then((win) => {
-            buildOnAirWindow(win);
-            onAirWindow = win;
-            return win;
-        }).catch((err) => {
-            console.warn('[Studio] On Air window request was rejected:', err);
-            return null;
-        });
-    }
-
-    function buildOnAirWindow(win) {
-        const doc = win.document;
-        doc.title = 'Rydius — On Air';
-
-        const style = doc.createElement('style');
-        style.textContent = `
-            :root { color-scheme: dark; }
-            * { box-sizing: border-box; }
-            body {
-                margin: 0;
-                min-height: 100vh;
-                display: grid;
-                grid-template-rows: auto 1fr auto;
-                background: #080812;
-                color: #f8fafc;
-                font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
-            }
-            header {
-                display: flex;
-                align-items: center;
-                gap: 8px;
-                padding: 12px 14px 0;
-                font-size: 11px;
-                font-weight: 700;
-                letter-spacing: 0.12em;
-                color: #ef4444;
-            }
-            .dot {
-                width: 8px;
-                height: 8px;
-                border-radius: 50%;
-                background: #ef4444;
-                box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.6);
-                animation: pulse 1.6s infinite;
-            }
-            @keyframes pulse {
-                70% { box-shadow: 0 0 0 8px rgba(239, 68, 68, 0); }
-                100% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0); }
-            }
-            main {
-                padding: 4px 14px 10px;
-                display: flex;
-                flex-direction: column;
-                justify-content: center;
-                gap: 5px;
-                min-width: 0;
-            }
-            .source {
-                font-size: 13px;
-                font-weight: 600;
-                white-space: nowrap;
-                overflow: hidden;
-                text-overflow: ellipsis;
-            }
-            .metrics {
-                display: flex;
-                gap: 12px;
-                font-family: Consolas, 'Fira Code', monospace;
-                font-size: 11px;
-                color: #94a3b8;
-                font-variant-numeric: tabular-nums;
-            }
-            footer { padding: 0 14px 14px; }
-            button {
-                width: 100%;
-                padding: 8px 10px;
-                border: 1px solid rgba(239, 68, 68, 0.4);
-                border-radius: 7px;
-                background: rgba(239, 68, 68, 0.12);
-                color: #fecaca;
-                font: inherit;
-                font-size: 12px;
-                font-weight: 600;
-                cursor: pointer;
-            }
-            button:hover:not(:disabled) { background: rgba(239, 68, 68, 0.22); }
-            button:disabled { opacity: 0.5; cursor: default; }
-        `;
-        doc.head.appendChild(style);
-
-        const header = doc.createElement('header');
-        const dot = doc.createElement('span');
-        dot.className = 'dot';
-        const onAir = doc.createElement('span');
-        onAir.textContent = 'ON AIR';
-        header.append(dot, onAir);
-
-        const main = doc.createElement('main');
-        const source = doc.createElement('div');
-        source.className = 'source';
-        source.textContent = 'Starting encoder…';
-        const metrics = doc.createElement('div');
-        metrics.className = 'metrics';
-        const fps = doc.createElement('span');
-        fps.textContent = '— fps';
-        const time = doc.createElement('span');
-        time.textContent = '0:00';
-        metrics.append(fps, time);
-        main.append(source, metrics);
-
-        const footer = doc.createElement('footer');
-        const stop = doc.createElement('button');
-        stop.type = 'button';
-        stop.textContent = 'Stop broadcast';
-        stop.disabled = true;
-        stop.addEventListener('click', () => {
-            stopFromOnAir();
-        });
-        footer.appendChild(stop);
-
-        doc.body.append(header, main, footer);
-
-        pipSource = source;
-        pipFps = fps;
-        pipTime = time;
-        pipStopBtn = stop;
-
-        win.addEventListener('pagehide', () => {
-            if (onAirWindow !== win) return;
-            onAirWindow = null;
-            pipSource = null;
-            pipFps = null;
-            pipTime = null;
-            pipStopBtn = null;
-            // Closing the window is an explicit "I do not want it" — the
-            // checkbox must reflect reality or the next Start silently
-            // reopens the thing the operator just dismissed.
-            if (onAirCheckbox) onAirCheckbox.checked = false;
-            if (isPublishing && !pipWarned) {
-                pipWarned = true;
-                showToast('The On Air window was closed. Keep this tab visible — Chrome throttles hidden tabs.', 'warning');
-            }
-        });
-    }
-
-    function updateOnAirWindow(sourceLabel) {
-        if (!onAirWindow || onAirWindow.closed) return;
-        if (pipSource) pipSource.textContent = sourceLabel || 'Screen';
-        if (pipStopBtn) pipStopBtn.disabled = false;
-    }
-
-    function updateOnAirStats(stats) {
-        if (!onAirWindow || onAirWindow.closed) return;
-        if (pipFps) pipFps.textContent = `${Math.round(stats.fps)} fps`;
-        if (pipTime) pipTime.textContent = formatDuration(stats.uptimeMs);
-    }
-
-    function closeOnAirWindow() {
-        const win = onAirWindow;
-        onAirWindow = null;
-        pipSource = null;
-        pipFps = null;
-        pipTime = null;
-        pipStopBtn = null;
-        if (win && !win.closed) {
-            try { win.close(); } catch (err) { /* already closing */ }
-        }
-    }
-
-    async function stopFromOnAir() {
-        if (!isPublishing || isTearingDown) return;
-        await stopBroadcast();
-        setStatus('idle', 'Stopped');
-        refreshTransport(stoppedNote());
-        showToast('Broadcast stopped.', 'info');
     }
 
     // ==========================================================================
@@ -1072,7 +858,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // Broadcast start / stop
     // ==========================================================================
 
-    async function startPublishing(pipPromise, wantsOnAir) {
+    async function startPublishing() {
         if (canBroadcast === false) {
             throw new Error('Broadcasting is unavailable on this server.');
         }
@@ -1090,9 +876,20 @@ document.addEventListener('DOMContentLoaded', () => {
             throw new Error('Another publisher is live. Stop OBS (or whatever is publishing) to broadcast from here.');
         }
 
-        const dims = resolveDimensions();
+        let dims = resolveDimensions();
         const fps = Number(framerateSelect ? framerateSelect.value : 24) || 24;
         const bitrateKbps = Number(bitrateSlider ? bitrateSlider.value : 4000) || 4000;
+        // A remote page publishes back through the Cloudflare tunnel, whose
+        // uplink is the bottleneck. 1080p at the local default is more than it
+        // can carry, so cap the remote profile; the client still lowers the
+        // bitrate further when its own POST measurements say it must.
+        if (hostPage === false && dims.height > 720) {
+            dims = { width: 1280, height: 720 };
+        }
+        const remoteBitrateCap = fps >= 50 ? 1500 : 1000;
+        const effectiveBitrateKbps = hostPage === false
+            ? Math.min(bitrateKbps, remoteBitrateCap)
+            : bitrateKbps;
         const audioBitrate = Number(audioBitrateSelect ? audioBitrateSelect.value : 128000) || 128000;
         const cbr = !cbrCheckbox || cbrCheckbox.checked;
         const contentHint = currentContentHint();
@@ -1124,6 +921,13 @@ document.addEventListener('DOMContentLoaded', () => {
 
         audioTapFailed = false;
 
+        // "Live" means the relay parsed a frame, not merely that the page
+        // created a session. On a remote uplink the first POST can take
+        // seconds, and claiming Live before it lands sends the operator to a
+        // viewer that still says "Waiting for the stream".
+        let relayLiveResolve = () => {};
+        const relayLive = new Promise((resolve) => { relayLiveResolve = resolve; });
+
         let localPublisher = null;
         try {
             localPublisher = window.StudioIngest.createPublisher({
@@ -1131,8 +935,9 @@ document.addEventListener('DOMContentLoaded', () => {
                 width: dims.width,
                 height: dims.height,
                 fps,
-                bitrate: bitrateKbps * 1000,
+                bitrate: effectiveBitrateKbps * 1000,
                 audioBitrate,
+                remote: hostPage === false,
                 cbr,
                 contentHint,
                 audioContext: tapContext,
@@ -1142,12 +947,13 @@ document.addEventListener('DOMContentLoaded', () => {
                         handlePublisherError(detail.message || 'The broadcast failed.');
                     } else if (type === 'audio-unavailable') {
                         audioTapFailed = true;
+                    } else if (type === 'relay-live') {
+                        relayLiveResolve(true);
                     }
                 }
             });
         } catch (err) {
             teardownAudioGraph();
-            closeOnAirWindow();
             throw err;
         }
 
@@ -1158,7 +964,6 @@ document.addEventListener('DOMContentLoaded', () => {
             if (publisher === localPublisher) publisher = null;
             try { await localPublisher.stop(); } catch (stopErr) { /* already gone */ }
             teardownAudioGraph();
-            closeOnAirWindow();
             throw err;
         }
 
@@ -1174,35 +979,33 @@ document.addEventListener('DOMContentLoaded', () => {
             publisher = null;
             try { await localPublisher.stop(); } catch (stopErr) { /* already gone */ }
             teardownAudioGraph();
-            closeOnAirWindow();
             throw new Error('The screen capture ended before the broadcast started.');
         }
 
         isPublishing = true;
         otherPublisherLive = false;
         setBusy(false);
-        setStatus('live', 'Live');
+        setStatus('connecting', 'Connecting');
         setEncoderControlsLocked(true);
-        refreshTransport();
+        refreshTransport('Waiting for the relay to receive frames…');
         if (meters) meters.hidden = false;
         startLevelMeter();
         startStatsLoop();
-        updateOnAirWindow(sourceInfoText ? sourceInfoText.textContent : 'Screen');
 
-        let pip = null;
-        if (pipPromise) {
-            try { pip = await pipPromise; } catch (err) { pip = null; }
-        }
-        if (pip) {
-            // The window is built asynchronously; the first update above ran
-            // before it existed, so set the source and enable Stop again.
-            updateOnAirWindow(sourceInfoText ? sourceInfoText.textContent : 'Screen');
-        }
-        const pipNote = pip
-            ? ''
-            : (wantsOnAir
-                ? ' Keep this tab visible — the On Air window could not open, and Chrome throttles hidden tabs.'
-                : ' Keep this tab visible while you broadcast — background encoding is off.');
+        // Wait for the first accepted frame, but do not fail the broadcast if
+        // it takes longer than this window: the pump is still running and the
+        // later resolution below turns the badge Live when it arrives.
+        const confirmed = await Promise.race([
+            relayLive.then(() => true),
+            new Promise((resolve) => setTimeout(() => resolve(false), 12000))
+        ]);
+        if (publisher !== localPublisher || !localPublisher.running) return;
+        relayLive.then(() => {
+            if (publisher === localPublisher && localPublisher.running) {
+                setStatus('live', 'Live');
+                refreshTransport();
+            }
+        });
 
         let audioNote;
         let kind = 'info';
@@ -1221,10 +1024,20 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         }
 
-        showToast(
-            `Broadcasting H.264 at ${dims.width}×${dims.height}, ${fps} fps${audioNote}.${pipNote}`,
-            kind
-        );
+        if (confirmed) {
+            setStatus('live', 'Live');
+            refreshTransport();
+            showToast(
+                `Broadcasting H.264 at ${dims.width}×${dims.height}, ${fps} fps${audioNote}.`,
+                kind
+            );
+        } else {
+            setStatus('connecting', 'Waiting for relay');
+            refreshTransport('The relay has not received frames yet. '
+                + 'The badge turns Live when the upload catches up.');
+            showToast('The relay has not received frames yet. The uplink is slow; '
+                + 'the broadcast will go live when the upload catches up.', 'warning');
+        }
     }
 
     async function handlePublisherError(message) {
@@ -1246,7 +1059,6 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             stopStatsLoop();
             stopLevelMeter();
-            closeOnAirWindow();
 
             const active = publisher;
             publisher = null;
@@ -1346,8 +1158,6 @@ document.addEventListener('DOMContentLoaded', () => {
                 + `${stats.droppedAudio || 0} audio frames dropped.`;
         }
         if (meterKeyframes) meterKeyframes.textContent = String(stats.keyframes || 0);
-
-        updateOnAirStats(stats);
     }
 
     // ==========================================================================
@@ -1535,35 +1345,6 @@ document.addEventListener('DOMContentLoaded', () => {
                 applyGainValues();
             });
         }
-
-        if (onAirCheckbox) {
-            // A change event is a user gesture, so the PiP can be opened (or
-            // closed) mid-broadcast. Before Start the choice is only stored;
-            // the Start handler opens the window in its own click gesture.
-            onAirCheckbox.addEventListener('change', () => {
-                if (!isPublishing) return;
-                if (onAirCheckbox.checked) {
-                    openOnAirWindow().then((win) => {
-                        if (!win) {
-                            onAirCheckbox.checked = false;
-                            showToast('The On Air window could not open in this browser. Keep this tab visible while broadcasting.', 'warning');
-                            return;
-                        }
-                        // The operator can stop or untick while the window is
-                        // being built. closeOnAirWindow() clears the handle
-                        // first, so the pagehide warning does not fire twice.
-                        if (!isPublishing || !onAirCheckbox.checked) {
-                            closeOnAirWindow();
-                            return;
-                        }
-                        updateOnAirWindow(sourceInfoText ? sourceInfoText.textContent : 'Screen');
-                    });
-                } else {
-                    closeOnAirWindow();
-                    showToast('On Air window closed. Keep this tab visible — Chrome throttles hidden tabs.', 'info');
-                }
-            });
-        }
     }
 
     function initTransport() {
@@ -1598,16 +1379,6 @@ document.addEventListener('DOMContentLoaded', () => {
                     return;
                 }
 
-                // Document PiP must be requested in the click's gesture, before
-                // the first await (the mic prompt and the session POST both
-                // come later). It is opt-in: opening an always-on-top window
-                // unasked is worse than the throttling it prevents for an
-                // operator who keeps this tab visible.
-                pipWarned = false;
-                backgroundThrottleWarned = false;
-                const wantsOnAir = Boolean(onAirCheckbox && onAirCheckbox.checked);
-                const pipPromise = wantsOnAir ? openOnAirWindow() : Promise.resolve(null);
-
                 isStarting = true;
                 refreshTransport('Starting the encoder…');
                 setBusy(true, 'Starting the encoder…');
@@ -1618,7 +1389,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     if (!hasSource()) {
                         throw new Error('The screen capture ended before the broadcast started.');
                     }
-                    await startPublishing(pipPromise, wantsOnAir);
+                    await startPublishing();
                 } catch (err) {
                     console.error('[Studio] Failed to start broadcasting:', err);
                     const active = publisher;
@@ -1627,7 +1398,6 @@ document.addEventListener('DOMContentLoaded', () => {
                         try { await active.stop(); } catch (stopErr) { /* already gone */ }
                     }
                     teardownAudioGraph();
-                    closeOnAirWindow();
                     isPublishing = false;
                     setBusy(false);
                     setStatus('error', 'Failed');
@@ -1688,7 +1458,6 @@ document.addEventListener('DOMContentLoaded', () => {
         if (active) {
             active.stop({ keepalive: true }).catch(() => {});
         }
-        closeOnAirWindow();
         stopStatsLoop();
         stopLevelMeter();
         isPublishing = false;
@@ -1715,19 +1484,11 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     document.addEventListener('visibilitychange', () => {
-        if (!isPublishing) return;
-        const onAirOpen = Boolean(onAirWindow && !onAirWindow.closed);
-        if (document.hidden) {
-            console.log(onAirOpen
-                ? '[Studio] Tab backgrounded; the On Air window keeps the encoder running.'
-                : '[Studio] Tab backgrounded without an On Air window; Chrome will throttle the encoder.');
-        } else {
-            updateStats();
-            if (!onAirOpen && !backgroundThrottleWarned) {
-                backgroundThrottleWarned = true;
-                showToast('Chrome throttled the encoder while this tab was hidden. Tick “Keep encoding when I switch away” before your next broadcast to avoid dropped frames.', 'warning');
-            }
-        }
+        if (!isPublishing || document.hidden) return;
+        // The encoder is driven by its worker heartbeat while hidden, so the
+        // meters may have been showing a throttled page timer. Refresh them
+        // as soon as the tab is visible again.
+        updateStats();
     });
 
     // ==========================================================================

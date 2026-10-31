@@ -172,6 +172,11 @@ function evaluateConst(name) {
 function compileFunction(name, sandbox) {
     const source = extractFunction(name);
     const context = vm.createContext(sandbox, { name: `app.js#${name}` });
+    if (name !== 'pathTrackNames') {
+        const trackHelper = extractFunction('pathTrackNames');
+        vm.runInContext(`globalThis.pathTrackNames = (${trackHelper});`, context,
+            { filename: 'app.js#pathTrackNames' });
+    }
     const fn = vm.runInContext(`(${source})`, context, { filename: `app.js#${name}` });
     if (typeof fn !== 'function') throw new Error(`${name} did not evaluate to a function`);
     return { fn, sandbox: context };
@@ -996,6 +1001,13 @@ Object.assign(cases, {
         // to the source path rather than crashing or waiting forever.
         const noTracks = items([ready('live')]);
         assertEqual(fn(noTracks, false), 'live', 'missing tracks must not block playback');
+
+        const tracks2Source = items([{
+            name: 'live', ready: true, online: true,
+            tracks2: [{ codec: 'H264' }, { codecName: 'Opus' }]
+        }]);
+        assertEqual(fn(tracks2Source, true), 'live',
+            'tracks2 codec metadata must select the native H264 path');
 
         // The Media Capabilities probe refines the choice: a browser that
         // supports AV1 only in software would stutter at high resolution, so
@@ -5701,6 +5713,39 @@ Object.assign(cases, {
         assertEqual(pure.backpressureDecision('audio', hardLimit + 1), 'abort',
             'a queue past the hard limit means the relay is not reading at all');
         assertEqual(pure.backpressureDecision('video', hardLimit + 1), 'abort');
+
+        // A slow uplink keeps a much smaller video queue than localhost, so a
+        // stalled POST cannot leave tens of seconds of stale video behind.
+        assertEqual(pure.backpressureDecision('video', 500 * 1024, 512 * 1024), 'accept');
+        assertEqual(pure.backpressureDecision('video', 512 * 1024 + 1, 512 * 1024), 'drop');
+        assertEqual(pure.backpressureDecision('video', 2 * 1024 * 1024, 512 * 1024), 'drop');
+        assertEqual(pure.backpressureDecision('audio', 2 * 1024 * 1024, 512 * 1024), 'accept',
+            'a video-only limit must never discard audio');
+    },
+
+    'studio-ingest-adapts-batches-and-bitrate-to-the-uplink'() {
+        const pure = studioIngestPure();
+        assertEqual(pure.adaptiveBatchBytes(0), 256 * 1024,
+            'before a measurement the full batch is safe');
+        // ~1 Mbps: 1.5 seconds is ~187 KB.
+        assertEqual(pure.adaptiveBatchBytes(125000), 187500);
+        // A very slow link still sends a full batch, never a tiny RTT-dominated one.
+        assertEqual(pure.adaptiveBatchBytes(1000), 128 * 1024);
+        // A fast link is capped so a batch cannot become a multi-second blob.
+        assertEqual(pure.adaptiveBatchBytes(10 * 1024 * 1024), 256 * 1024);
+
+        assertEqual(pure.sustainableBitrate(0), 0);
+        assertEqual(pure.sustainableBitrate(125000), 750000,
+            'the sustainable rate keeps 25% headroom');
+
+        // 1 Mbps uplink, 4 Mbps request: the encoder must come down.
+        assertEqual(pure.adaptiveEncoderBitrate(4000000, 4000000, 125000), 750000);
+        // Already below the sustainable rate: hold, do not oscillate.
+        assertEqual(pure.adaptiveEncoderBitrate(4000000, 700000, 125000), 700000);
+        // A fast link raises gradually instead of jumping to the request.
+        assertEqual(pure.adaptiveEncoderBitrate(4000000, 1000000, 1000000), 1250000);
+        // The floor keeps a bad link producing frames.
+        assertEqual(pure.adaptiveEncoderBitrate(4000000, 4000000, 1000), 500000);
     },
 
     'studio-ingest-batches-whole-frames-only': async () => {
