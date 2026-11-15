@@ -11,14 +11,15 @@
    the browser's own encoder produce the RTP. On this laptop that path topped
    out near 16 fps on every codec, while the same GPU's H.264 encoder reached
    170+ fps through WebCodecs. The ceiling was the WebRTC encoder, not the
-   screen. The page now encodes H.264 itself, posts the encoded access units to
-   studio_ingest.js, and a local ffmpeg copies the video (no re-encode) into
-   MediaMTX over RTSP. OBS keeps publishing over WHIP exactly as before.
+   screen. The page now encodes H.264 itself and posts the encoded access units
+   to studio_ingest.js, whose ffmpeg re-encodes them to the selected CBR
+   profile and publishes into MediaMTX over RTSP. OBS keeps publishing over
+   WHIP exactly as before.
 
    The pieces:
      studio_ingest_client.js  capture -> OffscreenCanvas -> VideoEncoder
                               -> framed batched POSTs -> status polling
-     studio_ingest.js         named pipes -> ffmpeg -c:v copy + PCM -> Opus
+     studio_ingest.js         named pipes -> ffmpeg libx264 CBR + PCM -> Opus
                               -> rtsp://127.0.0.1:8554/live
 
    Background tabs
@@ -63,11 +64,12 @@ document.addEventListener('DOMContentLoaded', () => {
     };
 
     const DEFAULT_NOTICE = {
-        title: 'Hardware H.264, encoded once',
-        body: 'This page captures the screen, encodes it with the GPU, and hands the encoded frames '
-            + 'to the relay on the machine serving this page, which publishes to the same '
-            + '<code>live</code> path OBS uses. No second encode and no WebRTC ceiling. A remote '
-            + 'browser sends the encoded frames through the same tunnel as the stream.',
+        title: 'H.264, bitrate enforced at the relay',
+        body: 'This page captures the screen and encodes H.264 with the GPU, then hands the frames '
+            + 'to the relay on the machine serving this page. The relay re-encodes to the exact '
+            + 'resolution, frame rate and CBR bitrate you selected before publishing to the same '
+            + '<code>live</code> path OBS uses. A remote browser sends the encoded frames through '
+            + 'the same tunnel as the stream.',
         foot: 'Defaults match the OBS profile: 1920&times;1080, 24 fps, CBR 4 Mbps, 1 s keyframes. '
             + 'Encoding keeps running when you switch away from this tab; no extra window '
             + 'opens and nothing needs to be ticked before you start.',
@@ -107,6 +109,8 @@ document.addEventListener('DOMContentLoaded', () => {
     const micGainValue = document.getElementById('mic-gain-value');
     const micGainRow = document.getElementById('mic-gain-row');
     const systemAudioCheckbox = document.getElementById('chk-system-audio');
+    const systemAudioLabel = document.getElementById('system-audio-label');
+    const audioRecoveryBtn = document.getElementById('btn-audio-recovery');
     const systemGain = document.getElementById('system-gain');
     const systemGainValue = document.getElementById('system-gain-value');
     const systemGainRow = document.getElementById('system-gain-row');
@@ -147,6 +151,12 @@ document.addEventListener('DOMContentLoaded', () => {
 
     let displayStream = null;
     let micStream = null;
+
+    // Tracks a deliberate operator choice, not the automatic mute that happens
+    // when a pick returns no display audio. Without this, re-picking a source
+    // that does have audio would leave the system-audio switch off and the
+    // broadcast silent even though the capture is carrying sound.
+    let systemAudioUserMuted = false;
 
     let audioContext = null;
     let micSourceNode = null;
@@ -344,10 +354,24 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         });
         if (encoderHint) {
-            encoderHint.textContent = locked
-                ? 'Settings are fixed for this broadcast. Stop to change resolution, frame rate, bitrate or CBR.'
-                : 'Settings are locked in when you go live. Leave ~25% of your upload free.';
+            updateEncoderHint(locked);
         }
+    }
+
+    // A remote page no longer gets a silent 720p / 1.5 Mbps ceiling. It gets
+    // the profile it selected, and the publisher's uplink sampler is allowed
+    // to lower only the encoder bitrate if the tunnel cannot carry it. Say
+    // that in the UI so the automatic adaptation is not mistaken for the old
+    // setting-ignoring bug.
+    function updateEncoderHint(locked) {
+        if (!encoderHint) return;
+        const base = locked
+            ? 'Settings are fixed for this broadcast. Stop to change resolution, frame rate, bitrate or CBR.'
+            : 'Settings are locked in when you go live. Leave ~25% of your upload free.';
+        encoderHint.textContent = hostPage === false
+            ? base + ' Remote page: the selected resolution and bitrate start the encoder; '
+                + 'if the uplink cannot carry that bitrate, it adapts down automatically.'
+            : base;
     }
 
     // ==========================================================================
@@ -380,6 +404,7 @@ document.addEventListener('DOMContentLoaded', () => {
             setNotice(UNAVAILABLE_NOTICE);
             setStatus('error', 'Unavailable');
         }
+        updateEncoderHint(false);
         refreshTransport();
 
         if (!canBroadcast) return;
@@ -655,15 +680,39 @@ document.addEventListener('DOMContentLoaded', () => {
         const requestedFps = Number(framerateSelect ? framerateSelect.value : 24) || 24;
         const videoConstraints = captureConstraints(requestedFps);
 
+        // Chrome reads these audio and surface preferences from the TOP level
+        // of DisplayMediaStreamOptions, not from the audio/video constraint
+        // dictionaries. Unknown dictionary members are silently ignored. The
+        // audio dictionary is what puts the audio controls in the picker:
+        //   * Screen pane: "Share system audio" (systemAudio)
+        //   * Window pane: "Share system audio" (windowAudio: 'system')
+        //   * Tab pane: "Share tab audio" on the tab itself (audio)
+        // `audioSelection: 'preferred'` tells Chrome the audio is part of the
+        // broadcast, not an afterthought the picker can quietly drop. On
+        // Chrome 157, omitting it produced a stream with no audio track even
+        // when the picker's audio switch was on, so it stays.
+        //
+        // The three processing flags are explicit, not cosmetic: with the
+        // default `audio: true`, Windows loopback arrives with echo
+        // cancellation, noise suppression and automatic gain all enabled.
+        // That is speech tuning and it pumps, gates and hollows out music and
+        // game audio. Asking for all three off makes Chrome deliver the
+        // loopback signal clean (and, usefully, stereo).
         const constraints = {
             video: Object.assign({}, videoConstraints, {
-                displaySurface: selectedMode,
-                surfaceSwitching: 'include',
-                selfBrowserSurface: 'exclude'
+                displaySurface: selectedMode
             }),
-            // System/tab audio is offered by the picker itself. The resolved
-            // stream is the only authority on whether it exists.
-            audio: { systemAudio: 'include' }
+            audio: {
+                echoCancellation: false,
+                noiseSuppression: false,
+                autoGainControl: false
+            },
+            systemAudio: 'include',
+            windowAudio: 'system',
+            monitorTypeSurfaces: 'include',
+            audioSelection: 'preferred',
+            surfaceSwitching: 'include',
+            selfBrowserSurface: 'exclude'
         };
 
         let stream;
@@ -684,6 +733,14 @@ document.addEventListener('DOMContentLoaded', () => {
         displayStream = stream;
         const videoTrack = videoTracks[0];
         if ('contentHint' in videoTrack) videoTrack.contentHint = currentContentHint();
+
+        // `music` is the browser's promise not to treat this as a voice call.
+        // The constraints above already turn the DSP off at the source; the
+        // hint keeps any later processing on the same page from switching it
+        // back on.
+        stream.getAudioTracks().forEach((track) => {
+            if ('contentHint' in track) track.contentHint = 'music';
+        });
 
         // The user can end the share from the browser's own bar without ever
         // touching this page. `ended` is the only signal for that: calling
@@ -792,28 +849,68 @@ document.addEventListener('DOMContentLoaded', () => {
         }, delayMs);
     }
 
+    function updateAudioLabels() {
+        if (systemAudioLabel) {
+            systemAudioLabel.textContent = selectedMode === 'browser' ? 'Tab audio' : 'System audio';
+        }
+    }
+
     function syncAudioAvailability() {
         const tracks = displayStream ? displayStream.getAudioTracks() : [];
         const hasDisplayAudio = tracks.some((track) => track.readyState === 'live');
+        updateAudioLabels();
         if (systemAudioCheckbox) {
             systemAudioCheckbox.disabled = !hasDisplayAudio;
-            if (!hasDisplayAudio) systemAudioCheckbox.checked = false;
+            if (hasDisplayAudio) {
+                // Re-check only when the operator did not mute it deliberately.
+                // The automatic mute below must not survive the next pick.
+                if (!systemAudioUserMuted) systemAudioCheckbox.checked = true;
+            } else {
+                systemAudioCheckbox.checked = false;
+            }
         }
         if (systemGain) systemGain.disabled = !hasDisplayAudio;
         if (systemGainRow) systemGainRow.style.opacity = hasDisplayAudio ? '1' : '0.45';
+        if (audioRecoveryBtn) audioRecoveryBtn.hidden = hasDisplayAudio || !displayStream;
+        refreshAudioHint();
+    }
 
-        const note = getPlatformAudioNote(hasDisplayAudio);
-        if (audioHint && note) audioHint.textContent = note;
+    function refreshAudioHint() {
+        if (!audioHint) return;
+        const tracks = displayStream ? displayStream.getAudioTracks() : [];
+        const hasDisplayAudio = tracks.some((track) => track.readyState === 'live');
+        // A display track with no audio track means the picker offered the
+        // audio control and it was left unticked (or the platform does not
+        // support audio for that surface). Say which control to look for
+        // instead of making the user guess.
+        audioHint.textContent = getPlatformAudioNote(hasDisplayAudio);
     }
 
     function getPlatformAudioNote(hasDisplayAudio) {
-        if (!hasDisplayAudio) {
-            if (navigator.platform && /Mac/i.test(navigator.platform)) {
-                return 'System audio was not shared. Chrome can capture tab audio on macOS, but not whole-system audio — share a tab, or use a microphone.';
-            }
-            return 'No system or tab audio was shared. Tick "Share tab audio" / "Share system audio" in the picker, or use a microphone.';
+        const mac = /Mac/i.test(navigator.platform || '');
+        const mic = Boolean(micCheckbox && micCheckbox.checked);
+        if (hasDisplayAudio) {
+            const source = selectedMode === 'browser' ? 'Tab audio' : 'System audio';
+            return mic
+                ? `${source} is being captured and mixed with the microphone.`
+                : `${source} is being captured. The microphone is off.`;
         }
-        return 'System audio is being captured and mixed with the microphone.';
+        if (selectedMode === 'browser') {
+            return 'This tab was shared without audio. Press "Pick again with audio" below, then '
+                + 'leave "Share tab audio" on in the picker.';
+        }
+        if (selectedMode === 'window') {
+            return mac
+                ? 'This window was shared without audio. Chrome on macOS may not offer window audio; '
+                    + 'share a tab that is playing sound instead, or use a microphone.'
+                : 'This window was shared without audio. Press "Pick again with audio" below, then '
+                    + 'leave "Share system audio" on in the picker.';
+        }
+        return mac
+            ? 'This screen was shared without audio. Chrome on macOS may not offer whole-system audio; '
+                + 'share a tab that is playing sound instead, or use a microphone.'
+            : 'This screen was shared without system audio. Press "Pick again with audio" below, then '
+                + 'leave "Share system audio" on in the picker.';
     }
 
     async function handleCaptureEnded() {
@@ -879,17 +976,13 @@ document.addEventListener('DOMContentLoaded', () => {
         let dims = resolveDimensions();
         const fps = Number(framerateSelect ? framerateSelect.value : 24) || 24;
         const bitrateKbps = Number(bitrateSlider ? bitrateSlider.value : 4000) || 4000;
-        // A remote page publishes back through the Cloudflare tunnel, whose
-        // uplink is the bottleneck. 1080p at the local default is more than it
-        // can carry, so cap the remote profile; the client still lowers the
-        // bitrate further when its own POST measurements say it must.
-        if (hostPage === false && dims.height > 720) {
-            dims = { width: 1280, height: 720 };
-        }
-        const remoteBitrateCap = fps >= 50 ? 1500 : 1000;
-        const effectiveBitrateKbps = hostPage === false
-            ? Math.min(bitrateKbps, remoteBitrateCap)
-            : bitrateKbps;
+        // The selected profile is the contract, on the host and on a remote
+        // page alike. An old remote-only 720p / 1-1.5 Mbps cap silently
+        // overrode the controls, so the operator changed a setting and the
+        // stream did not move. Throughput is handled where it can be measured:
+        // the publisher lowers only the encoder BITRATE when its POST samples
+        // say the uplink cannot carry the selected value. Resolution stays as
+        // chosen, and the UI says so for remote pages.
         const audioBitrate = Number(audioBitrateSelect ? audioBitrateSelect.value : 128000) || 128000;
         const cbr = !cbrCheckbox || cbrCheckbox.checked;
         const contentHint = currentContentHint();
@@ -935,7 +1028,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 width: dims.width,
                 height: dims.height,
                 fps,
-                bitrate: effectiveBitrateKbps * 1000,
+                bitrate: bitrateKbps * 1000,
                 audioBitrate,
                 remote: hostPage === false,
                 cbr,
@@ -1010,7 +1103,7 @@ document.addEventListener('DOMContentLoaded', () => {
         let audioNote;
         let kind = 'info';
         if (localPublisher.audioEnabled) {
-            audioNote = ' with audio';
+            audioNote = `, ${Math.round(audioBitrate / 1000)} kbps audio`;
         } else {
             kind = 'warning';
             if (audioTapFailed) {
@@ -1028,7 +1121,8 @@ document.addEventListener('DOMContentLoaded', () => {
             setStatus('live', 'Live');
             refreshTransport();
             showToast(
-                `Broadcasting H.264 at ${dims.width}×${dims.height}, ${fps} fps${audioNote}.`,
+                `Broadcasting H.264 at ${dims.width}×${dims.height}, ${fps} fps, `
+                    + `${bitrateKbps} kbps video${audioNote}.`,
                 kind
             );
         } else {
@@ -1112,6 +1206,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if (preview) preview.srcObject = null;
             if (sourceInfo) sourceInfo.hidden = true;
             if (previewEmpty) previewEmpty.hidden = false;
+            if (audioRecoveryBtn) audioRecoveryBtn.hidden = true;
         } else if (previewEmpty) {
             previewEmpty.hidden = true;
         }
@@ -1227,6 +1322,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 other.classList.toggle('active', isActive);
                 other.setAttribute('aria-checked', String(isActive));
             });
+            updateAudioLabels();
             syncRovingTabindex();
             // Re-picking is the only way to change the surface: getDisplayMedia
             // has no way to retarget an existing track.
@@ -1334,11 +1430,13 @@ document.addEventListener('DOMContentLoaded', () => {
                     showToast('Mic source changes apply on the next broadcast; the level is live.', 'info');
                 }
                 applyGainValues();
+                refreshAudioHint();
             });
         }
 
         if (systemAudioCheckbox) {
             systemAudioCheckbox.addEventListener('change', () => {
+                systemAudioUserMuted = !systemAudioCheckbox.checked;
                 if (isPublishing) {
                     showToast('System audio changes apply on the next broadcast; the level is live.', 'info');
                 }
@@ -1350,6 +1448,16 @@ document.addEventListener('DOMContentLoaded', () => {
     function initTransport() {
         if (pickSourceBtn) {
             pickSourceBtn.addEventListener('click', () => {
+                if (isPublishing || isStarting) {
+                    showToast('Stop the broadcast before choosing a different source.', 'warning');
+                    return;
+                }
+                pickSource();
+            });
+        }
+
+        if (audioRecoveryBtn) {
+            audioRecoveryBtn.addEventListener('click', () => {
                 if (isPublishing || isStarting) {
                     showToast('Stop the broadcast before choosing a different source.', 'warning');
                     return;

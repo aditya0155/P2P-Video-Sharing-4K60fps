@@ -9,12 +9,12 @@
          URL and must never be indexed or linkable from a crawler. -->
     <meta name="robots" content="noindex, noimageindex">
     <title>Rydius Studio — Broadcast from this browser</title>
-    <meta name="description" content="Broadcast a screen, window or tab from the host or a remote browser with hardware H.264 and no install.">
+    <meta name="description" content="Broadcast a screen, window or tab from the host or a remote browser with H.264 and no install.">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Orbitron:wght@500;600;700&family=Fira+Code:wght@400;500&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
-    <link rel="stylesheet" href="/streaming/studio.css?v=3.0.4">
+    <link rel="stylesheet" href="/streaming/studio.css?v=3.0.6">
 </head>
 <body>
     <div class="ambient-bg" aria-hidden="true">
@@ -48,14 +48,15 @@
         <section class="studio-notice is-info" id="studio-notice" aria-labelledby="studio-notice-title">
             <div class="studio-notice-head">
                 <i class="fa-solid fa-bolt" id="studio-notice-icon" aria-hidden="true"></i>
-                <h2 class="studio-notice-title" id="studio-notice-title">Hardware H.264, encoded once</h2>
+                <h2 class="studio-notice-title" id="studio-notice-title">H.264, bitrate enforced at the relay</h2>
             </div>
 
             <p class="studio-notice-body" id="studio-notice-body">
-                This page captures the screen, encodes it with the GPU, and hands the encoded frames
-                to the relay on the machine serving this page, which publishes to the same
-                <code>live</code> path OBS uses. No second encode and no WebRTC ceiling. A remote
-                browser sends the encoded frames through the same tunnel as the stream.
+                This page captures the screen and encodes H.264 with the GPU, then hands the frames
+                to the relay on the machine serving this page. The relay re-encodes to the exact
+                resolution, frame rate and CBR bitrate you selected before publishing to the same
+                <code>live</code> path OBS uses. A remote browser sends the encoded frames through
+                the same tunnel as the stream.
             </p>
 
             <p class="studio-notice-foot" id="studio-notice-foot">
@@ -184,9 +185,14 @@
                         <span class="studio-meter-bar-label">Outgoing mix</span>
                     </div>
                     <p class="studio-hint" id="audio-hint" role="status">
-                        System audio is offered by the picker itself. If it is not offered, the stream
-                        is published video-only.
+                        The picker offers <strong>Share system audio</strong> for a screen or window, and
+                        <strong>Share tab audio</strong> on a tab that is playing sound. Leave it on when
+                        you pick. If the source arrives without audio, use <strong>Pick again with audio</strong>.
                     </p>
+                    <button class="studio-btn studio-btn-secondary studio-btn-block" id="btn-audio-recovery" type="button" hidden>
+                        <i class="fa-solid fa-rotate-right" aria-hidden="true"></i>
+                        <span>Pick again with audio</span>
+                    </button>
                 </div>
 
                 <div class="studio-group">
@@ -200,8 +206,9 @@
                         </div>
                     </div>
                     <p class="studio-hint" id="codec-hint">
-                        The GPU encodes H.264 once; ffmpeg copies those frames into the stream without
-                        re-encoding. AV1, VP9 and VP8 are not used on this path.
+                        The GPU captures and encodes H.264, then the host relay re-encodes it to your
+                        selected resolution, frame rate and bitrate. AV1, VP9 and VP8 are not used on
+                        this path.
                     </p>
 
                     <div class="studio-field">
@@ -284,7 +291,7 @@
 
     <!-- The ingest client defines window.StudioIngest, which studio.js uses.
          Classic scripts execute in order, so this must stay before studio.js. -->
-    <script src="/streaming/studio_ingest_client.js?v=3.0.4"></script>
-    <script src="/streaming/studio.js?v=3.0.4"></script>
+    <script src="/streaming/studio_ingest_client.js?v=3.0.6"></script>
+    <script src="/streaming/studio.js?v=3.0.6"></script>
 </body>
 </html>

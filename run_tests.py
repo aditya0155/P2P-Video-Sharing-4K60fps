@@ -2812,6 +2812,102 @@ class StudioPageChecks(_SiteUnderTest):
                 self.assertIn(control, self.studio_js)
         self.assertIn("Settings are fixed for this broadcast.", self.studio_js)
 
+    def test_studio_picker_asks_for_system_and_tab_audio_at_the_top_level(self):
+        """`systemAudio` is a DisplayMediaStreamOptions member, not a constraint.
+
+        Chrome's WebIDL dictionaries ignore unknown members, so the old
+        `audio: {systemAudio: 'include'}` requested an audio track but never
+        asked the picker to OFFER system audio. The top-level preferences plus
+        an audio dictionary are what show "Share system audio" on the
+        Screen/Window panes and "Share tab audio" on the Tab pane, and
+        `audioSelection: 'preferred'` is what makes Chrome 157 actually deliver
+        the track after the switch is left on.
+        """
+        for marker in ("audio: {",
+                       "echoCancellation: false,",
+                       "noiseSuppression: false,",
+                       "autoGainControl: false,",
+                       "systemAudio: 'include',",
+                       "windowAudio: 'system',",
+                       "monitorTypeSurfaces: 'include',",
+                       "audioSelection: 'preferred',",
+                       "surfaceSwitching: 'include',",
+                       "selfBrowserSurface: 'exclude'"):
+            with self.subTest(marker=marker):
+                self.assertIn(marker, self.studio_js)
+        self.assertNotIn("audio: { systemAudio", self.studio_js,
+                         "systemAudio must not be nested under audio again")
+        self.assertNotIn("audio: true,", self.studio_js,
+                         "audio: true leaves echo cancellation and AGC on "
+                         "for display audio")
+
+        # displaySurface is the one preference that really does live inside
+        # the video constraints.
+        picker = self.studio_js[self.studio_js.find("async function pickSource"):]
+        start = picker.find("const constraints = {")
+        self.assertGreater(start, 0, "the picker options were not found")
+        body = picker[start:start + 1400]
+        self.assertIn("displaySurface: selectedMode", body)
+        for marker in ("surfaceSwitching: 'include',", "selfBrowserSurface: 'exclude'"):
+            video_section = body[body.find("video: Object.assign"):body.find("audio: {")]
+            self.assertNotIn(marker, video_section,
+                             "surface options belong at the top level, not in video")
+
+        # Display audio is music/game audio, not a voice call.
+        self.assertIn("track.contentHint = 'music'", self.studio_js)
+
+        # The hint must name the exact controls the picker shows, and it must
+        # offer a real next action instead of ending at "re-pick it".
+        for marker in ("Share system audio", "Share tab audio", "Pick again with audio"):
+            with self.subTest(marker=marker):
+                self.assertIn(marker, self.studio_js)
+        self.assertIn("Share system audio", self.studio_html)
+        self.assertIn("Share tab audio", self.studio_html)
+        self.assertIn('id="btn-audio-recovery"', self.studio_html)
+        self.assertIn("systemAudioUserMuted", self.studio_js)
+
+    def test_studio_audio_recovery_rechecks_after_a_later_pick_with_audio(self):
+        """An automatic mute must not outlive the source that caused it."""
+        sync = self.studio_js[self.studio_js.find("function syncAudioAvailability"):]
+        sync = sync[:sync.find("function getPlatformAudioNote")]
+        self.assertIn("if (!systemAudioUserMuted) systemAudioCheckbox.checked = true;", sync)
+        self.assertIn("systemAudioUserMuted = !systemAudioCheckbox.checked;", self.studio_js)
+        transport = self.studio_js[self.studio_js.find("function initTransport"):]
+        recovery = transport[transport.find("if (audioRecoveryBtn)"):]
+        self.assertIn("pickSource();", recovery[:recovery.find("});")])
+
+    def test_studio_honours_selected_resolution_and_bitrate_on_remote_pages(self):
+        """No silent remote 720p / 1-1.5 Mbps cap may override the controls."""
+        for marker in ("remoteBitrateCap", "effectiveBitrateKbps",
+                       "dims = { width: 1280, height: 720 };"):
+            with self.subTest(marker=marker):
+                self.assertNotIn(marker, self.studio_js)
+        self.assertIn("bitrate: bitrateKbps * 1000,", self.studio_js)
+        self.assertIn("width: dims.width,", self.studio_js)
+        self.assertIn("height: dims.height,", self.studio_js)
+        self.assertIn("audioBitrate,", self.studio_js)
+        # Remote behaviour is still distinguished where it matters: the relay
+        # gets the burstier late-drop window, and the UI explains adaptation.
+        self.assertIn("remote: hostPage === false,", self.studio_js)
+        self.assertIn("adapts down automatically", self.studio_js)
+        self.assertIn("selected resolution and bitrate start the encoder", self.studio_js)
+        # The session request carries the same selected profile to ffmpeg.
+        for marker in ("width: this.width,", "height: this.height,",
+                       "bitrate: this.bitrate,", "audioBitrate: this.audioBitrate,"):
+            with self.subTest(marker=marker):
+                self.assertIn(marker, self.client_js)
+
+    def test_studio_audio_bitrate_reaches_ffmpeg_as_cbr(self):
+        """libopus defaults to VBR; the control must reach `-b:a` AND `-vbr off`."""
+        self.assertIn("'-b:a', String(config.audioBitrate),", self.ingest_js)
+        self.assertIn("'-vbr', 'off',", self.ingest_js)
+        self.assertIn("audioBitrate: clampInt(source.audioBitrate, 32000, 320000, 128000),",
+                      self.ingest_js)
+        self.assertIn("this.audioBitrate = Math.min(320000, Math.max(32000,",
+                      self.client_js)
+        self.assertIn('id="sel-audio-bitrate"', self.studio_html)
+        self.assertIn('option value="192000"', self.studio_html)
+
     def test_studio_never_closes_an_encoded_video_chunk(self):
         # EncodedVideoChunk has no close(); only VideoFrame does. Calling one
         # threw inside the encoder's output callback on every frame, so the
@@ -2852,38 +2948,60 @@ class StudioPageChecks(_SiteUnderTest):
         self.assertIn("method: 'DELETE'", fail)
         self.assertIn("keepalive: true", fail)
 
-    def test_studio_relay_copies_video_and_publishes_rtsp(self):
-        for marker in ("'-c:v', 'copy'",
-                       "'-f', 'rtsp'",
+    def test_studio_relay_reencodes_video_at_the_selected_bitrate(self):
+        for marker in ("'-f', 'rtsp'",
                        "'-rtsp_transport', 'tcp'",
                        "'-use_wallclock_as_timestamps', '1'",
                        "'-f', 'h264'",
                        "'-f', 's16le', '-ar', '48000', '-ac', '2'",
                        "'-application', 'lowdelay'",
                        "'-map', '0:v:0'",
-                       "'-map', '1:a:0'"):
+                       "'-map', '1:a:0'",
+                       "function selectVideoEncoder(pathToFfmpeg)",
+                       "name: 'libx264'",
+                       "'-preset', 'veryfast', '-tune', 'zerolatency'",
+                       "'-c:v', videoEncoder.name",
+                       "'-b:v', String(config.bitrate)",
+                       "'-maxrate', String(config.bitrate)",
+                       "'-bufsize', String(config.bitrate * 2)",
+                       "'-sc_threshold', '0'",
+                       "'-fps_mode', 'passthrough'",
+                       "videoEncoder: session.videoEncoder || 'copy'"):
             with self.subTest(marker=marker):
                 self.assertIn(marker, self.ingest_js)
         # Wallclock stamping is for the raw H.264 input only; applying it to PCM
         # produced non-monotonic DTS in testing.
         self.assertEqual(self.ingest_js.count("'-use_wallclock_as_timestamps', '1'"), 1)
-        self.assertNotIn("libx264", self.ingest_js)
+        # Copy is the last-resort fallback when no encoder can open, not the
+        # normal path: the selected bitrate must reach the RTSP output.
+        self.assertIn("args.push('-c:v', 'copy');", self.ingest_js)
+        self.assertIn("session.videoEncoder = videoEncoder ? videoEncoder.name : 'copy';",
+                      self.ingest_js)
 
     def test_studio_relay_paces_and_drops_late_video(self):
         for marker in ("const VIDEO_LATE_DROP_US = 300000;",
-                       "const VIDEO_MIN_WRITE_GAP_MS = 2;",
+                       "const VIDEO_MIN_WRITE_GAP_MS = 1;",
                        "const VIDEO_QUEUE_LIMIT = 4 * 1024 * 1024;",
+                       "const PLAYOUT_MARGIN_US = 20000;",
+                       "const MAX_WRITES_PER_TURN = 3;",
                        "const REMOTE_PLAYOUT_DELAY_US = 700000;",
                        "function pacingDecision(nowUs, dueUs, lateDropUs)",
-                       "session.mediaStartUs = nowUs + session.playoutDelayUs;",
+                       "function advancePlayoutClock(clock, arrivalUs, ptsUs, maxJitterUs, decayRate)",
+                       "function playoutDueUs(ptsUs, clock, marginUs)",
+                       "function videoNeedsResync(nowUs, mediaStartUs, firstPtsUs, headPtsUs, queuedFrames, lateUs",
                        "session.needKeyframe = true;",
-                       "function videoNeedsResync(nowUs, mediaStartUs, firstPtsUs, headPtsUs, queuedFrames, lateUs)",
-                       "session.mediaStartUs = resyncNowUs + session.playoutDelayUs;",
                        "session.resyncs += 1;",
-                       "containsIdr(item.payload)"):
+                       "containsIdr(item.payload)",
+                       "needKeyframe: Boolean(session.needKeyframe)"):
             with self.subTest(marker=marker):
                 self.assertIn(marker, self.ingest_js)
-        self.assertIn("if (status.needKeyframe) this.forceKeyframe = true;", self.client_js)
+        self.assertIn("if (accepted && accepted.needKeyframe) this._requestKeyframe();",
+                      self.client_js)
+        # A head-only resync is exactly the bug: it fired on every healthy
+        # batch and threw away the fresh tail. The emergency path must pass
+        # the NEWEST frame's due time too.
+        self.assertIn("session.videoQueue.length, session.lateDropUs, tail.dueUs)",
+                      self.ingest_js)
 
     def test_studio_relay_uses_one_active_session_and_replaces_it(self):
         self.assertIn("let activeId = null;", self.ingest_js)
@@ -2949,9 +3067,9 @@ class StudioPageChecks(_SiteUnderTest):
         versions = set(re.findall(
             r"/streaming/(?:studio\.css|studio\.js|studio_ingest_client\.js)\?v=([^\"']+)",
             self.studio_html))
-        self.assertEqual(versions, {"3.0.4"},
+        self.assertEqual(versions, {"3.0.6"},
                          "studio assets must share one cache version, got {}".format(versions))
-        self.assertIn('href="/streaming/studio?v=3.0.4"', self.html)
+        self.assertIn('href="/streaming/studio?v=3.0.6"', self.html)
         self.assertIn("addModule(`${WORKLET_URL}?v=3`)", self.client_js)
 
     def test_studio_does_not_change_the_obs_pipeline(self):
@@ -3014,6 +3132,12 @@ class StudioIngestClientChecks(unittest.TestCase):
 
     def test_start_failure_unwraps_json_and_takeover(self):
         run_js_check(self, "studio-ingest-start-failure-unwraps-json-and-takeover")
+
+    def test_tick_drains_every_due_frame_credit(self):
+        """A coarse Windows/background timer used to make _tick() emit one
+        frame per tick while capping frameBudget at 2, permanently discarding
+        the surplus: 60fps collapsed to ~32fps with no way to catch up."""
+        run_js_check(self, "studio-ingest-tick-drains-all-due-frame-credits")
 
     def test_batches_whole_frames_only(self):
         run_js_check(self, "studio-ingest-batches-whole-frames-only")
@@ -3483,20 +3607,59 @@ class StudioRelayChecks(unittest.TestCase):
             "assert.strictEqual(m.pacingDecision(1000000, 600000, 300000), 'drop');"
         )
 
-    def test_a_backed_up_video_queue_is_reanchored_not_drained(self):
-        """A wedged relay drops ~100% of frames forever. One late frame is a
-        hiccup; a queue whose head is late cannot recover by dropping frames
-        one at a time, because the frames that are due are the ones already
-        queued. Only a collapse-and-re-anchor reaches the live edge."""
+    def test_a_late_head_does_not_condemn_a_fresh_tail(self):
+        """The old live-edge resync tested the queue HEAD. One POST batch
+        covers ~300ms of media, so a perfectly healthy queue has a ~300ms-old
+        head and a 0ms-old tail. The resync therefore threw away ~18 FRESH
+        frames every 300ms, broke the H.264 reference chain, and asked for an
+        IDR each time: 60fps in, ~27fps decoded at the viewer. Only when the
+        NEWEST frame is stale may the queue be collapsed."""
         self._run(
-            # Healthy: head due now, nothing to do.
-            "assert.strictEqual(m.videoNeedsResync(1000000, 900000, 0, 100000, 2, 300000), false);"
-            # One frame late, or a single queued frame: the per-frame path owns it.
+            # 18 queued frames, head 500ms late, tail due now: healthy batch.
+            "assert.strictEqual(m.videoNeedsResync(1000000, 0, 0, 500000, 18, 300000, 1000000), false);"
+            # Even the newest frame is stale: the pipe is genuinely wedged.
+            "assert.strictEqual(m.videoNeedsResync(1000000, 0, 0, 500000, 18, 300000, 600000), true);"
+            # Single queued frame / unanchored clock: never a bulk drop.
             "assert.strictEqual(m.videoNeedsResync(1000000, 500000, 600000, 600000, 1, 300000), false);"
-            # Whole queue stale: re-anchor.
-            "assert.strictEqual(m.videoNeedsResync(1000000, 500000, 600000, 600000, 2, 300000), true);"
-            # Never before the first frame has anchored the clock.
             "assert.strictEqual(m.videoNeedsResync(1000000, null, 0, 100000, 5, 300000), false);"
+        )
+
+    def test_playout_clock_spreads_a_batch_at_the_media_rate(self):
+        """Six 18-frame bursts arriving every 300ms must be released as 108
+        evenly spaced frames, never 18 frames on one wall-clock tick (which
+        -use_wallclock_as_timestamps would stamp identically)."""
+        self._run(
+            "const step = 1000000 / 60;"
+            "let clock = null;"
+            "const releases = [];"
+            "for (let b = 0; b < 6; b++) {"
+            "  const arrival = 1000000 + b * 300000;"
+            "  for (let k = 0; k < 18; k++) {"
+            "    const pts = (b * 18 + k) * step;"
+            "    clock = m.advancePlayoutClock(clock, arrival, pts, 1000000, m.PLAYOUT_DECAY_RATE);"
+            "    releases.push(m.playoutDueUs(pts, clock, m.PLAYOUT_MARGIN_US));"
+            "  }"
+            "}"
+            "assert.strictEqual(releases.length, 108);"
+            "assert.ok(releases.every((due, i) => due >= 1000000 + Math.floor(i / 18) * 300000),"
+            "  'a frame was scheduled before it arrived');"
+            "assert.ok(releases.every((due, i) => i === 0 || Math.abs((due - releases[i-1]) - step) < 1),"
+            "  'a batched burst was not released at the media rate');"
+            "assert.ok(Math.abs((releases[17] - releases[0]) / 1000 - 283) < 2,"
+            "  'the 18-frame batch collapsed onto one clock tick');"
+        )
+
+    def test_playout_clock_absorbs_a_jitter_spike_and_recovers(self):
+        self._run(
+            "let c = m.advancePlayoutClock(null, 1000000, 100000, 1000000, m.PLAYOUT_DECAY_RATE);"
+            "assert.strictEqual(c.jitterUs, 0);"
+            "c = m.advancePlayoutClock(c, 1600000, 200000, 1000000, m.PLAYOUT_DECAY_RATE);"
+            "assert.strictEqual(c.jitterUs, 500000, 'a spike must raise the offset immediately');"
+            "const back = m.advancePlayoutClock(c, 1700000, 800000, 1000000, m.PLAYOUT_DECAY_RATE);"
+            "assert.ok(back.jitterUs < c.jitterUs && back.jitterUs >= 0,"
+            "  'the offset must decay once the link is quiet again');"
+            "const capped = m.advancePlayoutClock(c, 5000000, 0, 400000, m.PLAYOUT_DECAY_RATE);"
+            "assert.strictEqual(capped.jitterUs, 400000, 'jitter must be capped');"
         )
 
     def test_contains_idr_recognises_both_start_codes(self):
@@ -4519,8 +4682,10 @@ class ReceiverLagFixChecks(unittest.TestCase):
         self.assertIn("async function probeAv1DecodeSmooth()", app)
         self.assertIn("function chooseStreamPath(items, av1Capable, av1Smooth = true, preference = 'auto',",
                       app, "path selection must take the decode-quality and ABR arguments")
-        self.assertIn("h265Capable = true, h264Rescue = false)", app,
-                      "path selection must take the persisted decode-rescue verdict")
+        self.assertIn("h265Capable = true)", app,
+                      "path selection must take the H265 support argument")
+        self.assertNotIn("h264Rescue = false", app,
+                         "the removed persisted 720p verdict must not survive in path selection")
         # A legacy browser on an AV1-only broadcast must be told WHY nothing
         # plays instead of waiting on "connecting" forever.
         self.assertIn("renditionWaitPolls", app, "rendition wait counter missing")
@@ -4594,26 +4759,26 @@ class ReceiverLagFixChecks(unittest.TestCase):
         run_js_check(self, "decode-deficit-detection")
 
     def test_h264_rescue_path_preference(self):
-        """A rescued viewer starts (and ABR-upgrades) on the 720p rendition.
+        """No persisted verdict may route a viewer to a lower rendition.
 
-        The preference must never reroute an AAC source (where live-h264 is a
-        full-quality audio-rescue copy) or a non-H264 source.
+        The studio (H264 + Opus) always plays its native 1080p path; an AAC
+        (OBS) source always takes the full-resolution video-copy audio rescue.
+        Extra legacy arguments must be ignored, not resurrect the 720p ladder.
         """
         run_js_check(self, "h264-rescue-path-preference")
 
     def test_h264_rescue_verdict_expires(self):
-        """The persisted 720p verdict must be versioned and time-limited.
+        """The decode verdict is session-only now.
 
-        The first format was the bare string '1'. One bad join - most often a
-        viewer that arrived during the encoder's ramp - pinned that browser to
-        720p forever. Version 2 stores when the verdict was reached, expires
-        after 24 hours, and discards the old format so every existing viewer
-        gets one clean retest.
+        It used to be persisted in localStorage, so one transient hiccup could
+        pin a browser to 720p across reloads. The 720p rendition is gone, the
+        verdict is never written to storage, and any stale value is deleted at
+        startup.
         """
         run_js_check(self, "h264-rescue-verdict-expires")
 
     def test_decode_deficit_rescue_waits_out_the_startup_ramp(self):
-        """A new connection needs a grace period before the 720p rescue.
+        """A new connection needs a grace period before the decode rescue.
 
         The encoder takes a few seconds to settle. A viewer that joins during
         that ramp presents frames below its arrival rate for exactly the
@@ -4959,79 +5124,60 @@ class StreamingHardeningChecks(unittest.TestCase):
         cls.server = read_text(SERVER_PATH)
         cls.bridge = read_text(BRIDGE_PATH)
 
-    def test_bridge_publishes_an_audio_rescue_rendition(self):
+    def test_bridge_publishes_a_video_copy_audio_rescue_rendition(self):
         # An RTMP/SRT source carries AAC, which MediaMTX never serves to
         # WebRTC readers: the native path plays VIDEO-ONLY. The bridge must
-        # emit a second output with Opus audio so every viewer gets sound.
-        self.assertIn("extraOutputs", self.bridge, "audio-rescue output plan missing")
+        # publish a full-resolution H264 output that copies the source video
+        # untouched and only converts the audio to Opus.
         self.assertIn("function planTargets(", self.bridge, "multi-target helper missing")
         self.assertIn("'-c:v', 'copy'", self.bridge,
-                      "the H264 audio-rescue output must copy video (zero GPU cost)")
+                      "the H264 audio rescue must copy video (zero GPU cost)")
         self.assertIn("hasAudio && !hasOpusAudio", self.bridge)
         node = shutil.which("node")
         self.assertIsNotNone(node, "Node.js is required to exercise the bridge plan")
         script = (
             "const b=require('./codec_bridge.js');"
             "const p=b.decideBridge(['MPEG-4 Audio','H264']);"
-            "if(!p.extraOutputs||p.extraOutputs.length!==1) throw new Error('missing rescue output');"
-            "if(p.extraOutputs[0].target!=='live-h264') throw new Error('wrong rescue target');"
-            "if(p.extraOutputs[0].videoArgs.join(' ')!=='-c:v copy') throw new Error('rescue must copy video');"
+            "if(p.target!=='live-h264') throw new Error('wrong audio-rescue target');"
+            "if(p.extraOutputs&&p.extraOutputs.length) throw new Error('the copy must be the only output');"
+            "if(p.videoArgs.join(' ')!=='-c:v copy') throw new Error('audio rescue must copy video');"
+            "if(p.decode!==false) throw new Error('a copy plan must not start a decoder');"
             "const args=b.buildFfmpegArgs(p);"
             "const line=args.join(' ');"
-            "if(!line.includes('rtmp://127.0.0.1:1935/live-av1')) throw new Error('primary output missing');"
             "if(!line.includes('rtmp://127.0.0.1:1935/live-h264')) throw new Error('rescue output missing');"
-            "if((line.match(/-map 0:v:0/g)||[]).length!==2) throw new Error('each output needs its own maps');"
-            "if(b.planTargets(p).join(',')!=='live-av1,live-h264') throw new Error('planTargets wrong');"
+            "if(line.includes('rtmp://127.0.0.1:1935/live-av1')) throw new Error('H264 source must not publish AV1');"
+            "if((line.match(/-map 0:v:0/g)||[]).length!==1) throw new Error('wrong output map count');"
+            "if(b.planTargets(p).join(',')!=='live-h264') throw new Error('planTargets wrong');"
             "const r=b.decideBridge(['MPEG-4 Audio','AV1']);"
             "if(!r.extraOutputs||r.extraOutputs[0].target!=='live-av1') throw new Error('AV1-source rescue missing');"
         )
         result = subprocess.run([node, "-e", script], cwd=str(ROOT), capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
 
-    def test_bridge_publishes_a_720p_h264_decode_rescue(self):
-        """H264 + Opus sources get a smaller H264 rendition — and nothing else.
+    def test_bridge_does_not_transcode_h264_sources(self):
+        """H264 + Opus and video-only H264 need no companion rendition.
 
-        Firefox software-decodes 1080p60 H264 at ~24 fps on this host while
-        framesReceived stays ~60/s and packetsLost is 0 -- a decoder that is
-        simply too slow, which no buffer setting can fix. The bridge must
-        publish a 720p H264 rendition (re-encoded, unlike the AAC audio rescue
-        which copies video) so the player can move such a viewer down.
-
-        It must NOT also publish live-av1: encoding both outputs in one ffmpeg
-        cannot sustain 60 fps here. MediaMTX logged "reader is too slow", the
-        studio relay backpressured and dropped ~18 frames every 300 ms, and
-        viewers got ~30-35 fps while the studio meter still read 60.
+        The native path is already 1080p H264 with Opus audio (or no audio).
+        Publishing a 720p NVENC re-encode competed with OBS/the studio relay
+        and pinned viewers to a lower resolution; publishing a 1080p AV1
+        re-encode for OBS viewers caused the reported frame drops.
         """
         node = shutil.which("node")
         self.assertIsNotNone(node, "Node.js is required to exercise the bridge plan")
         script = (
             "const b=require('./codec_bridge.js');"
-            "const p=b.decideBridge(['H264','Opus'],{gopFrames:'30'});"
-            "if(p.target!=='live-h264') throw new Error('wrong primary target');"
-            "if(p.extraOutputs&&p.extraOutputs.length) throw new Error('the studio must not publish extra outputs');"
-            "if(p.videoArgs.join(' ')==='-c:v copy') throw new Error('the decode rescue must re-encode');"
-            "if(p.videoArgs[p.videoArgs.indexOf('-c:v')+1]!=='h264_nvenc') throw new Error('rescue must encode H264');"
-            "if(p.videoArgs[p.videoArgs.indexOf('-b:v')+1]!=='2500k') throw new Error('rescue bitrate wrong');"
-            "if(p.videoArgs[p.videoArgs.indexOf('-bf')+1]!=='0') throw new Error('rescue must not use B-frames');"
-            "if(p.scale.maxWidth!==1280||p.scale.maxHeight!==720) throw new Error('rescue must be 720p');"
-            "if(b.planTargets(p).join(',')!=='live-h264') throw new Error('planTargets wrong');"
-            "const sw=b.buildFfmpegArgs(p);"
-            "if(sw.join(' ').includes('live-av1')) throw new Error('studio bridge must not publish live-av1');"
-            "const vf=sw.indexOf('-vf');"
-            "if(vf===-1||!sw[vf+1].startsWith('scale=')) throw new Error('software decode needs the CPU scale filter');"
-            "if(!sw[vf+1].includes('min(1280,iw)')||!sw[vf+1].includes('min(720,ih)')) "
-            "throw new Error('the scale must be capped, never upscaling');"
-            "if(!sw[vf+1].includes('force_divisible_by=2')) throw new Error('yuv420p needs even dimensions');"
-            "const gpu=b.buildFfmpegArgs(p,{},b.pickDecoderArgs('H264',{gpuDecoders:['h264_cuvid']}));"
-            "const gvf=gpu.indexOf('-vf');"
-            "if(gvf===-1||!gpu[gvf+1].startsWith('scale=')) "
-            "throw new Error('cuvid frames are system-memory nv12, so the rescue must use CPU scale');"
-            "const silent=b.decideBridge(['H264']);"
-            "if(b.planTargets(silent).join(',')!=='live-h264') "
-            "throw new Error('video-only H264 must publish only the 720p rescue');"
+            "if(b.decideBridge(['H264','Opus'])!==null) "
+            "throw new Error('the studio must not publish a companion rendition');"
+            "if(b.decideBridge(['H264'])!==null) "
+            "throw new Error('video-only H264 must not publish a companion rendition');"
             "const aac=b.decideBridge(['MPEG-4 Audio','H264']);"
-            "if(aac.extraOutputs[0].videoArgs.join(' ')!=='-c:v copy') "
-            "throw new Error('the AAC audio rescue must keep copying video');"
+            "if(aac.target!=='live-h264'||aac.videoArgs.join(' ')!=='-c:v copy') "
+            "throw new Error('H264+AAC must publish the video-copy audio rescue');"
+            "if(aac.extraOutputs&&aac.extraOutputs.length) "
+            "throw new Error('the audio rescue must be the only output');"
+            "const av1=b.decideBridge(['AV1','Opus']);"
+            "if(av1.target!=='live-h264'||!av1.videoArgs.includes('h264_nvenc')) "
+            "throw new Error('AV1 sources still need the H264 fallback');"
         )
         result = subprocess.run([node, "-e", script], cwd=str(ROOT), capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
@@ -5405,8 +5551,8 @@ class EndToEndBridgeChecks(unittest.TestCase):
     """Opt-in END-TO-END check on the real machine: boots the bundled
     MediaMTX with free ports, lets the runOnAvailable hook launch
     codec_bridge.js for real, publishes a synthetic H264+AAC broadcast with
-    the bundled ffmpeg, and verifies both renditions come up (live-av1 with
-    NVENC AV1 + Opus, live-h264 with the video-copy audio rescue) — plus
+    the bundled ffmpeg, and verifies the only companion rendition is
+    live-h264 (video copy + Opus audio rescue) — no live-av1 re-encode — plus
     that the bridge re-fires across an OBS stop/start cycle.
 
     Runs only when RYDIUS_E2E=1 (it takes ~60s and needs the GPU encoders);
@@ -5439,10 +5585,11 @@ class StudioSixtyFpsEndToEndChecks(unittest.TestCase):
 
     Boots an isolated MediaMTX + server.js, launches a headed Chrome,
     captures the actual desktop through getDisplayMedia, broadcasts at
-    60 fps, and joins the real viewer. It fails if the bridge publishes
-    live-av1 alongside live-h264, if the relay drops/resyncs, or if the
-    viewer receives/decodes less than ~60 fps. This is the regression that
-    shipped as "the studio meter says 60 but viewers get 30-35".
+    60 fps, and joins the real viewer. It fails if the bridge publishes any
+    companion rendition for the studio's H264+Opus source, if the relay
+    drops/resyncs, or if the viewer receives/decodes less than ~60 fps. This
+    is the regression that shipped as "the studio meter says 60 but viewers
+    get 30-35".
 
     Runs only when STUDIO_E2E=1; it opens a browser window and takes ~60s.
     """
@@ -5467,6 +5614,37 @@ class StudioSixtyFpsEndToEndChecks(unittest.TestCase):
             result.returncode,
             0,
             "E2E studio 60 fps check failed: "
+            + result.stdout[-5000:] + " " + result.stderr[-2000:],
+        )
+
+    def test_studio_settings_reach_the_real_encoded_output(self):
+        """Resolution, video bitrate and audio bitrate must change the stream.
+
+        Runs two real screen-capture broadcasts: the host profile at
+        720p/1 Mbps/64 kbps and a proxy-simulated remote page at
+        1080p/6 Mbps/192 kbps. The published RTSP stream is recorded and
+        measured with ffprobe, so a UI-only change fails even if the session
+        metadata says the right thing.
+        """
+        if os.environ.get("STUDIO_E2E") != "1":
+            self.skipTest("opt-in: set STUDIO_E2E=1 to run the real screen-capture check")
+        script = ROOT / "e2e_studio_settings.py"
+        self.assertTrue(script.is_file(), "e2e_studio_settings.py missing")
+        node = shutil.which("node")
+        self.assertIsNotNone(node, "Node.js is required for the E2E check")
+        result = subprocess.run(
+            [sys.executable, str(script)],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            timeout=420,
+        )
+        if result.returncode == 2:
+            self.skipTest(result.stdout.strip() or "E2E prerequisites are missing")
+        self.assertEqual(
+            result.returncode,
+            0,
+            "E2E studio settings check failed: "
             + result.stdout[-5000:] + " " + result.stderr[-2000:],
         )
 
@@ -5937,8 +6115,16 @@ class ViewerSmoothnessRegressionChecks(unittest.TestCase):
                          "re-introduces a lip-sync offset of cap-minus-target")
         # ontrack and the manual mode switch must write both kinds as well, so
         # the 1s stats tick is never the only thing keeping the two in step.
-        self.assertIn("applyPlayoutDelay(event.receiver, event.track.kind)",
-                      code, "ontrack must target both kinds as they arrive")
+        # The fresh-session override is ONE expression for both kinds: a
+        # kind-conditional value here is the lip-sync bug this test guards.
+        # currentBufferTargetMs() is deliberately NOT used in ontrack — it
+        # still carries the previous session's accommodation until
+        # startTelemetry() runs, which is AFTER ontrack.
+        self.assertIn(
+            "applyPlayoutDelay(event.receiver, event.track.kind, freshSessionBufferTargetMs())",
+            code, "ontrack must target both kinds as they arrive, with one shared target")
+        self.assertIn("function freshSessionBufferTargetMs()", code,
+                      "a new session must start at its mode's base target")
         # The latency-mode switch must retarget EVERY receiver, immediately, with
         # the SAME target for both kinds -- an override argument here would
         # re-introduce exactly the lip-sync offset this test exists to prevent.
@@ -7995,10 +8181,10 @@ class StudioEncoderSurfaceChecks(unittest.TestCase):
     """The current studio has one video codec: hardware H.264.
 
     The old page let the operator pick AV1/VP9/VP8 for a WebRTC session. On this
-    laptop every one of those paths topped out near 16 fps, and the relay copies
-    H.264 access units without re-encoding. A codec picker now would be a lie:
-    the browser encoder, the level table, the Annex B framing and the relay all
-    assume H.264.
+    laptop every one of those paths topped out near 16 fps, and the relay only
+    re-encodes H.264 to enforce the selected bitrate. A codec picker now would
+    be a lie: the browser encoder, the level table, the Annex B framing and the
+    relay all assume H.264.
     """
 
     def setUp(self):
@@ -8037,5 +8223,245 @@ class StudioEncoderSurfaceChecks(unittest.TestCase):
         self.assertIn("NO AUDIO", self.js)
 
 
+def keep_desktop_active():
+    """Keep the interactive desktop awake for the opt-in E2E checks.
+
+    The unit suite can run for five minutes before the E2E tests open Chrome.
+    On this machine the screen saver (and then the lock screen) starts after
+    one minute of no user input. Desktop Duplication then captures the lock
+    screen instead of the studio: the settings E2E measured ~42 kbps video and
+    the hidden phase saw a frozen picture, neither of which was a stream
+    defect. ES_DISPLAY_REQUIRED stops display sleep; a relative one-pixel mouse
+    nudge every 20 seconds resets the user-input idle timer that the screen
+    saver actually watches. No clicks are sent and the cursor returns to where
+    it was, so the test cannot press a button by accident.
+    """
+    if os.name != "nt":
+        return lambda: None
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    kernel32.SetThreadExecutionState.argtypes = [ctypes.c_uint]
+    kernel32.SetThreadExecutionState.restype = ctypes.c_uint
+    user32.mouse_event.argtypes = [
+        wintypes.DWORD, wintypes.LONG, wintypes.LONG, wintypes.DWORD,
+        ctypes.POINTER(wintypes.ULONG)]
+    user32.mouse_event.restype = None
+
+    flags = 0x80000000 | 0x00000001 | 0x00000002  # CONTINUOUS|SYSTEM|DISPLAY
+    if not kernel32.SetThreadExecutionState(flags):
+        return lambda: None
+
+    stop = threading.Event()
+    move = 0x0001  # MOUSEEVENTF_MOVE
+
+    def nudge():
+        direction = 1
+        while not stop.wait(20):
+            # Alternate the direction so a cursor parked against a screen edge
+            # cannot drift. A relative move is enough to refresh Windows'
+            # last-input tick, which is what the screen saver reads.
+            user32.mouse_event(move, direction, 0, 0, None)
+            time.sleep(0.03)
+            user32.mouse_event(move, -direction, 0, 0, None)
+            direction = -direction
+
+    thread = threading.Thread(target=nudge, daemon=True)
+    thread.start()
+
+    def release():
+        stop.set()
+        try:
+            thread.join(timeout=1)
+        except Exception:
+            pass
+        kernel32.SetThreadExecutionState(0x80000000)  # ES_CONTINUOUS
+
+    return release
+
+
+class CriticalFixRegressionChecks(unittest.TestCase):
+    """Guards for the critical fixes in this pass.
+
+    Each test pins a failure mechanism that was verified by reading the shipped
+    code (and, for the event-loop stall, by a load-dependent test timeout), not
+    a cosmetic spelling. Comments are stripped first: several of these fixes
+    are documented in-place by naming the old defect, which a naive substring
+    check would mistake for the defect itself.
+    """
+
+    @staticmethod
+    def _code(name):
+        text = read_text(ROOT / name)
+        opener = r"(?:^|(?<=\s))[ \t]*/\*"
+        text = re.sub(opener + r".*?\*/", "", text, flags=re.DOTALL | re.MULTILINE)
+        return re.sub(r"(?m)^[ \t]*//.*$", "", text)
+
+    @staticmethod
+    def _body(source, name):
+        start = re.search(r"(?m)^([ \t]*)(?:async\s+)?function " + re.escape(name) + r"\(", source)
+        if not start:
+            return None
+        rest = source[start.end():]
+        nxt = re.search(r"(?m)^" + re.escape(start.group(1)) + r"(?:async\s+)?function ", rest)
+        return rest[:nxt.start()] if nxt else rest
+
+    def setUp(self):
+        self.app = self._code("app.js")
+        self.ingest = self._code("studio_ingest.js")
+        self.client = self._code("studio_ingest_client.js")
+        self.server = self._code("server.js")
+
+    def test_encoder_probe_never_blocks_the_event_loop(self):
+        """spawnSync on the session route stalled every viewer's WHEP
+        handshake, the 5s status poll and chat SSE for the whole probe."""
+        self.assertNotIn("spawnSync", self.ingest,
+                         "a synchronous child process on the request path freezes the whole host")
+        self.assertIn("async function selectVideoEncoder", self.ingest)
+        self.assertIn("await getVideoEncoder(ffmpegPath)", self.ingest,
+                      "session creation must await the probe, not block for it")
+        body = self._body(self.ingest, "createSession")
+        self.assertIsNotNone(body)
+        self.assertIn("activeId !== id", body,
+                      "an awaited probe opens a window for a second start to replace this one")
+        self.assertIn("killActiveEncoderProbes()", self.ingest,
+                      "a probe in flight at shutdown must not outlive the server on Windows")
+
+    def test_flushed_audio_is_removed_from_the_overflow_budget(self):
+        """Bytes written out of pendingAudio must stop counting against the
+        queue cap, or the next reconnect drops every audio frame forever."""
+        body = self._body(self.ingest, "flushAudioQueue")
+        self.assertIsNotNone(body)
+        self.assertIn("pendingAudioBytes = Math.max(0", body)
+
+    def test_relay_video_pacing_is_monotonic(self):
+        """A wall-clock step made a healthy queue look seconds late in one
+        tick and fired a live-edge resync that dropped every frame."""
+        body = self._body(self.ingest, "pumpVideo")
+        self.assertIsNotNone(body)
+        self.assertIn("monotonicUs()", body)
+        self.assertNotIn("Date.now()", body)
+
+    def test_rejoin_stats_cannot_apply_a_dead_session(self):
+        """getStats() is an await. A reconnect landing inside it used to
+        stamp a dead session's playout delay as fresh, drive catch-up to an
+        elevated playbackRate and escalate into a 2-4s black reconnect."""
+        body = self._body(self.app, "maybeRejoinOnReturn")
+        self.assertIsNotNone(body)
+        self.assertIn("const pcAtStart = peerConnection;", body)
+        self.assertIn("peerConnection !== pcAtStart", body)
+        self.assertIn("currentSessionId !== sessionAtStart", body)
+        # The guard must sit AFTER the await and BEFORE any state write.
+        self.assertLess(body.index("await pcAtStart.getStats()"),
+                        body.index("peerConnection !== pcAtStart"))
+        self.assertLess(body.index("peerConnection !== pcAtStart"),
+                        body.index("avgPlayoutDelayMs = hiddenSpanDelayMs"))
+
+    def test_rendition_switch_owns_the_settle_window(self):
+        """With both flags false during the 200ms settle, a status poll could
+        overwrite activeStreamPath (undoing the rescue) and call
+        connectStream() first, so the deliberate switch no-opped."""
+        body = self._body(self.app, "switchRendition")
+        self.assertIsNotNone(body)
+        self.assertIn("isConnecting = true;", body)
+        self.assertIn("clearTimeout(streamActiveCheckTimeout)", body)
+        self.assertLess(body.index("isConnecting = true;"),
+                        body.index("setTimeout(r, 200)"))
+        # The seam safety net also sets isConnecting=false earlier in this
+        # function, so look only AFTER the settle await for the release that
+        # hands the slot to connectStream() (no timer can interleave there).
+        afterSettle = body[body.index("setTimeout(r, 200)"):]
+        self.assertIn("isConnecting = false;", afterSettle)
+        self.assertLess(afterSettle.index("isConnecting = false;"),
+                        afterSettle.index("await connectStream();"))
+
+    def test_stall_watchdog_is_monotonic_too(self):
+        """Frame pacing was moved to hrtime, but the session stall timer still
+        compared Date.now() against lastActivity. An NTP step or a laptop
+        sleep/resume killed a healthy publisher and blacked every viewer."""
+        body = self._body(self.ingest, "markLive")
+        self.assertIsNotNone(body)
+        self.assertNotIn("Date.now() - session.lastActivity", body)
+        self.assertIn("monotonicUs() - session.lastActivityUs", body)
+        self.assertIn("session.lastActivityUs = monotonicUs();", body)
+
+    def test_bridge_watchdog_ticks_cannot_overlap(self):
+        """setInterval does not await an async callback. A tick makes several
+        3s control-API reads, so overlapping ticks shared lastBytesSeen and
+        each incremented stalledSamples: five 'consecutive' stalled samples
+        were reached in two polls, killing a healthy ffmpeg and disconnecting
+        every WHEP viewer."""
+        bridge = self._code("codec_bridge.js")
+        self.assertIn("let watchdogTickInFlight = false;", bridge)
+        self.assertIn("if (typeof watchdogTickInFlight !== 'undefined' && watchdogTickInFlight) return;",
+                      bridge)
+        self.assertIn("watchdogTickInFlight = false;", bridge)
+        self.assertIn("} finally {", bridge)
+        self.assertLess(bridge.index("watchdogTickInFlight = true;"),
+                        bridge.index("await Promise.all(planTargetList"),
+                        "the guard must be set before the first await")
+
+    def test_session_json_is_decoded_after_all_chunks_arrive(self):
+        self.assertIn("Buffer.concat(chunks).toString('utf8')", self.ingest,
+                      "decoding per chunk corrupts multi-byte UTF-8 split across TCP segments")
+
+    def test_proxy_handles_inbound_request_errors(self):
+        """A viewer aborting a WHEP POST mid-body emits on req, not on res."""
+        self.assertIn("req.on('error', () => {});", self.server)
+        self.assertIn("abortProxyOnClientGone", self.server)
+
+    def test_emergency_dwell_needs_more_than_one_accommodation_step(self):
+        """A 100ms floor equalled the 100ms accommodation quantum, so every
+        ordinary raise re-paced both receivers once a second."""
+        self.assertIn("Math.max(200, lastAppliedTargetMs * 0.25)", self.app)
+
+    def test_track_freeze_handlers_are_detached_on_teardown(self):
+        body = self._body(self.app, "cleanupConnection")
+        self.assertIsNotNone(body)
+        self.assertIn("activeVideoTrack.onmute = null", body)
+        self.assertIn("activeVideoTrack.onended = null", body)
+
+    def test_new_watchdog_does_not_clear_the_recovery_guard(self):
+        """Stage 3 reaches handleConnected while recovery is still in flight."""
+        body = self._body(self.app, "startFreezeWatchdog")
+        self.assertIsNotNone(body)
+        self.assertNotIn("isRecovering = false", body)
+        stop = self._body(self.app, "stopFreezeWatchdog")
+        self.assertIsNotNone(stop)
+        self.assertIn("isRecovering = false", stop,
+                      "cancelling the cooldown must still release the guard")
+
+    def test_connect_does_not_resume_a_paused_viewer(self):
+        self.assertIn("if (player.srcObject && !viewerPausedByChoice)", self.app)
+        self.assertIn("viewerPausedByChoice = !player.paused", self.app,
+                      "the viewer's own control must record the intent")
+
+    def test_one_healthy_window_restores_the_whole_recovery_budget(self):
+        """Zeroing the health counter in the first branch made the capCycles
+        reset unreachable after any recovery — a permanently dead watchdog."""
+        idx = self.app.find("healthyPlaybackSeconds += 1.5")
+        self.assertGreater(idx, 0)
+        window = self.app[idx:idx + 1400]
+        self.assertEqual(window.count("healthyPlaybackSeconds = 0"), 1,
+                         "one healthy window must decrement AND unlatch in a single tick")
+        self.assertIn("capCycles = 0", window)
+
+    def test_rendition_poll_is_bound_to_its_session(self):
+        self.assertIn("pollSessionId !== currentSessionId", self.app,
+                      "an in-flight ladder read must not overwrite the new session's snapshot")
+
+    def test_encoder_is_not_reconfigured_with_frames_queued(self):
+        idx = self.client.find("_setEncoderBitrate(bitrate) {")
+        self.assertGreater(idx, 0)
+        self.assertIn("encodeQueueSize > 0) return false", self.client[idx:idx + 1000],
+                      "configure() on a busy encoder cancels every queued encode job")
+
+
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    release_awake = keep_desktop_active()
+    try:
+        unittest.main(verbosity=2)
+    finally:
+        release_awake()

@@ -11,11 +11,16 @@
      browser VideoEncoder (hardware H.264, Annex B)
         -> framed batched HTTP POSTs (video + PCM)
         -> two Windows named pipes
-        -> bundled ffmpeg (-c:v copy, PCM -> Opus)
+        -> bundled ffmpeg (H.264 CBR transcode, PCM -> Opus)
         -> RTSP publish to the same `live` path OBS uses
 
-   Video is copied, never re-encoded, so the browser's hardware encoder is the
-   only video encoder in the chain. That is what makes 60 fps possible.
+   The relay re-encodes video at the operator's selected bitrate. Chromium's
+   WebCodecs H.264 encoder ignores its configured bitrate on current Windows
+   builds (a 720p screen produced the same ~7 Mbps at 250 kbps and 8 Mbps
+   targets, hardware and software alike), so a `-c:v copy` relay made the
+   Bitrate control a UI-only setting. libx264 holds the requested CBR rate and
+   still runs several times faster than real time here. The relay only falls
+   back to copying if no usable encoder is available.
 
    Why many small POSTs instead of one long request: Chromium refuses a
    ReadableStream request body over HTTP/1.1 (it fails with
@@ -60,15 +65,47 @@ const MAX_PENDING_AUDIO = 2 * 1024 * 1024;
 // Frames held waiting for their media time. A backlog this deep means the pipe
 // is stalled; keeping it would only add latency once it recovers.
 const VIDEO_QUEUE_LIMIT = 4 * 1024 * 1024;
-// A frame this far past its due time is stale. Writing it anyway would
-// compress several seconds of media into one wall-clock instant, which is the
-// stutter this queue exists to prevent.
+// A frame this far past its due time is stale. With the adaptive playout clock
+// below, a frame's due time is never EARLIER than its arrival, so exceeding
+// this window means the pipe itself was wedged — not that the uplink is slow.
 const VIDEO_LATE_DROP_US = 300000;
 // A remote publisher's frames cross the tunnel in bursts, so their arrival is
 // jittery by hundreds of milliseconds even when the average rate is healthy.
 // Dropping at the localhost threshold turns that jitter into visible stutter.
 // Remote sessions therefore accept a deeper queue and a higher playout delay.
 const REMOTE_VIDEO_LATE_DROP_US = 1500000;
+// The playout clock maps the browser's media timestamps onto this process's
+// monotonic clock. A frame's release time is (pts + offset), where offset is
+// the largest (arrival - pts) seen recently plus a small margin. That offset
+// IS the jitter buffer depth the uplink actually needs: it absorbs the
+// encoder-queue delay (measured at ~300ms with 11 frames in the WebCodecs
+// queue) and any burst, without adding a fixed latency of its own.
+//
+// The old code anchored the clock once at the first arrival and then, whenever
+// the queue head was old, "re-synchronised" by throwing away every queued
+// frame except the newest. A batch covers ~300ms of media, so the head of a
+// perfectly healthy queue was ~300ms old, its tail was 0ms old, and the resync
+// discarded ~18 fresh frames every 300ms. It also broke the H.264 reference
+// chain and asked for an IDR each time. Measured end to end: 60fps in, ~27fps
+// decoded at the viewer, 22 resyncs and 407 dropped frames in 14 seconds.
+const PLAYOUT_MARGIN_US = 20000;
+// Jitter spikes raise the offset immediately; a quiet link lets it fall back
+// slowly (5% of elapsed time) so a single hiccup does not add latency forever.
+const PLAYOUT_DECAY_RATE = 0.05;
+const MAX_JITTER_LOCAL_US = 1000000;
+const MAX_JITTER_REMOTE_US = 2500000;
+// Hard bound on how much MEDIA TIME the queue may hold. A genuinely wedged
+// pipe must not turn into unbounded latency; shedding the oldest frames and
+// requesting an IDR is the correct recovery, and it never happens on a
+// healthy link because the jitter buffer keeps the queue at one or two frames.
+const MAX_QUEUE_SPAN_LOCAL_US = 1500000;
+const MAX_QUEUE_SPAN_REMOTE_US = 3000000;
+// Never write a long backlog into the pipe in one turn. ffmpeg stamps the raw
+// H.264 input with its wall clock at read time, so 18 frames written in the
+// same tick would all carry the same timestamp: the receiver then sees a burst
+// followed by a 300ms freeze. Three frames per turn still allows ~190fps on a
+// 15.6ms Windows timer, so it cannot reintroduce the old 32fps ceiling.
+const MAX_WRITES_PER_TURN = 3;
 // A remote batch arrives as one burst covering several hundred milliseconds
 // of media. Without a playout buffer the relay writes the oldest frames in
 // that burst immediately, the viewer's jitter buffer oscillates, and decoded
@@ -77,12 +114,14 @@ const REMOTE_VIDEO_LATE_DROP_US = 1500000;
 // batch, so it costs latency once rather than growing.
 const REMOTE_PLAYOUT_DELAY_US = 700000;
 // ffmpeg stamps each raw H.264 access unit with the wall clock at read time
-// (-use_wallclock_as_timestamps). When a late batch makes several frames due at
-// once, writing them back-to-back can land two in the same clock tick, which
-// the RTSP muxer reports as "Non-monotonic DTS" and nudges by one tick. A small
-// floor between writes keeps the timestamps distinct; it is far below one frame
-// interval, so it cannot pace a healthy stream.
-const VIDEO_MIN_WRITE_GAP_MS = 2;
+// (-use_wallclock_as_timestamps). A minimum gap between writes used to be the
+// only thing keeping two late frames off the same clock tick. It also capped
+// the relay at one frame per timer turn, and Windows rounds a 17ms timer up to
+// ~31ms, so a healthy 60fps ingress could never be written faster than ~32fps:
+// the queue then grew ~300ms, "re-synchronised" and dropped a burst every
+// 300ms. The pump now writes every frame that is already due in the same turn
+// and only uses a timer for the next one that is still in the future.
+const VIDEO_MIN_WRITE_GAP_MS = 1;
 
 // The first POST can spend a long time in a remote uplink before its body
 // reaches this process. The idle timer covers "the page never sent anything";
@@ -92,6 +131,18 @@ const INGEST_STALL_MS = 45000;
 const FAILED_SESSION_TTL_MS = 30000;
 
 const DEFAULT_RTSP_URL = 'rtsp://127.0.0.1:8554/live';
+
+// Frame pacing must run on a MONOTONIC clock. Date.now() is the wall clock:
+// an NTP correction or a laptop sleep/resume step makes the whole video queue
+// look seconds late in a single tick, which fires videoNeedsResync() and drops
+// every queued frame on a healthy stream. It is also quantised to whole
+// milliseconds — ~6% of a 60 fps frame interval of injected jitter. Only
+// differences between this clock and the client's PTS are used, so the zero
+// point can be the process start.
+const hrtimeOrigin = process.hrtime.bigint();
+function monotonicUs() {
+    return Number((process.hrtime.bigint() - hrtimeOrigin) / 1000n);
+}
 
 function defaultFfmpegPath() {
     if (process.env.STUDIO_FFMPEG) return process.env.STUDIO_FFMPEG;
@@ -103,6 +154,129 @@ function defaultFfmpegPath() {
         'ffmpeg.exe'
     );
     return fs.existsSync(bundled) ? bundled : 'ffmpeg';
+}
+
+// Chrome's WebCodecs H.264 encoder does not apply the configured bitrate on
+// current Windows builds. Measured on Chrome 157: a 720p screen produced the
+// same ~7.4 Mbps whether the studio asked for 250 kbps or 4 Mbps, in both the
+// hardware and software paths. Passing the browser's access units through
+// unchanged (the old "-c:v copy") therefore made the Bitrate control a UI-only
+// setting. The relay already runs one ffmpeg per session, so it re-encodes the
+// published frames at the selected rate before they reach MediaMTX.
+//
+// libx264 is deliberately first. The GPU encoders are faster, but on this
+// driver NVENC's CBR also gave up on hard screen content: a 1 Mbps target
+// produced 9.7 Mbps of noise. libx264 held 1.14 Mbps on the same frames while
+// still running about 7x real time at 1080p60, so the CPU has the headroom and
+// the bitrate control is honest. Hardware encoders remain as fallbacks for
+// builds without libx264.
+const VIDEO_ENCODERS = [
+    {
+        name: 'libx264',
+        args: ['-preset', 'veryfast', '-tune', 'zerolatency']
+    },
+    {
+        name: 'h264_nvenc',
+        args: ['-preset', 'p4', '-tune', 'ull', '-rc', 'cbr',
+            '-spatial-aq', '1', '-bf', '0']
+    },
+    {
+        name: 'h264_qsv',
+        args: ['-preset', 'veryfast', '-bf', '0']
+    },
+    {
+        name: 'h264_amf',
+        args: ['-quality', 'speed', '-rc', 'cbr', '-bf', '0']
+    }
+];
+
+// The probe result is shared by every session in this process. A synchronous
+// probe here used `spawnSync`, which blocks Node's single event loop: while it
+// ran, every viewer's WHEP handshake, the 5s status poll, chat SSE and even
+// the studio's own 201 were stalled. Under a busy host that was long enough to
+// time out a session start. The probe is therefore asynchronous and cached, so
+// the encoder is chosen exactly once without ever stopping the server.
+let videoEncoderProbe = null;
+// An asynchronous probe can be in flight when the host shuts down. Windows does
+// not kill children with their parent, so an untracked ffmpeg would survive the
+// server and hold a pipe open (which is also what makes a test harness's
+// process teardown hang). closeAll() kills anything still running here.
+const activeEncoderProbes = new Set();
+
+function killActiveEncoderProbes() {
+    for (const child of activeEncoderProbes) {
+        try { child.kill(); } catch (_) { /* already gone */ }
+    }
+    activeEncoderProbes.clear();
+}
+
+function runFfmpegProbe(pathToFfmpeg, args, timeoutMs) {
+    return new Promise((resolve) => {
+        let settled = false;
+        let child = null;
+        let output = '';
+        const finish = (result) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            if (child) activeEncoderProbes.delete(child);
+            resolve(result);
+        };
+        const timer = setTimeout(() => {
+            if (child) {
+                try { child.kill(); } catch (_) { /* already gone */ }
+            }
+            finish(null);
+        }, timeoutMs);
+        if (timer.unref) timer.unref();
+        try {
+            child = spawn(pathToFfmpeg, args, {
+                windowsHide: true,
+                stdio: ['ignore', 'pipe', 'pipe']
+            });
+            activeEncoderProbes.add(child);
+        } catch (_) {
+            finish(null);
+            return;
+        }
+        const collect = (chunk) => {
+            output = (output + chunk.toString('utf8')).slice(-65536);
+        };
+        child.stdout.on('data', collect);
+        child.stderr.on('data', collect);
+        child.on('error', () => finish(null));
+        child.on('close', (code) => finish({ code, output }));
+    });
+}
+
+// Verify an encoder with a real one-shot encode. Listing it in -encoders is
+// not enough: a build may list a GPU encoder that cannot open a session (no
+// driver, no free NVENC slot), and then every broadcast would fail at start.
+async function selectVideoEncoder(pathToFfmpeg) {
+    const listing = await runFfmpegProbe(
+        pathToFfmpeg,
+        ['-hide_banner', '-loglevel', 'error', '-encoders'],
+        8000);
+    const listed = listing ? listing.output : '';
+    for (const candidate of VIDEO_ENCODERS) {
+        if (!new RegExp(`\\b${candidate.name}\\b`).test(listed)) continue;
+        const probe = await runFfmpegProbe(pathToFfmpeg, [
+            '-hide_banner', '-loglevel', 'error',
+            '-f', 'lavfi', '-i', 'color=c=black:s=256x144:r=30',
+            '-frames:v', '3',
+            '-c:v', candidate.name, ...candidate.args,
+            '-f', 'null', '-'
+        ], 8000);
+        if (probe && probe.code === 0) return candidate;
+    }
+    return null;
+}
+
+function getVideoEncoder(pathToFfmpeg) {
+    if (!videoEncoderProbe) {
+        videoEncoderProbe = selectVideoEncoder(pathToFfmpeg).catch(() => null);
+    }
+    return videoEncoderProbe;
 }
 
 function clampInt(value, min, max, fallback) {
@@ -173,21 +347,50 @@ function pacingDecision(nowUs, dueUs, lateDropUs) {
     return 'write';
 }
 
-// Pure: has the WHOLE queue fallen behind the wall clock?
-//
-// One late frame is a hiccup, and the per-frame drop in pumpVideo() handles it:
-// the queue drains until the head carries a current timestamp. A queue whose
-// head is already past the late threshold is a different state. Every frame in
-// it is stale by construction, and dropping them one per timer turn cannot
-// catch up, because the frames that are due are the ones already queued. The
-// old code then asked for an IDR on every drop; the IDR was stale too, so the
-// request re-armed forever. Measured live after a studio restart: 60 fps
-// arriving, 65 fps dropped, needKeyframe stuck true, and the published path
-// carried audio only for 26 minutes. The exit is to collapse the queue to its
-// newest frame and re-anchor the media clock to now.
-function videoNeedsResync(nowUs, mediaStartUs, firstPtsUs, headPtsUs, queuedFrames, lateUs) {
+// Pure: advance the adaptive playout clock with one newly arrived frame.
+// `arrivalUs - ptsUs` mixes two clocks with different zero points, but only
+// DIFFERENCES are used, so the constant origin offset cancels out. The first
+// frame establishes that origin (`baseOffsetUs`); everything after that is
+// jitter relative to it. A burst arrives all at once with increasing PTS, so
+// its largest (arrival - pts) belongs to its OLDEST frame and the resulting
+// offset releases the whole burst evenly at the media rate.
+function advancePlayoutClock(clock, arrivalUs, ptsUs, maxJitterUs, decayRate) {
+    if (!clock || clock.baseOffsetUs === null || clock.baseOffsetUs === undefined) {
+        return { baseOffsetUs: arrivalUs - ptsUs, jitterUs: 0, lastArrivalUs: arrivalUs };
+    }
+    const observed = arrivalUs - ptsUs;
+    const jitterUs = Math.max(0, observed - clock.baseOffsetUs);
+    const elapsedUs = Math.max(0, arrivalUs - clock.lastArrivalUs);
+    let nextJitter;
+    if (jitterUs > clock.jitterUs) {
+        nextJitter = Math.min(maxJitterUs, jitterUs);           // fast attack
+    } else {
+        const decayed = Math.max(0, clock.jitterUs - elapsedUs * decayRate);
+        nextJitter = Math.max(jitterUs, decayed);              // slow release
+    }
+    return {
+        baseOffsetUs: clock.baseOffsetUs,
+        jitterUs: nextJitter,
+        lastArrivalUs: arrivalUs
+    };
+}
+
+// Pure: the wall-clock instant at which one frame must reach the pipe.
+function playoutDueUs(ptsUs, clock, marginUs) {
+    return ptsUs + clock.baseOffsetUs + clock.jitterUs + marginUs;
+}
+
+// Pure emergency predicate: is the WHOLE queue stale, including its newest
+// frame? A queue whose HEAD is old is normal — a batch covers hundreds of
+// milliseconds of media, so its head is old by construction while its tail is
+// perfectly fresh. The old resync tested the head and therefore fired on every
+// healthy batch, discarding the fresh tail. Callers pass the newest frame's
+// due time as `newestDueUs`; the older positional arguments are kept so the
+// six-argument form (head-only) still behaves as before.
+function videoNeedsResync(nowUs, mediaStartUs, firstPtsUs, headPtsUs, queuedFrames, lateUs, newestPtsUs) {
     if (mediaStartUs === null || queuedFrames < 2) return false;
-    const dueUs = mediaStartUs + (headPtsUs - firstPtsUs);
+    const newest = Number.isFinite(newestPtsUs) ? newestPtsUs : headPtsUs;
+    const dueUs = mediaStartUs + (newest - firstPtsUs);
     return nowUs - dueUs > lateUs;
 }
 
@@ -207,7 +410,11 @@ function createStudioIngest(options = {}) {
             remote: session.config.remote,
             lateDropUs: session.lateDropUs,
             playoutDelayUs: session.playoutDelayUs,
+            jitterUs: Math.round((session.playoutClock
+                && session.playoutClock.jitterUs) || 0),
             audio: session.config.audio,
+            audioBitrate: session.config.audioBitrate,
+            videoEncoder: session.videoEncoder || 'copy',
             video: {
                 width: session.config.width,
                 height: session.config.height,
@@ -219,6 +426,8 @@ function createStudioIngest(options = {}) {
             videoBytes: session.videoBytes,
             audioBytes: session.audioBytes,
             videoFrames: session.videoFrames,
+            receivedVideo: session.receivedVideo,
+            queuedVideo: session.videoQueue.length,
             audioFrames: session.audioFrames,
             droppedVideo: session.droppedVideo,
             droppedAudio: session.droppedAudio,
@@ -359,7 +568,14 @@ function createStudioIngest(options = {}) {
         const socket = session.audioSocket;
         if (!socket || socket.destroyed) return;
         while (session.pendingAudio.length && socket.writableLength < AUDIO_HIGH_WATER) {
-            socket.write(session.pendingAudio.shift());
+            const payload = session.pendingAudio.shift();
+            // This counter is the OVERFLOW BUDGET, not a record of bytes ever
+            // queued. Leaving it charged for frames that have already been
+            // written made every later queue take the `while` overflow branch
+            // in writeAudio immediately and drop all audio until the relay
+            // restarted — permanent silence after one pipe reconnect.
+            session.pendingAudioBytes = Math.max(0, session.pendingAudioBytes - payload.length);
+            socket.write(payload);
         }
     }
 
@@ -398,68 +614,57 @@ function createStudioIngest(options = {}) {
         if (session.videoTimer.unref) session.videoTimer.unref();
     }
 
-    // Frames arrive in batches, so arrival time is not media time. Release
-    // each one when its timestamp is due; ffmpeg's -use_wallclock_as_timestamps
-    // then reads a wall clock that matches the encoder's timeline. Gaps in the
-    // timestamps (a frame the client dropped) stay gaps, which is what keeps
-    // audio and video aligned through a hiccup.
+    // Each frame carries a release time fixed at ARRIVAL by the adaptive
+    // playout clock (see advancePlayoutClock). ffmpeg stamps the raw H.264
+    // input with its wall clock at read time, so writing frames evenly is what
+    // gives the RTSP/WHEP path evenly spaced timestamps. A burst written in one
+    // tick produces a burst of identical timestamps at the receiver.
     function pumpVideo(session) {
         if (session.videoTimer) return;
         const socket = session.videoSocket;
         if (!socket || socket.destroyed) return;
 
-        // Live-edge resync. See videoNeedsResync(): once the head of the queue
-        // is stale, no amount of one-at-a-time dropping can catch up, and the
-        // keyframe request only makes the backlog bigger. Drop everything but
-        // the newest frame, re-anchor the clock to it, and let the next IDR
-        // repair the reference chain.
-        const resyncNowUs = Date.now() * 1000;
-        if (session.videoQueue.length
-            && videoNeedsResync(resyncNowUs, session.mediaStartUs, session.firstPtsUs,
-                session.videoQueue[0].ptsUs, session.videoQueue.length, session.lateDropUs)) {
-            const headDueUs = session.mediaStartUs
-                + (session.videoQueue[0].ptsUs - session.firstPtsUs);
-            const behindMs = Math.round((resyncNowUs - headDueUs) / 1000);
-            const staleCount = session.videoQueue.length - 1;
-            while (session.videoQueue.length > 1) {
-                const stale = session.videoQueue.shift();
-                session.videoQueueBytes -= stale.payload.length;
+        // Emergency only: EVERY queued frame is stale, including the newest.
+        // A normal batch has an old head and a fresh tail, so this stays false
+        // on a healthy link. Testing the head instead was the bug that dropped
+        // ~18 fresh frames every 300ms.
+        const resyncNowUs = monotonicUs();
+        if (session.videoQueue.length >= 2) {
+            const head = session.videoQueue[0];
+            const tail = session.videoQueue[session.videoQueue.length - 1];
+            if (videoNeedsResync(resyncNowUs, 0, 0, head.dueUs,
+                    session.videoQueue.length, session.lateDropUs, tail.dueUs)) {
+                const staleCount = session.videoQueue.length - 1;
+                while (session.videoQueue.length > 1) {
+                    const stale = session.videoQueue.shift();
+                    session.videoQueueBytes -= stale.payload.length;
+                }
+                session.droppedVideo += staleCount;
+                session.needKeyframe = true;
+                session.resyncs += 1;
+                log(`[StudioIngest] The video pipe was wedged for `
+                    + `${Math.round((resyncNowUs - tail.dueUs) / 1000)}ms; `
+                    + `dropped ${staleCount} stale frames and requested an IDR.`);
             }
-            session.droppedVideo += staleCount;
-            session.mediaStartUs = resyncNowUs + session.playoutDelayUs;
-            session.firstPtsUs = session.videoQueue[0].ptsUs;
-            session.needKeyframe = true;
-            session.resyncs += 1;
-            log(`[StudioIngest] Video queue was ${behindMs}ms behind the wall clock; `
-                + `dropped ${staleCount} queued frames and re-anchored to the live edge.`);
         }
 
+        let writes = 0;
         while (session.videoQueue.length) {
             if (socket.writableLength > VIDEO_HIGH_WATER) {
                 // The pipe is full. Retry rather than drop: the queue's
-                // timestamps make the delay visible, and the late-drop below
-                // stops it from becoming permanent latency.
+                // release times make the delay visible, and the emergency
+                // check above stops it from becoming permanent latency.
                 scheduleVideoPump(session, 5);
                 return;
             }
 
             const item = session.videoQueue[0];
-            const nowUs = Date.now() * 1000;
-            if (session.mediaStartUs === null) {
-                // Anchor the media timeline to the first frame that actually
-                // reaches the pipe, not to session creation: ffmpeg may take a
-                // moment to open its inputs. A remote session adds its playout
-                // buffer here so tunnel bursts are emitted at the media rate.
-                session.mediaStartUs = nowUs + session.playoutDelayUs;
-                session.firstPtsUs = item.ptsUs;
-            }
-            const dueUs = session.mediaStartUs + (item.ptsUs - session.firstPtsUs);
-
-            const decision = pacingDecision(nowUs, dueUs, session.lateDropUs);
+            const nowUs = monotonicUs();
+            const decision = pacingDecision(nowUs, item.dueUs, session.lateDropUs);
             if (decision === 'drop') {
-                // More than the session's late window stale: sending it now
-                // would put several frames on one wall-clock instant. Drop it
-                // and ask for an IDR.
+                // This frame sat in the queue past the late window because the
+                // pipe was blocked. Sending it now would put several frames on
+                // one wall-clock instant; drop it and ask for an IDR.
                 session.videoQueue.shift();
                 session.videoQueueBytes -= item.payload.length;
                 session.droppedVideo += 1;
@@ -467,7 +672,14 @@ function createStudioIngest(options = {}) {
                 continue;
             }
             if (decision === 'wait') {
-                scheduleVideoPump(session, Math.ceil((dueUs - nowUs) / 1000));
+                scheduleVideoPump(session, Math.ceil((item.dueUs - nowUs) / 1000));
+                return;
+            }
+            if (writes >= MAX_WRITES_PER_TURN) {
+                // More due frames than one turn should emit. Spread them over
+                // the next turn instead of stamping them all with one clock
+                // tick; three frames per turn still sustains >150fps.
+                scheduleVideoPump(session, VIDEO_MIN_WRITE_GAP_MS);
                 return;
             }
 
@@ -477,19 +689,24 @@ function createStudioIngest(options = {}) {
             // keyframe on every status poll after a single drop.
             if (session.needKeyframe && containsIdr(item.payload)) session.needKeyframe = false;
             socket.write(item.payload);
+            writes += 1;
 
-            // At most one frame per timer turn, with a floor between writes.
-            // A late batch can make several frames due at once; writing them
-            // back-to-back lets ffmpeg stamp two with the same wall-clock tick
-            // and the RTSP muxer then reports non-monotonic DTS.
+            // Keep writing while the next frame is already due. A coarse
+            // Windows timer fires in 15.6ms steps, so one frame per turn
+            // under-runs 60fps by construction. A frame still in the future
+            // gets a timer; several frames due at once are written now, which
+            // is what keeps the relay's queue from growing without bound.
             if (session.videoQueue.length) {
                 const next = session.videoQueue[0];
-                const nextDueUs = session.mediaStartUs + (next.ptsUs - session.firstPtsUs);
-                const afterUs = Date.now() * 1000;
-                scheduleVideoPump(
-                    session,
-                    Math.max(VIDEO_MIN_WRITE_GAP_MS, Math.ceil((nextDueUs - afterUs) / 1000))
-                );
+                const afterUs = monotonicUs();
+                if (next.dueUs > afterUs) {
+                    scheduleVideoPump(
+                        session,
+                        Math.max(VIDEO_MIN_WRITE_GAP_MS, Math.ceil((next.dueUs - afterUs) / 1000))
+                    );
+                    return;
+                }
+                continue;
             }
             return;
         }
@@ -498,6 +715,7 @@ function createStudioIngest(options = {}) {
     function writeVideo(session, payload, ptsUs) {
         session.videoBytes += payload.length;
         session.videoFrames += 1;
+        session.receivedVideo += 1;
         session.lastVideoAt = Date.now();
 
         // A client that omits timestamps must not collapse the stream onto one
@@ -509,8 +727,48 @@ function createStudioIngest(options = {}) {
             : (session.lastPtsUs || 0) + step;
         session.lastPtsUs = pts;
 
-        session.videoQueue.push({ payload, ptsUs: pts });
+        const arrivalUs = monotonicUs();
+
+        // The client answered the keyframe request. Clear it on RECEIPT, not
+        // only when the IDR is eventually written: otherwise every batch
+        // response in between re-arms forceKeyframe and the encoder emits a
+        // run of IDRs (a bitrate spike and a visible stutter).
+        if (session.needKeyframe && containsIdr(payload)) session.needKeyframe = false;
+
+        // Fix this frame's release time NOW. It must not be recomputed later:
+        // a rising jitter estimate would otherwise retroactively postpone
+        // frames already queued, and a falling one would release them in a
+        // burst on the same clock tick.
+        session.playoutClock = advancePlayoutClock(
+            session.playoutClock, arrivalUs, pts,
+            session.maxJitterUs, PLAYOUT_DECAY_RATE);
+        const dueUs = playoutDueUs(pts, session.playoutClock, session.playoutMarginUs);
+
+        // Guard against a client whose PTS jumps backwards (clock reseed,
+        // source restart). A release time before the previous frame's would
+        // make the pump write two frames on one wall-clock instant.
+        const releaseUs = Math.max(dueUs, session.lastReleaseUs + step);
+        session.lastReleaseUs = releaseUs;
+
+        session.videoQueue.push({ payload, ptsUs: pts, dueUs: releaseUs });
         session.videoQueueBytes += payload.length;
+
+        // Bound the queue by MEDIA TIME as well as bytes. The byte cap alone
+        // allows 4MB (~8s at 4Mbps) of stale video to accumulate behind a
+        // wedged pipe; shedding the oldest half and asking for an IDR is the
+        // only way back to the live edge. Hysteresis avoids dropping one frame
+        // per arrival once the cap is reached.
+        const headPtsUs = session.videoQueue[0].ptsUs;
+        if (pts - headPtsUs > session.maxQueueSpanUs) {
+            const keepFrom = pts - Math.floor(session.maxQueueSpanUs / 2);
+            while (session.videoQueue.length > 1
+                    && session.videoQueue[0].ptsUs < keepFrom) {
+                const dropped = session.videoQueue.shift();
+                session.videoQueueBytes -= dropped.payload.length;
+                session.droppedVideo += 1;
+            }
+            session.needKeyframe = true;
+        }
         while (session.videoQueueBytes > VIDEO_QUEUE_LIMIT && session.videoQueue.length > 1) {
             const dropped = session.videoQueue.shift();
             session.videoQueueBytes -= dropped.payload.length;
@@ -521,7 +779,7 @@ function createStudioIngest(options = {}) {
     }
 
     function dispatchFrame(session, type, payload, ptsUs) {
-        session.lastActivity = Date.now();
+        session.lastActivityUs = monotonicUs();
         if (type === VIDEO) {
             if (!payload.length) return;
             // A session is live only when a valid frame actually reached the
@@ -550,10 +808,15 @@ function createStudioIngest(options = {}) {
         if (session.idleTimer) clearTimeout(session.idleTimer);
         session.idleTimer = null;
         session.state = 'live';
-        session.startedAt = Date.now();
-        session.lastActivity = session.startedAt;
+        session.startedAt = Date.now();          // wall clock, for display only
+        // The stall timer must run on the MONOTONIC clock for the same reason
+        // frame pacing does: an NTP correction or a laptop sleep/resume steps
+        // Date.now() by tens of seconds in one tick, which used to fail a
+        // perfectly healthy session and kill its publisher (black screen for
+        // every viewer) with no restart until the operator noticed.
+        session.lastActivityUs = monotonicUs();
         session.stallTimer = setInterval(() => {
-            if (Date.now() - session.lastActivity > INGEST_STALL_MS) {
+            if (monotonicUs() - session.lastActivityUs > INGEST_STALL_MS * 1000) {
                 failSession(session, 'The browser stopped sending data.');
             }
         }, 5000);
@@ -576,7 +839,7 @@ function createStudioIngest(options = {}) {
             });
             return;
         }
-        session.lastActivity = Date.now();
+        session.lastActivityUs = monotonicUs();
 
         let pending = Buffer.alloc(0);
         let responded = false;
@@ -593,7 +856,7 @@ function createStudioIngest(options = {}) {
 
         req.on('data', (chunk) => {
             if (responded) return;
-            session.lastActivity = Date.now();
+            session.lastActivityUs = monotonicUs();
             pending = pending.length ? Buffer.concat([pending, chunk]) : chunk;
 
             let offset = 0;
@@ -639,7 +902,15 @@ function createStudioIngest(options = {}) {
                 return;
             }
             responded = true;
-            writeJson(res, 200, { ok: true, frames });
+            // The batch response is the fastest possible keyframe request: the
+            // client sees it on the very next POST (~16ms) instead of waiting
+            // for the 900ms status poll, so a dropped delta frame repairs the
+            // H.264 reference chain before the viewer notices a freeze.
+            writeJson(res, 200, {
+                ok: true,
+                frames,
+                needKeyframe: Boolean(session.needKeyframe)
+            });
         });
 
         req.on('aborted', () => {
@@ -650,7 +921,7 @@ function createStudioIngest(options = {}) {
         });
     }
 
-    function createSession(input) {
+    async function createSession(input) {
         const config = normaliseConfig(input);
         if (activeId) {
             const previous = sessions.get(activeId);
@@ -671,16 +942,24 @@ function createStudioIngest(options = {}) {
             config,
             lateDropUs: config.remote ? REMOTE_VIDEO_LATE_DROP_US : VIDEO_LATE_DROP_US,
             playoutDelayUs: config.remote ? REMOTE_PLAYOUT_DELAY_US : 0,
+            playoutMarginUs: PLAYOUT_MARGIN_US
+                + (config.remote ? REMOTE_PLAYOUT_DELAY_US : 0),
+            maxJitterUs: config.remote ? MAX_JITTER_REMOTE_US : MAX_JITTER_LOCAL_US,
+            maxQueueSpanUs: config.remote
+                ? MAX_QUEUE_SPAN_REMOTE_US : MAX_QUEUE_SPAN_LOCAL_US,
+            playoutClock: null,
+            lastReleaseUs: 0,
             state: 'starting',
             error: null,
             createdAt: Date.now(),
             startedAt: null,
-            lastActivity: 0,
+            lastActivityUs: monotonicUs(),
             lastVideoAt: 0,
             lastAudioAt: 0,
             videoBytes: 0,
             audioBytes: 0,
             videoFrames: 0,
+            receivedVideo: 0,
             audioFrames: 0,
             droppedVideo: 0,
             droppedAudio: 0,
@@ -689,12 +968,11 @@ function createStudioIngest(options = {}) {
             videoQueue: [],
             videoQueueBytes: 0,
             videoTimer: null,
-            mediaStartUs: null,
-            firstPtsUs: 0,
             lastPtsUs: 0,
             pendingAudio: [],
             pendingAudioBytes: 0,
             stderrTail: '',
+            videoEncoder: 'copy',
             ffmpeg: null,
             videoServer: null,
             audioServer: null,
@@ -738,9 +1016,18 @@ function createStudioIngest(options = {}) {
         }
 
         session.videoServer = attachPipeServer('video', () => {
-            // ffmpeg is now reading. Anything queued starts its media clock at
-            // the first frame written, so the backlog does not arrive with
-            // stale timestamps.
+            // ffmpeg can take a moment to open its inputs. Frames queued while
+            // it was starting must not be judged stale by the late-drop path:
+            // shift the whole queue's release times forward by the startup
+            // delay, preserving their spacing (and therefore the frame rate).
+            if (session.videoQueue.length) {
+                const nowUs = monotonicUs();
+                const shiftUs = nowUs - session.videoQueue[0].dueUs;
+                if (shiftUs > 0) {
+                    for (const frame of session.videoQueue) frame.dueUs += shiftUs;
+                    session.lastReleaseUs += shiftUs;
+                }
+            }
             pumpVideo(session);
         });
         if (config.audio) {
@@ -769,21 +1056,52 @@ function createStudioIngest(options = {}) {
                 '-map', '1:a:0',
                 '-c:a', 'libopus',
                 '-b:a', String(config.audioBitrate),
+                // libopus defaults to VBR, which undershoots on quiet audio
+                // and made the Audio bitrate control look inert. Force CBR so
+                // the selected rate is what the viewer actually receives.
+                '-vbr', 'off',
                 '-ar', '48000', '-ac', '2',
                 '-application', 'lowdelay'
             );
         }
-        args.push(
-            '-c:v', 'copy',
-            '-f', 'rtsp',
-            '-rtsp_transport', 'tcp',
-            rtspUrl
-        );
-
         if (!fs.existsSync(ffmpegPath) && ffmpegPath !== 'ffmpeg') {
             failSession(session, `ffmpeg was not found at ${ffmpegPath}.`);
             return Promise.resolve(session);
         }
+
+        const videoEncoder = await getVideoEncoder(ffmpegPath);
+        // The probe is asynchronous, so a second broadcast can start while it
+        // runs. createSession() deliberately finishes the old session before
+        // building the new one; without this check the superseded attempt
+        // would still spawn its own ffmpeg and fight the winner for `live`.
+        if (session.stopping || session.finalized || activeId !== id) {
+            throw new Error('A newer broadcast replaced this one before it started.');
+        }
+        session.videoEncoder = videoEncoder ? videoEncoder.name : 'copy';
+        if (videoEncoder) {
+            // One-second GOPs match the browser's cadence, so a viewer who
+            // joins mid-stream waits no longer than before. CBR plus a small
+            // buffer is what makes the selected bitrate the rate that actually
+            // leaves the host, not just the number on the slider.
+            args.push(
+                '-c:v', videoEncoder.name,
+                ...videoEncoder.args,
+                '-b:v', String(config.bitrate),
+                '-maxrate', String(config.bitrate),
+                '-bufsize', String(config.bitrate * 2),
+                '-sc_threshold', '0',
+                '-pix_fmt', 'yuv420p',
+                '-g', String(Math.max(1, Math.round(config.fps))),
+                '-fps_mode', 'passthrough'
+            );
+        } else {
+            args.push('-c:v', 'copy');
+        }
+        args.push(
+            '-f', 'rtsp',
+            '-rtsp_transport', 'tcp',
+            rtspUrl
+        );
 
         let ffmpeg;
         try {
@@ -864,7 +1182,7 @@ function createStudioIngest(options = {}) {
                 res.end('405 Method Not Allowed');
                 return true;
             }
-            let body = '';
+            const chunks = [];
             let size = 0;
             let tooLarge = false;
             req.on('data', (chunk) => {
@@ -876,10 +1194,15 @@ function createStudioIngest(options = {}) {
                     req.resume();
                     return;
                 }
-                body += chunk.toString('utf8');
+                chunks.push(chunk);
             });
             req.on('end', () => {
                 if (tooLarge) return;
+                // Decode only after every chunk has arrived. Decoding each
+                // chunk on its own turns a multi-byte UTF-8 sequence split
+                // across TCP segments into U+FFFD, so JSON.parse sees a
+                // corrupted key or value.
+                const body = Buffer.concat(chunks).toString('utf8');
                 let parsed = {};
                 if (body.trim()) {
                     try {
@@ -904,6 +1227,8 @@ function createStudioIngest(options = {}) {
                         statusUrl: `/stream-api/studio/session/${session.id}`,
                         stopUrl: `/stream-api/studio/session/${session.id}`,
                         audio: session.config.audio,
+                        audioBitrate: session.config.audioBitrate,
+                        videoEncoder: session.videoEncoder || 'copy',
                         video: {
                             width: session.config.width,
                             height: session.config.height,
@@ -958,6 +1283,9 @@ function createStudioIngest(options = {}) {
     }
 
     function closeAll() {
+        // A probe that is still running when the host exits is not a session
+        // ffmpeg, so the loop below cannot see it. Kill it explicitly.
+        killActiveEncoderProbes();
         for (const session of sessions.values()) {
             finishSession(session, 'server-shutdown');
             // A parent process exiting does not kill its children on Windows,
@@ -1002,6 +1330,10 @@ module.exports = {
     containsIdr,
     pacingDecision,
     videoNeedsResync,
+    advancePlayoutClock,
+    playoutDueUs,
+    PLAYOUT_MARGIN_US,
+    PLAYOUT_DECAY_RATE,
     pipeName,
     VIDEO,
     AUDIO,

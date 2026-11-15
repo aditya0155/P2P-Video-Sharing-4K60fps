@@ -445,6 +445,17 @@ function proxyToMediaMTX(req, res, requestUrl) {
         }
     });
 
+    // The inbound body is piped below. `req.pipe()` does NOT forward a source
+    // error to the destination, so a viewer closing mid-POST left proxyReq
+    // writing into MediaMTX for a session nobody was reading. Both events are
+    // emitted for a truncated body depending on the Node version; the guard
+    // makes the handler idempotent.
+    const abortProxyOnClientGone = () => {
+        if (!proxyReq.destroyed) proxyReq.destroy();
+    };
+    req.on('aborted', abortProxyOnClientGone);
+    req.on('error', abortProxyOnClientGone);
+
     req.pipe(proxyReq);
 }
 
@@ -1388,6 +1399,14 @@ const server = http.createServer((req, res) => {
     // would reach the process-level handlers; swallowing it here is the
     // correct per-connection fate — the socket is already gone.
     res.on('error', () => {});
+    // The request stream has its own error channel. A viewer that aborts a
+    // WHEP POST mid-body emits `aborted` and, on most Node versions, an
+    // `error` (ECONNRESET) on `req` — not on `res`. With no listener that
+    // becomes an uncaught exception caught only by the process-level handler,
+    // and the proxied upstream request can be left attached to a half-open
+    // socket. Every route benefits from this; proxyToMediaMTX adds the
+    // upstream-side cleanup.
+    req.on('error', () => {});
 
     // Expose the serving checkout to the browser, not just the terminal. The
     // symptom of this whole class of bug is observed in the BROWSER ("my edit

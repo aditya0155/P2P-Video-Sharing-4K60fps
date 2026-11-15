@@ -3,8 +3,9 @@
 Phase 1: boots the bundled MediaMTX with free ports, lets the
 runOnAvailable hook launch codec_bridge.js for real, publishes a synthetic
 H264+AAC stream with the bundled ffmpeg (the RTMP default workflow), and
-verifies BOTH renditions come up: live-av1 (NVENC AV1 + Opus) and live-h264
-(video copy + Opus — the audio rescue).
+verifies live-h264 comes up as a video-copy + Opus audio rescue — with NO
+live-av1 re-encode alongside it. The AV1 transcode was the extra GPU load
+that dropped OBS frames for AV1-capable viewers.
 
 Phase 2: stops the publisher and starts it again (the OBS stop/start flow).
 With runOnAvailableRestart: false MediaMTX may never re-run the hook, which
@@ -77,11 +78,10 @@ def renditions_up(snapshot):
     av1 = snapshot.get("live-av1", {})
     h264 = snapshot.get("live-h264", {})
     live_ok = bool(live.get("ready")) and "H264" in (live.get("tracks") or [])
-    av1_ok = bool(av1.get("ready")) and any("AV1" in t for t in (av1.get("tracks") or [])) \
-        and any("Opus" in t for t in (av1.get("tracks") or []))
+    av1_up = bool(av1.get("ready") or av1.get("online"))
     h264_ok = bool(h264.get("ready")) and any("H264" in t for t in (h264.get("tracks") or [])) \
         and any("Opus" in t for t in (h264.get("tracks") or []))
-    return live_ok, av1_ok, h264_ok
+    return live_ok, av1_up, h264_ok
 
 
 def wait_renditions(api, timeout_s, label, mtx=None, publisher=None):
@@ -95,11 +95,10 @@ def wait_renditions(api, timeout_s, label, mtx=None, publisher=None):
             print(f"[e2e] {label}: publisher ffmpeg EXITED with code {publisher.returncode}")
             break
         snapshot = paths_snapshot(api)
-        live_ok, av1_ok, h264_ok = renditions_up(snapshot)
-        if live_ok and av1_ok and h264_ok:
-            print(f"[e2e] {label}: ALL RENDITIONS UP")
+        live_ok, av1_up, h264_ok = renditions_up(snapshot)
+        if live_ok and h264_ok and not av1_up:
+            print(f"[e2e] {label}: AUDIO RESCUE UP (no AV1 transcode)")
             print("      live      tracks:", snapshot.get("live", {}).get("tracks"))
-            print("      live-av1  tracks:", snapshot.get("live-av1", {}).get("tracks"))
             print("      live-h264 tracks:", snapshot.get("live-h264", {}).get("tracks"))
             return True
         time.sleep(1)
@@ -194,8 +193,8 @@ def main():
             for line in mtx_log[-40:]:
                 print(line.decode("utf-8", "replace").rstrip())
             return 1
-        print("E2E OK — audio rescue verified end to end, "
-              "and the bridge re-fires across OBS stop/start")
+        print("E2E OK — video-copy audio rescue verified end to end, no AV1 "
+              "transcode, and the bridge re-fires across OBS stop/start")
         return 0
     finally:
         for proc in (publisher, mtx):

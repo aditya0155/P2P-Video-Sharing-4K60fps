@@ -164,43 +164,26 @@ document.addEventListener('DOMContentLoaded', () => {
     let elementStreamSessionId = -1;     // Which session built the stream currently on the element
     let viewerPausedByChoice = false;    // True when the viewer (not a controller) paused playback
     let activeStreamPath = 'live';       // Path chosen for this session: live, live-av1 or live-h264
-    // A viewer whose software decoder cannot sustain the source resolution is
-    // moved to the bridge's 720p live-h264 rendition. Persist that verdict so a
-    // reload does not spend the first seconds stuttering on 1080p again.
-    //
-    // The first version stored the bare string '1' with no timestamp. A single
-    // bad join — most often a viewer that arrived during the encoder's first
-    // seconds, while presentation was still warming up — then pinned that
-    // browser to 720p forever, even after the decoder and the source were fine.
-    // Version 2 stores when the verdict was reached and expires it, and the
-    // old value is treated as stale so every existing viewer gets one clean
-    // retest. The startup grace below is what stops a new false verdict.
+    // A decode-rescue verdict is SESSION-ONLY now. It used to be persisted in
+    // localStorage, and a single transient hiccup then pinned a viewer to the
+    // old 720p rendition across reloads even after the decoder and source had
+    // recovered. There is no 720p rendition any more; the only rescue left is
+    // moving an AV1 source's viewer to the hardware-decodable H264 companion.
+    // The key is still removed at startup so older builds cannot leave a stale
+    // verdict behind.
     const H264_RESCUE_STORAGE_KEY = 'rydius_h264_rescue';
-    const H264_RESCUE_TTL_MS = 24 * 60 * 60 * 1000;
-    function parseH264RescuePreference(raw, now, ttlMs) {
-        if (typeof raw !== 'string' || raw === '') return false;
-        // Pre-TTL format: no timestamp, so it cannot be aged out.
-        if (raw === '1') return false;
-        let data;
-        try {
-            data = JSON.parse(raw);
-        } catch (e) {
-            return false;
-        }
-        if (!data || data.v !== 2 || !Number.isFinite(data.at)) return false;
-        if (!Number.isFinite(now) || !Number.isFinite(ttlMs)) return false;
-        const age = now - data.at;
-        return age >= 0 && age <= ttlMs;
-    }
     let preferH264Rescue = false;
+    // Recent rescue count, for recovery hysteresis: the first retest of full
+    // quality comes after a short calm stretch, each re-rescue makes the next
+    // wait longer, so a genuinely weak decoder stops oscillating instead of
+    // re-learning every 20s forever.
+    let h264RescueStrikes = 0;
     try {
-        const storedRescue = localStorage.getItem(H264_RESCUE_STORAGE_KEY);
-        preferH264Rescue = parseH264RescuePreference(storedRescue, Date.now(), H264_RESCUE_TTL_MS);
-        // Remove a stale or malformed verdict instead of leaving it to be
-        // re-read on every load. The in-memory false above already applies.
-        if (storedRescue !== null && !preferH264Rescue) {
-            localStorage.removeItem(H264_RESCUE_STORAGE_KEY);
-        }
+        // Older builds persisted this verdict and could pin a viewer to 720p
+        // across reloads even after the source/decoder recovered. The verdict
+        // is now session-only, and any stale value is deleted so no viewer
+        // inherits a 720p preference from a previous run.
+        localStorage.removeItem(H264_RESCUE_STORAGE_KEY);
     } catch (e) { /* storage unavailable: default to full quality */ }
     let isConnected = false;
     let isConnecting = false;
@@ -523,6 +506,7 @@ document.addEventListener('DOMContentLoaded', () => {
     let disconnectGraceTimer = null;      // Grace window before treating an ICE 'disconnected' blip as a real drop
     let reconnectAttempts = 0;            // Fast-reconnect backoff exponent (1s → 2s → 4s → 5s cap)
     let muteConfirmTimeout = null;        // Debounce window to confirm a muted track is really dead
+    let activeVideoTrack = null;         // Track carrying the per-session mute/ended handlers
 
     /* ==========================================================================
        Web Audio API System (Gain Booster, Meter & Synth SFX)
@@ -1481,6 +1465,20 @@ document.addEventListener('DOMContentLoaded', () => {
         return Math.max(baseBufferTargetMs(), accommodationTargetMs);
     }
 
+    // The target a BRAND NEW peer connection's receivers must start with.
+    // Every adaptive term above is a measurement of the PREVIOUS session, and
+    // startTelemetry() only clears them after ICE connects — which is AFTER
+    // ontrack fires. Applying currentBufferTargetMs() in ontrack therefore
+    // initialised Chrome's jitter buffer at a stale, stressed value (up to
+    // 2200ms) and then cut it to the fresh 350ms one stats tick later. A
+    // large downward jitterBufferTarget write makes Chrome discard buffered
+    // frames: a drop burst at the start of EVERY reconnect, ABR switch and
+    // freeze recovery.
+    function freshSessionBufferTargetMs() {
+        const config = LATENCY_MODES[currentLatencyMode] || LATENCY_MODES.balanced;
+        return config.ms;
+    }
+
     // Whether audio is actually being rendered right now, which every audio-side
     // measurement depends on.
     //
@@ -1681,7 +1679,17 @@ document.addEventListener('DOMContentLoaded', () => {
             // emergency now also requires the raise to be a REAL jump: a large
             // fraction of the target, not one 50/100ms increment. A cosmetic
             // single-step raise waits the full dwell.
-            const largeEnough = (targetMs - lastAppliedTargetMs) >= Math.max(100, lastAppliedTargetMs * 0.25);
+            // The accommodation moves in 100ms quanta, so a 100ms floor made
+            // EVERY ordinary step qualify as a "real jump" (for all three
+            // default modes 25% of the target is below 100ms). On a link with
+            // recurring drops, `recentDropAt` is refreshed each tick, so
+            // `urgent` stayed true forever and every 100ms step took the
+            // 1200ms emergency dwell instead of 3000ms: a jitterBufferTarget
+            // write on BOTH receivers roughly once a second, each one
+            // re-pacing playout — the micro-stutter this gate exists to stop.
+            // Require at least TWO accommodation steps (or 25% of a large
+            // target) before treating a raise as an emergency.
+            const largeEnough = (targetMs - lastAppliedTargetMs) >= Math.max(200, lastAppliedTargetMs * 0.25);
             const urgent = targetMs > lastAppliedTargetMs
                 && largeEnough
                 && performance.now() - recentDropAt < 3000;
@@ -2312,44 +2320,32 @@ document.addEventListener('DOMContentLoaded', () => {
             const ladderSource = renditionPathsItems.find((item) => item && item.name === 'live');
             const sourceTracks = pathTrackNames(ladderSource);
             const sourceIsAv1 = sourceTracks.some((t) => typeof t === 'string' && t.toUpperCase() === 'AV1');
-            const sourceIsH264 = sourceTracks.some((t) => typeof t === 'string' && t.toUpperCase() === 'H264');
-            const sourceHasOpus = sourceTracks.some((t) => typeof t === 'string' && t.toUpperCase() === 'OPUS');
-            // A studio source (H264 + Opus) publishes only the 720p H264
-            // rescue; it is the low rung for BOTH a slow decoder and a weak
-            // link. Other H264 sources use the bridge's 3000k AV1 rendition.
-            const studioH264 = sourceIsH264 && sourceHasOpus;
-            const downgradeTarget = studioH264 ? 'live-h264' : 'live-av1';
+            // There is no 720p rung for an H264 source any more: studio
+            // viewers stay on the native 1080p H264, and OBS viewers on the
+            // full-resolution video-copy audio rescue. A network downgrade can
+            // only use a ready AV1 rendition, which the bridge no longer
+            // publishes for H264 sources, so this block is effectively a
+            // no-op there. It remains for H265/VP9/AV1 sources.
+            const downgradeTarget = 'live-av1';
             const rendReady = renditionPathsItems.some((item) => item && item.name === downgradeTarget
                 && (item.ready === true || item.online === true));
-            // 'live-h264' is included because an audio-rescue viewer sits on it
-            // (full source bitrate, no sound on the native path) — a weak link
-            // must be able to step down to the 3000k rendition from there too.
-            //
-            // The 720p H.264 rescue is the exception. It exists because the
-            // decoder cannot sustain 1080p, so "downgrading" it to the 1080p
-            // AV1 rendition on network stress would hand the same slow decoder
-            // a larger picture. It stays put; the buffer supervisor still
-            // handles the link.
-            const onH264RescuePath = studioH264
-                && activeStreamPath === 'live-h264';
+            // 'live-h264' is a full-bitrate path here (the OBS audio rescue),
+            // so a weak link must be able to step down from it too.
             const onFullBitratePath = activeStreamPath === 'live'
-                || (activeStreamPath === 'live-h264' && !onH264RescuePath);
+                || activeStreamPath === 'live-h264';
             // The downgrade target DECODES AV1: a browser without AV1 support
             // (or with software-only decode) would land in an undecodable
-            // session — strictly worse than the stutter it is escaping. Those
+            // session - strictly worse than the stutter it is escaping. Those
             // viewers keep the full-bitrate path; buffer accommodation and the
             // stress floor still protect them from the rough link.
             if (abrBadSec >= 8 && onFullBitratePath && !sourceIsAv1 && rendReady
-                && (studioH264 || (browserSupportsAv1() && av1DecodeSmooth !== false))) {
+                && browserSupportsAv1() && av1DecodeSmooth !== false) {
                 // Record WHY this viewer is leaving full quality, so the
                 // decode-pressure loop below knows not to walk them back up it.
                 abrDowngradedForLink = true;
-                const message = studioH264
-                    ? 'Your connection is struggling with the full-quality stream — '
-                        + 'switched to the 720p rendition to stop frame drops.'
-                    : 'Your connection is struggling with the full-quality stream — '
-                        + 'switched to the lighter rendition to stop frame drops.';
-                switchRendition(downgradeTarget, message);
+                switchRendition(downgradeTarget,
+                    'Your connection is struggling with the full-quality stream - '
+                    + 'switched to the lighter rendition to stop frame drops.');
                 return;
             }
             // The accumulator is deliberately kept live even in the ambiguous
@@ -2366,29 +2362,52 @@ document.addEventListener('DOMContentLoaded', () => {
             // completed window — so loss is the axis worth gating on.
             const lossAllowsUpgrade = lastLossPct === null
                 || lastLossPct < ABR_LOSS_CALM_PCT;
+            // A decode-rescued viewer (preferH264Rescue, live-h264) is ALSO on
+            // a downgraded rendition — but with abrDowngradedForLink false it
+            // used to be excluded from this block entirely, so a single
+            // false-positive rescue pinned the viewer to 720p for the whole
+            // session (and, via localStorage, for the next day). Give it the
+            // same way back up.
             const onDowngradedRendition = activeStreamPath === 'live-av1'
-                || (activeStreamPath === 'live-h264' && abrDowngradedForLink);
-            if (abrCalmSec >= 20 && lossAllowsUpgrade
+                || (activeStreamPath === 'live-h264'
+                    && (abrDowngradedForLink || preferH264Rescue));
+            // Recovery hysteresis for the rescue: the first retest comes after
+            // the normal calm window, and each re-rescue makes the next wait
+            // longer (capped), so a genuinely weak decoder settles on 720p
+            // instead of flip-flopping to 1080p and back every half minute.
+            const rescueRecoverySec = preferH264Rescue
+                ? 20 + Math.min(h264RescueStrikes, 4) * 40
+                : 20;
+            if (abrCalmSec >= rescueRecoverySec && lossAllowsUpgrade
                 && onDowngradedRendition
                 && ladderSource && (ladderSource.ready === true || ladderSource.online === true)
-                && !sourceIsAv1) {
+                // AV1 sources have no ABR rung, but they DO have a decode
+                // rescue (live-h264). A viewer parked there must get the same
+                // calm retest, or one transient hiccup pins it for the session.
+                && (!sourceIsAv1 || activeStreamPath === 'live-h264')) {
                 // The upgrade target is whatever the path matrix wants when the
                 // low-bitrate rendition is not preferred — an audio-rescue
                 // viewer returns to live-h264 (their only full-quality path
-                // WITH sound), everyone else returns to the native path.
+                // WITH sound), everyone else returns to the native path. The
+                // rescue preference is deliberately NOT honoured here: it is
+                // the thing being retested, and honouring it made the target
+                // equal to the current path, so this branch could never fire.
                 const upgradeTarget = chooseStreamPath(
                     renditionPathsItems,
                     typeof RTCRtpReceiver !== 'undefined' && RTCRtpReceiver.getCapabilities
                         ? true : false,
                     av1DecodeSmooth,
                     'preferNonTranscode',
-                    browserSupportsH265(),
-                    preferH264Rescue
+                    browserSupportsH265()
                 );
                 if (upgradeTarget && upgradeTarget !== activeStreamPath) {
                     // Back at full quality on a link that has held calm for 20s,
-                    // so the decode-pressure guard must stand down again.
+                    // so the decode-pressure guard must stand down again. A
+                    // rescue verdict that survived this long is now disproven:
+                    // clear it, or the very next poll would route straight back
+                    // to 720p.
                     abrDowngradedForLink = false;
+                    if (preferH264Rescue) forgetH264Rescue();
                     switchRendition(upgradeTarget,
                         'Connection recovered — back to the full-quality rendition.');
                     return;
@@ -2408,34 +2427,27 @@ document.addEventListener('DOMContentLoaded', () => {
             && !isConnecting && Array.isArray(renditionPathsItems)) {
             const rescueSource = renditionPathsItems.find((item) => item && item.name === 'live');
             const rescueUpper = pathTrackNames(rescueSource);
-            const rescueIsH264 = rescueUpper.includes('H264');
-            const rescueHasOpus = rescueUpper.includes('OPUS');
-            // Every non-video track MediaMTX reports is audio ('Opus',
-            // 'MPEG-4 Audio', ...), mirroring codec_bridge.js's rule.
-            const rescueHasAudio = rescueUpper.some((t) => t
-                && !['AV1', 'H264', 'H265', 'HEVC', 'VP8', 'VP9'].includes(t));
-            const rescueReady = renditionPathsItems.some((item) => item && item.name === 'live-h264'
+            const rescueSourceIsAv1 = rescueUpper.includes('AV1');
+            const h264Item = renditionPathsItems.find((item) => item && item.name === 'live-h264'
                 && (item.ready === true || item.online === true));
-            // 0 means the first frame has not landed yet (unknown); do not let
-            // that block a genuine rescue. 720p and below need no smaller copy.
-            const sourceHeight = player && Number.isFinite(player.videoHeight)
-                ? player.videoHeight : 0;
-            const sourceTooLarge = sourceHeight === 0 || sourceHeight > 720;
-            // live-h264 is the 720p rescue for a studio source (H264 + Opus)
-            // and for a video-only H264 source. For an H264 + AAC source it
-            // is the full-resolution audio-rescue copy, so switching there
-            // would hand the same slow decoder the same picture.
-            const rescueIsSmallerRendition = rescueIsH264
-                && (rescueHasOpus || !rescueHasAudio);
-            if (rescueIsSmallerRendition && rescueReady && sourceTooLarge
-                && activeStreamPath === 'live') {
+            // The companion's OWN tracks decide whether it is the
+            // hardware-decodable H264 path. Reading the source's tracks here
+            // asked "is the source H264?", which is false exactly when this
+            // rescue is needed (an AV1 source).
+            const rescueIsH264 = pathTrackNames(h264Item).includes('H264');
+            // An AV1 source's live-h264 companion is the hardware-decodable
+            // path: H264 decode in hardware everywhere. An H264 source has no
+            // such companion any more (the 720p rescue was removed), so it
+            // must never be switched here.
+            const rescueIsH264Fallback = rescueSourceIsAv1 && rescueIsH264;
+            if (rescueIsH264Fallback && activeStreamPath === 'live') {
                 rememberH264Rescue();
                 decodeDeficitWindow = [];
                 decodeDeficitActive = false;
                 decodeDeficitTicks = 0;
                 switchRendition('live-h264',
-                    'This device decodes the full-resolution stream too slowly — '
-                    + 'switched to a 720p rendition for smooth playback.');
+                    'This device decodes the AV1 stream too slowly — '
+                    + 'switched to the hardware-decodable H264 rendition.');
                 return;
             }
         }
@@ -3038,18 +3050,34 @@ document.addEventListener('DOMContentLoaded', () => {
                 // receiver must move with video from the first frame or the
                 // depth difference is lip-sync error until the first stats
                 // tick catches up.
-                applyPlayoutDelay(event.receiver, event.track.kind);
+                // Use the FRESH-session target, not currentBufferTargetMs():
+                // ontrack runs before startTelemetry() resets the previous
+                // session's accommodation, so the computed value can be a
+                // stale 2s buffer that Chrome has to drain one tick later.
+                applyPlayoutDelay(event.receiver, event.track.kind, freshSessionBufferTargetMs());
 
                 // Track mute/unmute listeners for freeze guard.
                 // A track 'mute' event also fires on brief publisher hiccups and short packet-loss
                 // bursts, so confirm the track is still dead after 2s instead of tearing the
                 // session down instantly — the decoder flush / re-handshake costs seconds of black screen.
                 if (event.track.kind === 'video') {
+                    // These handlers are attached to the TRACK, not to the peer
+                    // connection, so clearing pc.on* in cleanupConnection()
+                    // never detached them. pc.close() ends the receiver tracks
+                    // and fires mute/ended as queued tasks AFTER the teardown
+                    // already cleared muteConfirmTimeout, so the stale handler
+                    // armed a fresh 2s timer that no longer had an owner. If a
+                    // replacement session connected inside that window it read
+                    // the module-global isConnected and fired a full staged
+                    // recovery (2-4s of black) against a healthy new session.
+                    activeVideoTrack = event.track;
                     event.track.onmute = () => {
+                        if (superseded()) return;
                         console.warn("[FreezeGuard] Video track MUTED by remote/network. Confirming in 2s...");
                         if (muteConfirmTimeout) clearTimeout(muteConfirmTimeout);
                         muteConfirmTimeout = setTimeout(() => {
                             muteConfirmTimeout = null;
+                            if (superseded()) return;
                             if (event.track.muted && isConnected) {
                                 console.error("[FreezeGuard] Video track still muted after 2s. Triggering recovery...");
                                 triggerFreezeRecovery('track_muted');
@@ -3057,6 +3085,7 @@ document.addEventListener('DOMContentLoaded', () => {
                         }, 2000);
                     };
                     event.track.onunmute = () => {
+                        if (superseded()) return;
                         console.log("[FreezeGuard] Video track UNMUTED. Stream resumed.");
                         if (muteConfirmTimeout) {
                             clearTimeout(muteConfirmTimeout);
@@ -3064,6 +3093,7 @@ document.addEventListener('DOMContentLoaded', () => {
                         }
                     };
                     event.track.onended = () => {
+                        if (superseded()) return;
                         console.warn("[FreezeGuard] Video track ENDED unexpectedly.");
                         if (muteConfirmTimeout) {
                             clearTimeout(muteConfirmTimeout);
@@ -3588,7 +3618,12 @@ document.addEventListener('DOMContentLoaded', () => {
         reconnectAttempts = 0; // Connected cleanly: the next drop restarts the 1s → 2s → 4s → 5s probe ladder
         updateUIState('live');
         
-        if (player.srcObject) {
+        // ontrack already honours viewerPausedByChoice, but ICE 'connected'
+        // fires AFTER ontrack, so an unconditional play() here silently
+        // overrode that choice on every rendition switch and hard reconnect.
+        // The flag is set by the viewer's own play/pause control (below) and by
+        // switchRendition, which snapshots player.paused before the rebuild.
+        if (player.srcObject && !viewerPausedByChoice) {
             console.log("[WebRTC] Connection established. Force playing video element...");
             player.play().then(() => {
                 console.log("[WebRTC] Force play resolved successfully.");
@@ -3685,6 +3720,19 @@ document.addEventListener('DOMContentLoaded', () => {
         if (muteConfirmTimeout) {
             clearTimeout(muteConfirmTimeout);
             muteConfirmTimeout = null;
+        }
+        // Detach the per-TRACK freeze handlers before pc.close(). close() ends
+        // the receiver tracks and queues mute/ended tasks, so clearing only the
+        // timer above left the handlers free to re-arm it against a session
+        // that was already gone — and against the NEXT session if one connected
+        // within the 2s confirmation window. The typeof guard keeps this
+        // teardown safe in the extracted-function test sandbox, where the
+        // module-scoped variable does not exist.
+        if (typeof activeVideoTrack !== 'undefined' && activeVideoTrack) {
+            activeVideoTrack.onmute = null;
+            activeVideoTrack.onunmute = null;
+            activeVideoTrack.onended = null;
+            activeVideoTrack = null;
         }
 
         // Cancel any in-flight WHEP POST first: a late SDP answer could
@@ -3797,11 +3845,19 @@ document.addEventListener('DOMContentLoaded', () => {
     // stops, or the codec bridge flips state.
     function startRenditionPathsPoll() {
         if (renditionPollInterval) clearInterval(renditionPollInterval);
+        // cleanupConnection() clears the interval but cannot cancel a request
+        // already awaiting the control API. A 5s ladder read from a torn-down
+        // session used to resolve AFTER the replacement connected and
+        // overwrite the new session's snapshot with stale paths, which the ABR
+        // block then used to green-light a switch to a rendition that is no
+        // longer published. Bind every poll to the session that started it.
+        const pollSessionId = currentSessionId;
         const poll = async () => {
             try {
                 const response = await fetch(window.location.origin + '/stream-api/v3/paths/list', { cache: 'no-store' });
                 if (!response.ok) return;
                 const data = await response.json();
+                if (pollSessionId !== currentSessionId) return;
                 if (isConnected) renditionPathsItems = Array.isArray(data.items) ? data.items : null;
             } catch (err) {
                 /* ladder refresh failed; the previous snapshot stays */
@@ -3895,9 +3951,24 @@ document.addEventListener('DOMContentLoaded', () => {
             connectStream();
         }, 12000);
         isConnected = false;
-        isConnecting = false;
+        // Claim the connecting slot across the 200ms settle window. With both
+        // flags false, a pollStreamStatus() timer landing here saw "idle",
+        // called chooseStreamPath() and overwrote activeStreamPath (undoing
+        // this deliberate rescue/downgrade), then called connectStream() on
+        // its own — so switchRendition's own connect no-opped on the duplicate
+        // guard. Release it immediately before connectStream(), which sets it
+        // again synchronously: there is no await in between, so no timer can
+        // interleave.
+        isConnecting = true;
         updateUIState('connecting');
+        // The status poll may already be armed; cancel it so it cannot run in
+        // the gap. typeof keeps the extracted-function test sandbox safe.
+        if (typeof streamActiveCheckTimeout !== 'undefined' && streamActiveCheckTimeout) {
+            clearTimeout(streamActiveCheckTimeout);
+            streamActiveCheckTimeout = null;
+        }
         await new Promise(r => setTimeout(r, 200));
+        isConnecting = false;
         await connectStream();
     }
 
@@ -3916,8 +3987,19 @@ document.addEventListener('DOMContentLoaded', () => {
     async function maybeRejoinOnReturn() {
         if (!isConnected || isConnecting || rejoinCheckInFlight || !peerConnection) return;
         rejoinCheckInFlight = true;
+        // getStats() is an await. A teardown + reconnect (ICE blip, freeze
+        // recovery, ABR switch) can land inside it; applying a DEAD session's
+        // playout delay to the new one stamped avgPlayoutDelayAt as fresh,
+        // drove live-edge catch-up to an elevated playbackRate, and could
+        // accumulate returnDriftChecks into a spurious 2-4s black reconnect.
+        const pcAtStart = peerConnection;
+        const sessionAtStart = (typeof currentSessionId === 'number') ? currentSessionId : null;
         try {
-            const stats = await peerConnection.getStats();
+            const stats = await pcAtStart.getStats();
+            if (!isConnected || peerConnection !== pcAtStart
+                    || (sessionAtStart !== null && currentSessionId !== sessionAtStart)) {
+                return;
+            }
             let videoStats = null;
             stats.forEach((report) => {
                 if (report.type === 'inbound-rtp' && report.kind === 'video') videoStats = report;
@@ -4137,17 +4219,23 @@ document.addEventListener('DOMContentLoaded', () => {
         return av1DecodeSmooth;
     }
 
-    // Persist a decode-rescue verdict. Called only when the 720p rendition is
-    // actually about to be used, so a viewer who never needs it keeps full
-    // quality on later loads.
+    // Record a decode-rescue verdict for THIS session only. A source-change
+    // reconnect reuses it; a reload does not. Persisting it across loads was
+    // what turned one transient hiccup into a permanent 720p viewer.
     function rememberH264Rescue() {
         preferH264Rescue = true;
-        try {
-            localStorage.setItem(H264_RESCUE_STORAGE_KEY, JSON.stringify({
-                v: 2,
-                at: Date.now()
-            }));
-        } catch (e) { /* storage unavailable: the in-memory verdict still applies */ }
+        h264RescueStrikes += 1;
+    }
+
+    // The rescue verdict is a HINT, not a life sentence. A viewer pinned to
+    // 720p must be allowed back to full quality, or one false-positive
+    // deficit (a transient hiccup, a broken publisher) downgrades them
+    // permanently — which is exactly the "1080p broadcast shows 720p" bug.
+    // Clearing it both frees this session's upgrade ladder and makes the next
+    // page load start at full quality again.
+    function forgetH264Rescue() {
+        preferH264Rescue = false;
+        try { localStorage.removeItem(H264_RESCUE_STORAGE_KEY); } catch (e) { /* storage unavailable */ }
     }
 
     // Pick the stream path this browser should play, from a MediaMTX
@@ -4155,8 +4243,8 @@ document.addEventListener('DOMContentLoaded', () => {
     //
     //   source AV1   + AV1 browser        -> live      (native, no transcode)
     //   source AV1   + legacy browser     -> live-h264 if ready, else null (wait)
-    //   source H264  + any browser        -> live      (native; audio rescue applies
-    //                                        only when the source is non-Opus)
+    //   source H264  + Opus/no audio      -> live      (native, full quality)
+    //   source H264  + AAC                -> live-h264 if ready, else null (wait)
     //
     // h265Capable (probed by the caller via RTCRtpReceiver capabilities):
     // a browser WITHOUT H265 receive support must never be sent to the native
@@ -4172,8 +4260,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // renditions are ready, viewers prefer a sound-carrying rendition (sound
     // beats a muted native path):
     //
-    //   source H264 (AAC) + AV1-smooth browser -> live-av1 (3000k + sound)
-    //   source H264 (AAC) + any other browser  -> live-h264 (full-bitrate copy + sound)
+    //   source H264 (AAC) + any browser        -> live-h264 (full-bitrate copy + sound)
     //   source AV1  (AAC) + AV1-smooth browser -> live-av1 (encode + sound)
     //   source AV1  (AAC) + any other browser  -> live-h264 if ready, else null
     //
@@ -4189,10 +4276,6 @@ document.addEventListener('DOMContentLoaded', () => {
     // moves a stressed viewer onto the low-bitrate rendition, 'preferNonTrans-
     // code' moves a recovered viewer back to the source; 'auto' (default) is
     // the plain quality-first matrix.
-    //
-    // h264Rescue is the persisted decode verdict: a viewer that already failed
-    // to sustain this source's resolution starts on the 720p H.264 rescue
-    // instead of re-testing 1080p on every load.
     //
     // Returns a path name, or null when the source is up but no compatible
     // rendition exists yet (codec_bridge.js is still starting).
@@ -4212,13 +4295,12 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function chooseStreamPath(items, av1Capable, av1Smooth = true, preference = 'auto',
-        h265Capable = true, h264Rescue = false) {
+        h265Capable = true) {
         if (!Array.isArray(items)) return null;
         const source = items.find((item) => item && item.name === 'live');
         if (!source || !(source.ready === true || source.online === true)) return null;
         const upperTracks = pathTrackNames(source);
         const sourceIsAv1 = upperTracks.includes('AV1');
-        const sourceIsH264 = upperTracks.includes('H264');
         const hasOpusAudio = upperTracks.includes('OPUS');
         // Every non-video track MediaMTX reports is audio ('Opus',
         // 'MPEG-4 Audio', ...), mirroring codec_bridge.js's rule.
@@ -4263,59 +4345,22 @@ document.addEventListener('DOMContentLoaded', () => {
         // sound for everyone — full-bitrate video copy, near-zero cost. An
         // audio-only source (no video track) can never have a rendition; the
         // native path plays it fine, so the rescue logic must not apply.
+        //
+        // This is the OBS/RTMP case (H264 + AAC). There is deliberately no
+        // live-av1 branch here any more: the old bridge re-encoded 1080p60 to
+        // AV1 alongside OBS, and AV1-capable viewers were routed onto that
+        // transcode, which is what produced the "EXTREMELY HIGH frame drop"
+        // reports. live-h264 copies the source video untouched and only
+        // converts the audio, so it is full quality with no extra video work.
         if (!hasOpusAudio && hasAudio && hasVideo) {
-            if (av1Capable && av1Smooth !== false && ready('live-av1') && preference !== 'preferNonTranscode') {
-                return 'live-av1';
-            }
             return ready('live-h264') ? 'live-h264' : null;
         }
         // Opus (or audio-less) H264 source: the NATIVE path already carries the
-        // source codec at the source bitrate AND sound reaches WebRTC readers,
-        // so it is strictly better than the bridge's 3000k AV1 re-encode. This
-        // is the browser-publisher case (studio.js publishes H.264 + Opus over
-        // WHIP), and `auto` must return 'live'.
-        //
-        // It used to return 'live-av1' here, which routed every AV1-capable
-        // viewer OFF the full-quality source and onto a 3 Mbit transcode by
-        // default, purely to save bandwidth nobody asked to save. That is the
-        // "OBS looks great, the studio looks soft" report: the studio's
-        // broadcast produced the only rung anyone could ever reach, and the
-        // full-quality source was never played.
-        //
-        // The AAC (OBS/RTMP) case is unaffected — it returns above, on the
-        // audio-rescue branch, where the native path genuinely is muted.
-        //
-        // Bandwidth adaptation is what the ABR supervisor is for: it moves a
-        // viewer onto the low-bitrate rendition after 8 sustained stressed
-        // seconds (`abrBadSec >= 8`) and back after 20 calm ones. For a studio
-        // (H264 + Opus) source that rendition is the 720p live-h264 rescue;
-        // every other source uses live-av1. A viewer on a healthy link keeps
-        // full quality. `preferTranscode` is still honoured for callers that
-        // explicitly want the cheap rung.
-        //
-        // A decode-rescued viewer is the exception: the native path is exactly
-        // what its decoder could not sustain, so it starts (and ABR-upgrades)
-        // on the bridge's 720p H.264 rescue. Only H264 sources publish that
-        // rendition, and the AAC audio-rescue branch above already returned.
-        //
-        // The bridge publishes live-h264 as the ONLY rendition for an H264
-        // source that carries Opus audio (the studio) or no audio at all —
-        // publishing live-av1 alongside it starved the studio relay at 60 fps
-        // (see codec_bridge.js). Those sources therefore have no live-av1
-        // rung: their low-bitrate rung is the 720p rescue, both for a
-        // decode-rescued viewer and for the ABR downgrade below.
-        const rescueOnlyH264 = sourceIsH264 && (hasOpusAudio || !hasAudio);
-        if (rescueOnlyH264 && h264Rescue && ready('live-h264')) {
-            return 'live-h264';
-        }
-        if (preference === 'preferTranscode') {
-            if (rescueOnlyH264 && ready('live-h264')) {
-                return 'live-h264';
-            }
-            // A bridge from before this plan (rolling restart) may still
-            // publish live-av1; it remains a usable low rung until replaced.
-            return (av1Capable && av1Smooth !== false && ready('live-av1')) ? 'live-av1' : 'live';
-        }
+        // source codec at the source bitrate AND sound reaches WebRTC readers.
+        // It is strictly better than any re-encode, so every preference
+        // returns it. The bridge no longer publishes a 720p rescue for these
+        // sources (see codec_bridge.js); a persisted 720p verdict from an older
+        // build is deliberately ignored and cleared at startup.
         return 'live';
     }
 
@@ -4367,8 +4412,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     browserSupportsAv1(),
                     await probeAv1DecodeSmooth(),
                     'auto',
-                    browserSupportsH265(),
-                    preferH264Rescue
+                    browserSupportsH265()
                 );
                 if (chosenPath) {
                     activeStreamPath = chosenPath;
@@ -5763,7 +5807,15 @@ document.addEventListener('DOMContentLoaded', () => {
         console.log("[FreezeGuard] Starting freeze watchdog...");
         frozenSince = 0;
         focusedStallSince = 0;
-        isRecovering = false;
+        // Do NOT clear isRecovering here. Stage 3 (and the re-arm branch)
+        // calls connectStream(), whose handleConnected() reaches this function
+        // while the staged recovery is still in flight. Clearing the guard at
+        // that instant re-admitted a second triggerFreezeRecovery() on a
+        // half-built session — a recovery cascade on top of the freeze it was
+        // repairing. Every recovery path clears the flag itself (Stage 1/2
+        // success, the error branches, or the 3s cooldown timer), and
+        // stopFreezeWatchdog() releases it on a genuine teardown, so a fresh
+        // session never inherits a stale latch.
         lastDecodedFrames = 0;
         lastBytesCount = 0;
         lastFreezeCheckAt = performance.now();
@@ -5839,32 +5891,33 @@ document.addEventListener('DOMContentLoaded', () => {
             const elapsedSec = (now - lastFreezeCheckAt) / 1000;
             lastFreezeCheckAt = now;
 
-            // Health counter recovery decay
+            // Health counter recovery decay. BOTH consequences of a genuinely
+            // healthy 15s window must happen on the SAME tick. The old code
+            // zeroed healthyPlaybackSeconds inside the recoveryCount branch,
+            // so the budget-reset branch that followed could never run while
+            // recoveryCount > 0 — exactly the post-recovery window it was
+            // written for. With capCycles already at its ceiling that left the
+            // freeze watchdog permanently dead for the rest of the page life.
             if (decodedDelta > 0) {
                 healthyPlaybackSeconds += 1.5;
-                if (healthyPlaybackSeconds > 15 && recoveryCount > 0) {
-                    recoveryCount = Math.max(0, recoveryCount - 1);
-                    healthyPlaybackSeconds = 0;
-                    console.log("[FreezeGuard] Stream healthy. Decremented recovery count to:", recoveryCount);
-                }
                 if (healthyPlaybackSeconds > 15) {
-                    reconnectAttempts = 0; // Stable session: future drops get fast 1s first-retry again
-                    healthyPlaybackSeconds = 0;
-                    // Give the cap budget back too. `capCycles` is the ceiling on how
-                    // many times the recovery budget may be re-armed after
-                    // MAX_RECOVERIES, and it deliberately does not reset on teardown
-                    // (a page that cannot decode this broadcast cannot). It MUST
-                    // reset once the stream has genuinely recovered, or two early
-                    // cap hits — each of which is followed by a session that does
-                    // decode — permanently disable the freeze watchdog for the rest
-                    // of the page's life, which is the same dead-watchdog failure the
-                    // cap branch was written to end.
-                    if (capCycles > 0) {
+                    if (recoveryCount > 0) {
+                        recoveryCount = Math.max(0, recoveryCount - 1);
+                        console.log("[FreezeGuard] Stream healthy. Decremented recovery count to:", recoveryCount);
+                    }
+                    // A stable session: future drops get the fast 1s first-retry
+                    // again, and the re-arm budget is available. `capCycles`
+                    // deliberately does not reset on teardown (a page that
+                    // cannot decode this broadcast would loop forever), but it
+                    // MUST reset once the stream has genuinely recovered.
+                    reconnectAttempts = 0;
+                    if (capCycles > 0 || capNoticeShown) {
                         console.log(`[FreezeGuard] Stream healthy. Restoring the recovery `
                             + `budget (was ${capCycles}/${MAX_CAP_RECOVERIES}).`);
                         capCycles = 0;
                         capNoticeShown = false;
                     }
+                    healthyPlaybackSeconds = 0;
                 }
             }
 
@@ -6013,6 +6066,11 @@ document.addEventListener('DOMContentLoaded', () => {
         if (recoveryCooldownTimer) {
             clearTimeout(recoveryCooldownTimer);
             recoveryCooldownTimer = null;
+            // The timer is the ONLY unlatch for a completed Stage-3 recovery.
+            // Cancelling it on teardown without releasing the guard left
+            // isRecovering true forever, so every later freeze met
+            // "Recovery already in progress" and the watchdog was dead.
+            isRecovering = false;
         }
         snapshotMisses = 0;
         frozenSince = 0;
@@ -6041,6 +6099,14 @@ document.addEventListener('DOMContentLoaded', () => {
         if (isRecovering) {
             console.log("[FreezeGuard] Recovery already in progress. Skipping.");
             return;
+        }
+        // Any cooldown left by a previous recovery belongs to a session that is
+        // no longer in flight. Clear it before arming this one, so it cannot
+        // fire mid-recovery and unlatch the guard (and so stopFreezeWatchdog()
+        // below never cancels a timer that belongs to THIS recovery).
+        if (recoveryCooldownTimer) {
+            clearTimeout(recoveryCooldownTimer);
+            recoveryCooldownTimer = null;
         }
         if (recoveryCount >= MAX_RECOVERIES) {
             // Do NOT sit here as a permanent no-op, and do NOT reconnect forever
@@ -6294,8 +6360,22 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function togglePlayPause() {
         initAudioContext();
+        // Record the viewer's INTENT, not just the element state. A reconnect,
+        // rendition switch or freeze recovery rebuilds the media pipeline and
+        // calls player.play(); without this flag the viewer's pause was
+        // silently undone (with audio) as soon as ICE reconnected. Read before
+        // the state change: pausing a playing element sets it true, playing a
+        // paused one clears it.
+        viewerPausedByChoice = !player.paused;
         if (player.paused) {
             player.play().then(() => {
+                // A reconnect or rendition switch that happened while paused
+                // skipped both handleConnected()'s and ontrack()'s play path,
+                // so the WebAudio tap was never wired for this element. It is
+                // idempotent (createMediaElementSource is called only once),
+                // and without it the volume slider and level meter stay dead
+                // until a full page reload.
+                connectPlayerToAudioNodes();
                 flashActionFeedback('fa-solid fa-play');
             }).catch(e => console.warn("[WebRTC] Play promise rejected:", e));
         } else {

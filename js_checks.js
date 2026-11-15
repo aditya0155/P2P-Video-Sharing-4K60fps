@@ -751,52 +751,35 @@ Object.assign(cases, {
         assertEqual(av1Plan.audioArgs, ['-c:a', 'copy'],
             'Opus source audio must be copied, not re-encoded');
 
-        const h264Plan = bridge.decideBridge(['H264', 'Opus']);
-        // H264 + Opus is the in-browser studio. Its bridge publishes ONE
-        // rendition: the 720p H264 rescue. Publishing live-av1 alongside it
-        // starved the relay at 60 fps (MediaMTX "reader is too slow", the
-        // studio relay re-anchoring every ~300ms), so the AV1 rung is gone.
-        assertEqual(h264Plan.target, 'live-h264',
-            'an H264+Opus source publishes the 720p rescue as its only rendition');
-        assert(h264Plan.videoArgs.includes('h264_nvenc'), 'the rescue must use the GPU H264 encoder');
-        assert(!h264Plan.videoArgs.includes('av1_nvenc'),
-            'the studio must not encode a second 1080p AV1 output');
-        assertEqual(h264Plan.videoArgs[h264Plan.videoArgs.indexOf('-bf') + 1], '0',
-            'B-frames break WebRTC decoders (README rule)');
-        assertEqual(h264Plan.audioArgs, ['-c:a', 'copy'],
-            'the studio already publishes Opus, so its audio is copied');
-        assertEqual(bridge.planTargets(h264Plan).join(','), 'live-h264',
-            'the studio must not publish live-av1: both outputs together cannot sustain 60 fps');
-        assertEqual(h264Plan.scale.maxWidth, 1280, 'the rescue width must be capped at 1280');
-        assertEqual(h264Plan.scale.maxHeight, 720, 'the rescue height must be capped at 720');
-        assertEqual(h264Plan.videoArgs[h264Plan.videoArgs.indexOf('-b:v') + 1], '2500k',
-            'the rescue must use its own bitrate, not the source or AV1 rate');
-        const rescueArgs = bridge.buildFfmpegArgs(h264Plan);
-        assert(!rescueArgs.join(' ').includes('live-av1'),
-            'the studio bridge invocation must have no live-av1 output');
-        const rescueFilterIdx = rescueArgs.indexOf('-vf');
-        assert(rescueFilterIdx !== -1, 'the primary rescue output needs a scale filter');
-        assert(rescueArgs[rescueFilterIdx + 1].startsWith('scale='),
-            'software decode must use the CPU scale filter');
-        assert(rescueArgs[rescueFilterIdx + 1].includes('min(1280,iw)')
-            && rescueArgs[rescueFilterIdx + 1].includes('min(720,ih)'),
-            'the rescue must never upscale a smaller source');
-        assert(rescueArgs[rescueFilterIdx + 1].includes('force_divisible_by=2'),
-            'the rescue must stay valid for yuv420p');
-        const gpuRescueArgs = bridge.buildFfmpegArgs(h264Plan, {},
-            bridge.pickDecoderArgs('H264', { gpuDecoders: ['h264_cuvid'] }));
-        const gpuFilterIdx = gpuRescueArgs.indexOf('-vf');
-        assert(gpuFilterIdx !== -1 && gpuRescueArgs[gpuFilterIdx + 1].startsWith('scale='),
-            'cuvid delivers system-memory nv12 frames, so the rescue must use CPU scale '
-            + '(scale_cuda cannot negotiate nv12 -> cuda without an explicit hwupload)');
-
-        // Video-only H264 has no audio to rescue either; it gets the same
-        // single 720p rendition rather than an AV1 rung it cannot pair with.
-        const silentPlan = bridge.decideBridge(['H264']);
-        assertEqual(bridge.planTargets(silentPlan).join(','), 'live-h264',
-            'video-only H264 must publish only the 720p rescue');
+        // H264 + Opus is the in-browser studio. The native path already
+        // carries 1080p H264 with WebRTC-playable Opus, so the bridge must
+        // publish NOTHING: a 720p rescue competed with the studio relay, and
+        // a 1080p AV1 encode competed with OBS/the encoder for no benefit.
+        assertEqual(bridge.decideBridge(['H264', 'Opus']), null,
+            'an H264+Opus source needs no companion rendition');
+        // Video-only H264 is equally complete on the native path.
+        assertEqual(bridge.decideBridge(['H264']), null,
+            'video-only H264 needs no companion rendition');
 
         const aacPlan = bridge.decideBridge(['MPEG-4 Audio', 'H264']);
+        // OBS/RTMP H264 + AAC: the only missing piece is WebRTC-playable
+        // audio. Copy the source video untouched and re-encode audio to Opus.
+        // No AV1 transcoding, and no decoder session for video.
+        assertEqual(aacPlan.target, 'live-h264', 'the AAC audio rescue is live-h264');
+        assertEqual(aacPlan.videoArgs.join(' '), '-c:v copy',
+            'the audio rescue must copy video untouched (zero GPU cost)');
+        assertEqual(aacPlan.decode, false,
+            'a video-copy plan must not start a decoder');
+        assertEqual(bridge.planTargets(aacPlan).join(','), 'live-h264',
+            'the audio rescue must be the ONLY rendition for an H264 source');
+        const aacFfmpeg = bridge.buildFfmpegArgs(aacPlan).join(' ');
+        assert(!aacFfmpeg.includes('live-av1'),
+            'an H264 source must not publish an AV1 transcode');
+        assert(!aacFfmpeg.includes('-vf '),
+            'a video copy must not run a scale/re-encode filter');
+        assert(!aacFfmpeg.includes('av1_nvenc') && !aacFfmpeg.includes('h264_nvenc'),
+            'the audio rescue must not open a video encoder');
+
         const aacArgs = aacPlan.audioArgs.join(' ');
         assertEqual(aacPlan.audioArgs.slice(0, 4), ['-c:a', 'libopus', '-b:a', '160k'],
             'AAC source audio must be re-encoded to Opus for WebRTC readers');
@@ -926,12 +909,13 @@ Object.assign(cases, {
             'gopFrames must flow into -g (1s keyframes at a 30fps source)');
 
         // GPU (NVDEC) decode selection keeps the CPU free for OBS capture.
-        const gpuArgs = bridge.buildFfmpegArgs(h264Plan, {}, bridge.pickDecoderArgs('H264', {
+        // The AV1-source fallback plan re-encodes, so it has a decoder to pick.
+        const gpuArgs = bridge.buildFfmpegArgs(av1Plan, {}, bridge.pickDecoderArgs('AV1', {
             gpuDecoders: ['h264_cuvid', 'av1_cuvid']
         }));
         const gpuDecoderIdx = gpuArgs.indexOf('-c:v');
         const gpuInputIdx = gpuArgs.indexOf('-i');
-        assert(gpuDecoderIdx !== -1 && gpuDecoderIdx + 1 < gpuInputIdx && gpuArgs[gpuDecoderIdx + 1] === 'h264_cuvid',
+        assert(gpuDecoderIdx !== -1 && gpuDecoderIdx + 1 < gpuInputIdx && gpuArgs[gpuDecoderIdx + 1] === 'av1_cuvid',
             'GPU decode option must sit before -i as an input option');
         assertEqual(bridge.pickDecoderArgs('AV1', { gpuDecoders: ['av1_cuvid'] }), ['-c:v', 'av1_cuvid'],
             'AV1 source must decode on av1_cuvid when available');
@@ -965,8 +949,8 @@ Object.assign(cases, {
             ready('live', ['H264', 'Opus']),
             { name: 'live-av1', ready: false }
         ]);
-        // The studio bridge publishes live-h264 as its only rendition; a
-        // transitional bridge that still publishes live-av1 is handled below.
+        // A stale/transitional bridge may still list live-h264 or live-av1
+        // for the studio source. Neither may pull a viewer off native 1080p.
         const h264SourceRenditionReady = items([
             ready('live', ['H264', 'Opus']),
             ready('live-h264', ['H264', 'Opus'])
@@ -1019,12 +1003,12 @@ Object.assign(cases, {
             'non-smooth AV1 decode must stay on the hardware-decodable path');
         assertEqual(fn(h264SourceRenditionReady, true, null), 'live',
             'unknown decode quality must not move a viewer off the full-quality source');
-        assertEqual(fn(h264SourceRenditionReady, true, true, 'preferTranscode'), 'live-h264',
-            'the ABR downgrade for a studio source takes the 720p H264 rescue');
-        assertEqual(fn(h264SourceRenditionReady, true, false, 'preferTranscode'), 'live-h264',
-            'the H264 rescue is decodable even where AV1 is not, so it is still the low rung');
-        assertEqual(fn(h264LegacyBridge, true, true, 'preferTranscode'), 'live-av1',
-            'a transitional bridge that still publishes live-av1 can still serve the studio low rung');
+        assertEqual(fn(h264SourceRenditionReady, true, true, 'preferTranscode'), 'live',
+            'the studio has no companion rendition any more; ABR must keep native H264');
+        assertEqual(fn(h264SourceRenditionReady, true, false, 'preferTranscode'), 'live',
+            'no low rung exists for a studio source, decodable or not');
+        assertEqual(fn(h264LegacyBridge, true, true, 'preferTranscode'), 'live',
+            'a stale live-av1 rendition must never carry a studio viewer');
         assertEqual(fn(h264SourceRenditionReady, true, true, 'preferNonTranscode'), 'live',
             'ABR upgrade returns to the source');
         assertEqual(fn(h264Source, true, false), 'live',
@@ -1032,8 +1016,10 @@ Object.assign(cases, {
 
         // --- Audio rescue (RTMP/SRT AAC sources): MediaMTX serves the AAC
         // track to nobody over WebRTC, so the native path plays VIDEO-ONLY.
-        // Every viewer must be routed to a rendition that carries Opus — and
-        // wait for it when it is still spinning up, never connect muted.
+        // The bridge's audio rescue copies the source video untouched and
+        // re-encodes only audio to Opus; every viewer takes that full-quality
+        // path. There is no AV1 re-encode alongside OBS any more — that
+        // transcode was the extra GPU load behind the frame-drop reports.
         const h264AacReady = items([
             ready('live', ['H264', 'MPEG-4 Audio']),
             ready('live-av1', ['AV1', 'Opus']),
@@ -1041,12 +1027,14 @@ Object.assign(cases, {
         ]);
         assertEqual(fn(h264AacReady, false), 'live-h264',
             'legacy browser on an AAC source needs the audio-rescue rendition (native is muted)');
-        assertEqual(fn(h264AacReady, true), 'live-av1',
-            'AV1-smooth browser on an AAC source takes the bandwidth-saving rendition (with sound)');
+        assertEqual(fn(h264AacReady, true), 'live-h264',
+            'AV1-smooth browser on an AAC source still takes the video-copy sound path');
         assertEqual(fn(h264AacReady, true, false), 'live-h264',
-            'software-AV1 browser on an AAC source takes the hardware-decodable rescue');
+            'software-AV1 browser on an AAC source takes the video-copy sound path');
         assertEqual(fn(h264AacReady, true, true, 'preferNonTranscode'), 'live-h264',
             'ABR upgrade for an AAC source restores the full-bitrate sound path');
+        assertEqual(fn(h264AacReady, true, true, 'preferTranscode'), 'live-h264',
+            'there is no lighter AV1 rung for an OBS source; the copy is the sound path');
         assertEqual(fn(items([ready('live', ['H264', 'MPEG-4 Audio'])]), false), null,
             'no ready rescue rendition yet: wait instead of connecting to a muted path');
 
@@ -1094,11 +1082,10 @@ Object.assign(cases, {
             'H265 capability keeps the native path even when the rendition exists');
     },
 
-    // A viewer that already failed to sustain the source resolution starts on
-    // the bridge's 720p H.264 rescue, and the ABR upgrade path returns there
-    // instead of walking it back onto 1080p. The preference must never leak
-    // onto an AAC source (where live-h264 is a full-quality audio-rescue copy)
-    // or onto a non-H264 source.
+    // No persisted decode verdict may route a viewer to a lower rendition.
+    // The studio (H264 + Opus) always plays its native 1080p path; an AAC
+    // (OBS) source always takes the full-resolution video-copy audio rescue.
+    // Extra legacy arguments must be ignored, not resurrect the 720p ladder.
     'h264-rescue-path-preference'() {
         const { fn } = compileFunction('chooseStreamPath', { console: quietConsole() });
         const ready = (name, tracks) => ({ name, ready: true, online: true, ...(tracks ? { tracks } : {}) });
@@ -1108,79 +1095,69 @@ Object.assign(cases, {
             ready('live-h264', ['H264', 'Opus'])
         ];
         assertEqual(fn(h264Opus, true), 'live',
-            'without a rescue verdict the native full-quality path stays the default');
-        assertEqual(fn(h264Opus, true, true, 'auto', true, true), 'live-h264',
-            'a rescued viewer must start on the 720p H.264 rendition');
-        assertEqual(fn(h264Opus, true, true, 'preferNonTranscode', true, true), 'live-h264',
-            'the ABR upgrade must return a rescued viewer to 720p, not 1080p');
-        assertEqual(fn(h264Opus, true, true, 'preferTranscode', true, true), 'live-h264',
-            'the rescue preference must beat the low-bitrate AV1 rung');
-        assertEqual(fn(h264Opus, true, true, 'auto', true, false), 'live',
-            'a viewer with no rescue verdict keeps full quality');
-        assertEqual(fn(h264Opus, true, true, 'preferTranscode', true, false), 'live-h264',
-            'the ABR downgrade for a studio source takes the 720p rescue, not a removed AV1 rung');
+            'without stress the native full-quality path stays the default');
+        assertEqual(fn(h264Opus, true, true, 'auto', true, true), 'live',
+            'a legacy rescue verdict must not move an H264 viewer to live-h264');
+        assertEqual(fn(h264Opus, true, true, 'preferNonTranscode', true, true), 'live',
+            'the ABR upgrade target is the native path, not a 720p rendition');
+        assertEqual(fn(h264Opus, true, true, 'preferTranscode', true, true), 'live',
+            'a stale preference must not beat the native path for a studio source');
+        assertEqual(fn(h264Opus, false, true, 'preferTranscode', true, false), 'live',
+            'legacy browsers also keep the native H264 path');
+        assertEqual(fn(h264Opus, true, true, 'auto', false, true), 'live',
+            'an H264-incapable flag is irrelevant to an H264 source');
 
-        // AAC sources use live-h264 as a full-resolution audio-rescue copy;
-        // the 720p preference must not reroute an AV1-smooth viewer there.
+        // AAC sources use live-h264 as a full-resolution audio-rescue copy.
+        // A stale AV1 rendition must not pull anyone onto a video transcode.
         const h264Aac = [
             ready('live', ['H264', 'MPEG-4 Audio']),
             ready('live-av1', ['AV1', 'Opus']),
             ready('live-h264', ['H264', 'Opus'])
         ];
-        assertEqual(fn(h264Aac, true, true, 'auto', true, true), 'live-av1',
-            'an AAC source must keep its bandwidth-saving AV1 default for AV1-smooth viewers');
+        assertEqual(fn(h264Aac, true, true, 'auto', true, true), 'live-h264',
+            'an AAC source must use the full-resolution video-copy sound path');
+        assertEqual(fn(h264Aac, true, true, 'preferNonTranscode', true, true), 'live-h264',
+            'the muted native path is never an upgrade');
 
-        // Without a published rescue rendition the native path is still the
-        // only playable option; the detector will retry when it appears.
-        const noRescue = [ready('live', ['H264', 'Opus'])];
-        assertEqual(fn(noRescue, true, true, 'auto', true, true), 'live',
-            'without a published rescue rendition the native path remains the only option');
+        // Without a published rescue rendition the AAC native path is muted;
+        // wait rather than connect without sound.
+        const noRescue = [ready('live', ['H264', 'MPEG-4 Audio'])];
+        assertEqual(fn(noRescue, true, true, 'auto', true, true), null,
+            'without the audio rescue the viewer must wait, not play muted');
 
-        // A persisted H264 verdict must never reroute an AV1 source.
+        // A stale verdict must never reroute an AV1 source either.
         const av1Source = [
             ready('live', ['AV1', 'Opus']),
             ready('live-h264', ['H264', 'Opus'])
         ];
         assertEqual(fn(av1Source, true, true, 'auto', true, true), 'live',
-            'an AV1 source must not be routed to the H264 rescue by an H264 verdict');
+            'an AV1 source must not be routed to live-h264 by a decode verdict');
     },
 
-    // The first persisted rescue format was the bare string '1' with no
-    // timestamp. One bad join then pinned that browser to 720p forever. A
-    // versioned verdict must expire, and the old format must be discarded so
-    // every existing viewer gets one clean retest.
+    // The old 720p verdict was persisted in localStorage and could pin a
+    // viewer to 720p across reloads. The verdict is now session-only: nothing
+    // may write it to storage, and any stale value is deleted at startup.
     'h264-rescue-verdict-expires'() {
-        const { fn } = compileFunction('parseH264RescuePreference', {
-            console: quietConsole()
-        });
-        const now = 1700000000000;
-        const ttl = evaluateConst('H264_RESCUE_TTL_MS');
-        assertEqual(ttl, 24 * 60 * 60 * 1000, 'the rescue verdict lives for 24 hours');
-        const stored = (ageMs, version) => JSON.stringify({
-            v: version === undefined ? 2 : version,
-            at: now - ageMs
-        });
-
-        assertEqual(fn(null, now, ttl), false, 'no verdict means full quality');
-        assertEqual(fn('', now, ttl), false, 'empty storage means full quality');
-        assertEqual(fn('1', now, ttl), false,
-            'the pre-TTL verdict has no age and must be discarded');
-        assertEqual(fn('{not json', now, ttl), false,
-            'malformed storage must not pin 720p');
-        assertEqual(fn(stored(1000), now, ttl), true,
-            'a fresh verdict applies');
-        assertEqual(fn(stored(ttl), now, ttl), true,
-            'a verdict exactly at the TTL boundary still applies');
-        assertEqual(fn(stored(ttl + 1), now, ttl), false,
-            'an expired verdict must not pin 720p');
-        assertEqual(fn(stored(1000, 1), now, ttl), false,
-            'an unknown verdict version is not trusted');
-        assertEqual(fn(stored(-1000), now, ttl), false,
-            'a verdict from the future is not trusted');
-        assertEqual(fn(stored(1000), NaN, ttl), false,
-            'an unknown clock must fail closed');
-        assertEqual(fn(stored(1000), now, NaN), false,
-            'an unknown TTL must fail closed');
+        assert(APP_SOURCE.includes("const H264_RESCUE_STORAGE_KEY = 'rydius_h264_rescue';"),
+            'the legacy storage key must still be known so it can be cleared');
+        const sandbox = { preferH264Rescue: false, h264RescueStrikes: 0 };
+        const runRemember = compileFunction('rememberH264Rescue', sandbox).fn;
+        runRemember();
+        assertEqual(sandbox.preferH264Rescue, true,
+            'a rescue must still be remembered for this session');
+        assert(!/localStorage\s*\.\s*setItem/.test(extractFunction('rememberH264Rescue')),
+            'no rescue verdict may ever be written to localStorage again');
+        assert(APP_SOURCE.includes('localStorage.removeItem(H264_RESCUE_STORAGE_KEY)'),
+            'a stale verdict from an older build must be deleted at startup');
+        assert(!APP_SOURCE.includes('parseH264RescuePreference'),
+            'the persisted-verdict parser must be gone, not merely unused');
+        assert(!APP_SOURCE.includes('H264_RESCUE_TTL_MS'),
+            'a TTL implies a persisted verdict; the session-only verdict has none');
+        const chooseSource = extractFunction('chooseStreamPath');
+        assert(/function chooseStreamPath\(items, av1Capable, av1Smooth = true, preference = 'auto',\s*h265Capable = true\)/.test(chooseSource),
+            'chooseStreamPath must not accept a persisted rescue argument');
+        assert(!/h264Rescue/.test(chooseSource),
+            'chooseStreamPath must not consult the removed rescue ladder');
     },
 
     // A viewer that joins during the studio encoder's ramp sees low presented
@@ -2387,16 +2364,21 @@ Object.assign(cases, {
     // guards: 60s switch cooldown, H264 sources only, rendition readiness.
     'abr-switching-state-machine'() {
         const ladder = {
-            // Studio (H264 + Opus): the bridge's only rendition is the 720p
-            // H264 rescue. live-av1 is no longer published.
+            // Studio (H264 + Opus): no companion rendition is published any
+            // more. A stale live-h264 path must not be used as a low rung.
             h264Source: [
                 { name: 'live', ready: true, online: true, tracks: ['H264', 'Opus'] },
                 { name: 'live-h264', ready: true, online: true, tracks: ['H264', 'Opus'] }
             ],
-            // RTMP/SRT H264 + AAC: live-h264 is a full-quality audio-rescue
-            // copy, so the low-bandwidth rung is live-av1.
+            // RTMP/SRT H264 + AAC: live-h264 is a full-resolution audio-rescue
+            // copy, so the low-bandwidth rung (from an older bridge) is live-av1.
             h264AacSource: [
                 { name: 'live', ready: true, online: true, tracks: ['H264', 'MPEG-4 Audio'] },
+                { name: 'live-av1', ready: true, online: true, tracks: ['AV1', 'Opus'] }
+            ],
+            // Non-H264 sources still get a live-av1 rung from the bridge.
+            h265Source: [
+                { name: 'live', ready: true, online: true, tracks: ['H265', 'Opus'] },
                 { name: 'live-av1', ready: true, online: true, tracks: ['AV1', 'Opus'] }
             ],
             av1Source: [
@@ -2467,6 +2449,8 @@ Object.assign(cases, {
                 addSystemMessage(text) { sandbox.messages = (sandbox.messages || []).concat(text); },
                 switchRendition(path) { sandbox.switchedTo = path; },
                 rememberH264Rescue() { sandbox.rescueRemembered = true; },
+                forgetH264Rescue() { sandbox.rescueForgotten = true; sandbox.preferH264Rescue = false; },
+                h264RescueStrikes: 0,
                 // Live-edge catch-up runs before the drift branch; stubbed so
                 // this case keeps testing the ABR ladder's own state machine.
                 frameGapWindow: [],
@@ -2480,18 +2464,25 @@ Object.assign(cases, {
             return { sandbox, run: fn };
         };
 
-        // 8 stressed seconds on the source with a ready rendition -> downgrade.
-        const down = make({ abrBadSec: 7, lastLossPct: 8 });
+        // 8 stressed seconds on a non-H264 source with a ready AV1 rendition
+        // -> downgrade to that rendition.
+        const down = make({ abrBadSec: 7, lastLossPct: 8, renditionPathsItems: ladder.h265Source });
         down.run();
-        assertEqual(down.sandbox.switchedTo, 'live-h264',
-            'sustained stress on a studio source must downgrade to the 720p H264 rescue');
+        assertEqual(down.sandbox.switchedTo, 'live-av1',
+            'sustained stress on an H265 source must downgrade to the AV1 rendition');
         assertEqual(down.sandbox.abrDowngradedForLink, true,
             'the ABR downgrade must be recorded so decode pressure does not undo it');
 
+        // A studio source (H264 + Opus) has no companion rendition. A stale
+        // live-h264 path from an older bridge must not become a 720p trap.
+        const studioStress = make({ abrBadSec: 7, lastLossPct: 8 });
+        studioStress.run();
+        assertEqual(studioStress.sandbox.switchedTo, undefined,
+            'a studio source must never be downgraded to a 720p rendition');
+
         // A browser WITHOUT AV1 decode must never be downgraded onto an AV1
         // rendition — an undecodable session is strictly worse than the
-        // stutter it is escaping. (Studio sources use the H264 rescue, which
-        // every browser decodes; the guard is exercised on an AAC source.)
+        // stutter it is escaping.
         const legacy = make({
             abrBadSec: 7, lastLossPct: 8,
             renditionPathsItems: ladder.h264AacSource,
@@ -2506,27 +2497,47 @@ Object.assign(cases, {
             abrCalmSec: 19,
             lastLossPct: 0,
             lastNetJitterMs: 10,
-            activeStreamPath: 'live-h264',
+            renditionPathsItems: ladder.h265Source,
+            activeStreamPath: 'live-av1',
             abrDowngradedForLink: true
         });
         up.run();
         assertEqual(up.sandbox.switchedTo, 'live',
             'sustained calm on the rendition must upgrade back to the source');
 
-        // A decode-rescued viewer (not an ABR downgrade) is on the 720p
-        // rendition on purpose; calm link conditions must not walk it back to
-        // the resolution its decoder already failed to sustain.
-        const decodeRescued = make({
-            abrCalmSec: 19,
+        // A decode-rescued viewer (not an ABR downgrade) sits on the H264
+        // companion with abrDowngradedForLink=false. Below the recovery window
+        // (first retest needs 20s of calm) it must stay put…
+        const decodeRescuedEarly = make({
+            abrCalmSec: 18,
             lastLossPct: 0,
             lastNetJitterMs: 10,
+            renditionPathsItems: ladder.av1Source,
+            activeStreamPath: 'live-h264',
+            abrDowngradedForLink: false,
+            preferH264Rescue: true
+        });
+        decodeRescuedEarly.run();
+        assertEqual(decodeRescuedEarly.sandbox.switchedTo, undefined,
+            'a decode-rescued viewer must not upgrade before the recovery window');
+        // …but once the link has been calm for the recovery window it MUST be
+        // retested at full quality and the verdict cleared, or one
+        // false-positive rescue pins the viewer to the companion for the whole
+        // session.
+        const decodeRescued = make({
+            abrCalmSec: 20,
+            lastLossPct: 0,
+            lastNetJitterMs: 10,
+            renditionPathsItems: ladder.av1Source,
             activeStreamPath: 'live-h264',
             abrDowngradedForLink: false,
             preferH264Rescue: true
         });
         decodeRescued.run();
-        assertEqual(decodeRescued.sandbox.switchedTo, undefined,
-            'ABR must not upgrade a decode-rescued viewer off the 720p rendition');
+        assertEqual(decodeRescued.sandbox.switchedTo, 'live',
+            'a decode-rescued viewer must be retested at full quality after sustained calm');
+        assertEqual(decodeRescued.sandbox.rescueForgotten, true,
+            'a disproven rescue verdict must be cleared, or the next poll routes back to H264');
 
         // Cooldown: a recent switch suppresses both directions.
         const cooled = make({ abrBadSec: 7, lastLossPct: 8, lastRenditionSwitchAt: 99000 });
@@ -3315,28 +3326,40 @@ Object.assign(cases, {
         assertEqual(laterReady.sandbox.switchedTo, undefined,
             'a viewer whose lag decayed while no target existed must not be switched when one appears later');
 
-        // Sustained presentation deficit on an H264+Opus source: decodeLagSec
-        // never moves (the jitter buffer discards frames before the decoder
-        // sees them), so the deficit window is what must arm the 720p rescue.
+        // Sustained presentation deficit on an AV1 source: decodeLagSec never
+        // moves (the jitter buffer discards frames before the decoder sees
+        // them), so the deficit window must move the viewer onto the
+        // hardware-decodable H264 companion.
         const deficit = make({
-            renditionPathsItems: ladder.h264Rescue,
+            renditionPathsItems: ladder.av1Source,
             decodeLagSec: 0,
             decodeDeficitActive: true,
             player: { paused: false, videoHeight: 1080 }
         });
         deficit.run();
         assertEqual(deficit.sandbox.switchedTo, 'live-h264',
-            'a sustained presentation deficit on H264+Opus must switch to the 720p rescue');
+            'a sustained presentation deficit on AV1 must switch to the H264 rendition');
         assertEqual(deficit.sandbox.rescueRemembered, true,
-            'the rescue verdict must be persisted for subsequent loads');
+            'the rescue verdict must be recorded for this session');
         assertEqual(deficit.sandbox.decodeDeficitActive, false,
             'the deficit window must reset after the rescue switch');
 
-        // A viewer that just connected is still inside the startup grace: the
-        // studio encoder's ramp looks exactly like a slow decoder, and acting
-        // on it pinned that browser to 720p for every later visit.
-        const warming = make({
+        // H264+Opus has no companion rendition any more: the detector must not
+        // invent a 720p switch even if a stale live-h264 path is still listed.
+        const h264Deficit = make({
             renditionPathsItems: ladder.h264Rescue,
+            decodeLagSec: 0,
+            decodeDeficitActive: true,
+            player: { paused: false, videoHeight: 1080 }
+        });
+        h264Deficit.run();
+        assertEqual(h264Deficit.sandbox.switchedTo, undefined,
+            'an H264 source must never be moved to a 720p rendition');
+
+        // A viewer that just connected is still inside the startup grace: the
+        // encoder's ramp looks exactly like a slow decoder.
+        const warming = make({
+            renditionPathsItems: ladder.av1Source,
             decodeLagSec: 0,
             decodeDeficitActive: true,
             connectionStartTime: 95000,
@@ -3346,44 +3369,32 @@ Object.assign(cases, {
         assertEqual(warming.sandbox.switchedTo, undefined,
             'a viewer inside the 15s startup grace must not be rescued');
         assertEqual(warming.sandbox.rescueRemembered, undefined,
-            'a startup-ramp reading must not persist a rescue verdict');
+            'a startup-ramp reading must not record a rescue verdict');
 
-        // Already 720p or smaller: a teardown buys nothing.
-        const alreadySmall = make({
-            renditionPathsItems: ladder.h264Rescue,
+        // Already on the hardware-decodable path: a teardown buys nothing.
+        const alreadyOnHardware = make({
+            renditionPathsItems: ladder.av1Source,
             decodeLagSec: 0,
             decodeDeficitActive: true,
-            player: { paused: false, videoHeight: 720 }
+            activeStreamPath: 'live-h264',
+            player: { paused: false, videoHeight: 1080 }
         });
-        alreadySmall.run();
-        assertEqual(alreadySmall.sandbox.switchedTo, undefined,
-            'a 720p source must not be torn down for a 720p rescue');
+        alreadyOnHardware.run();
+        assertEqual(alreadyOnHardware.sandbox.switchedTo, undefined,
+            'a viewer already on live-h264 must not be torn down again');
 
-        // Unknown height (first frame not landed) is not a reason to block it.
-        const unknownHeight = make({
-            renditionPathsItems: ladder.h264Rescue,
-            decodeLagSec: 0,
-            decodeDeficitActive: true,
-            player: { paused: false, videoHeight: 0 }
-        });
-        unknownHeight.run();
-        assertEqual(unknownHeight.sandbox.switchedTo, 'live-h264',
-            'an unknown source height must still allow the rescue');
-
-        // A rescue rendition that is not published yet: hold, do not tear down.
+        // A companion that is not published yet: hold, do not tear down.
         const noRescue = make({
-            renditionPathsItems: ladder.h264Source,
+            renditionPathsItems: ladder.av1SourceNoFallback,
             decodeLagSec: 0,
             decodeDeficitActive: true,
             player: { paused: false, videoHeight: 1080 }
         });
         noRescue.run();
         assertEqual(noRescue.sandbox.switchedTo, undefined,
-            'without a published 720p rendition there is nothing to switch to');
+            'without a published H264 rendition there is nothing to switch to');
 
-        // AV1 sources must not take the H264 rescue from this detector: the
-        // existing decode-pressure ratio owns AV1, and a 1080p H264 transcode
-        // would not decode any faster in software.
+        // The deficit branch is only for an AV1 source's H264 companion.
         const av1Deficit = make({
             renditionPathsItems: ladder.av1Source,
             decodeLagSec: 0,
@@ -3391,12 +3402,12 @@ Object.assign(cases, {
             player: { paused: false, videoHeight: 1080 }
         });
         av1Deficit.run();
-        assertEqual(av1Deficit.sandbox.switchedTo, undefined,
-            'the 720p rescue detector is for H264+Opus sources only');
+        assertEqual(av1Deficit.sandbox.switchedTo, 'live-h264',
+            'the deficit rescue belongs to AV1 sources, where live-h264 is hardware decode');
 
         // Cooldown is shared with ABR.
         const rescueCooled = make({
-            renditionPathsItems: ladder.h264Rescue,
+            renditionPathsItems: ladder.av1Source,
             decodeLagSec: 0,
             decodeDeficitActive: true,
             lastRenditionSwitchAt: 99000,
@@ -5746,6 +5757,14 @@ Object.assign(cases, {
         assertEqual(pure.adaptiveEncoderBitrate(4000000, 1000000, 1000000), 1250000);
         // The floor keeps a bad link producing frames.
         assertEqual(pure.adaptiveEncoderBitrate(4000000, 4000000, 1000), 500000);
+        // A profile the operator selected BELOW that floor must not be walked
+        // UP by a "lowering". Math.max(floor, cap) alone returned 500000 here,
+        // so a congested link raised the bitrate of a 250 kbps broadcast and
+        // made the congestion worse on every adaptation sample.
+        assertEqual(pure.adaptiveEncoderBitrate(4000000, 250000, 1000), 250000,
+            'a lowering must never raise a low-bitrate profile');
+        assertEqual(pure.adaptiveEncoderBitrate(4000000, 500000, 1000), 500000,
+            'a target already at the floor must hold');
     },
 
     'studio-ingest-batches-whole-frames-only': async () => {
@@ -5836,7 +5855,75 @@ Object.assign(cases, {
     },
 });
 
+Object.assign(cases, {
+    // The heartbeat is a timer, and a Windows/background-tab timer can fire
+    // at 15-31ms instead of the requested 8ms. _tick() used to emit exactly
+    // ONE frame per tick while capping frameBudget at 2, so the surplus was
+    // silently discarded and a 60fps capture settled at 32-50fps with no way
+    // to catch up. It must emit every whole credit, spaced by a real frame
+    // interval so the relay never writes two frames on one clock tick.
+    'studio-ingest-tick-drains-all-due-frame-credits'() {
+        let nowMs = 0;
+        const timestamps = [];
+        function VideoFrame(canvas, init) {
+            this.timestamp = init.timestamp;
+            this.duration = init.duration;
+            this.close = () => {};
+        }
+        const sandbox = {
+            window: {},
+            console: quietConsole(),
+            performance: { now: () => nowMs },
+            setTimeout, clearTimeout,
+            Blob: function Blob() {},
+            AbortController: function AbortController() { this.signal = {}; },
+            fetch: async () => { throw new Error('no fetch in this test'); },
+            VideoFrame,
+            Math, Number, Object, Array, JSON, String, Uint8Array, Int16Array
+        };
+        sandbox.window = Object.assign({}, sandbox.window, { VideoFrame });
+        const context = vm.createContext(sandbox, { name: 'studio_ingest_client.js' });
+        vm.runInContext(STUDIO_CLIENT_SOURCE, context,
+            { filename: 'studio_ingest_client.js' });
+        const pub = context.window.StudioIngest.createPublisher(
+            { fps: 60, width: 320, height: 180 });
 
+        pub.running = true;
+        pub.encoderWarm = true;
+        pub.startedAt = 0;
+        pub.lastTickAt = 0;
+        pub.frameBudget = 0;
+        pub.lastTimestampUs = 0;
+        pub.frameIndex = 1;        // skip the first-frame IDR branch
+        pub.lastKeyAt = 0;
+        pub.forceKeyframe = false;
+        pub.video = { videoWidth: 320, videoHeight: 180 };
+        pub.canvas = {};
+        pub.context2d = {
+            fillStyle: '', fillRect() {}, drawImage() {},
+            imageSmoothingEnabled: false, imageSmoothingQuality: 'low'
+        };
+        pub.encoder = {
+            state: 'configured',
+            encodeQueueSize: 0,
+            encode(frame) { timestamps.push(frame.timestamp); frame.close(); }
+        };
+
+        // Three healthy 8ms ticks (24ms) earn one 16.67ms frame.
+        for (const t of [8, 16, 24]) { nowMs = t; pub._tick(); }
+        assertEqual(timestamps.length, 1,
+            'healthy ticks must emit exactly one frame per frame interval');
+
+        // One coarse 31ms tick earns TWO frames; both must be emitted.
+        nowMs = 24 + 31;
+        pub._tick();
+        assertEqual(timestamps.length, 3,
+            'a late tick must emit every whole frame credit, not cap at one');
+        const gap = timestamps[2] - timestamps[1];
+        assert(Math.abs(gap - (1000000 / 60)) < 2,
+            `catch-up frames must be spaced by a frame interval, got ${gap}us`);
+    },
+});
 
 
 /* --------------------------------------------------------------------------

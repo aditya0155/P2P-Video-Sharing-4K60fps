@@ -13,11 +13,14 @@
    This client takes WebRTC out of the publish path:
 
      <video> (screen capture) -> OffscreenCanvas -> VideoEncoder (H.264 Annex B)
-        -> framed batched POSTs -> studio_ingest.js -> ffmpeg -c:v copy -> RTSP
+        -> framed batched POSTs -> studio_ingest.js -> ffmpeg libx264 CBR -> RTSP
 
-   Video is never re-encoded: the bytes ffmpeg forwards are the bytes this
-   encoder produced. Audio is the studio's mixed graph reduced to s16le by the
-   AudioWorklet tap and encoded once by ffmpeg.
+   The browser encode is the capture encode. The relay re-encodes it to the
+   operator's exact resolution, frame rate and bitrate, because this Chromium
+   build ignores VideoEncoder's `bitrate` across codecs (measured: H.264 at
+   500k/1M/4M/8M produced 6.9/7.0/7.0/8.7 Mbps; VP9 was worse). Audio is the
+   studio's mixed graph reduced to s16le by the AudioWorklet tap and encoded
+   once by ffmpeg.
 
    Background tabs
    ---------------
@@ -261,7 +264,13 @@
         const cap = sustainableBitrate(uploadBytesPerSec);
         if (cap <= 0) return currentBitrate;
         if (cap < currentBitrate) {
-            return Math.max(MIN_ENCODER_BITRATE, Math.floor(cap / 50000) * 50000);
+            // Never let a "lowering" RAISE the bitrate. The shared
+            // MIN_ENCODER_BITRATE floor (500 kbps) is above a legitimately
+            // selected 100/250 kbps profile, so Math.max(floor, cap) alone
+            // walked those profiles UP on a congested uplink. Clamp the result
+            // to the current target as well as to the floor.
+            return Math.min(currentBitrate,
+                Math.max(MIN_ENCODER_BITRATE, Math.floor(cap / 50000) * 50000));
         }
         if (cap > currentBitrate * 1.5) {
             return Math.min(requestedBitrate,
@@ -486,6 +495,7 @@
             this.frameBudget = 0;
             this.lastKeyAt = 0;
             this.forceKeyframe = false;
+            this.lastForcedKeyAt = -Infinity;
             this.frameIndex = 0;
             this.lastTimestampUs = 0;
             this.keyframes = 0;
@@ -666,7 +676,15 @@
                 this.frameBudget = 0;
                 return;
             }
-            this.frameBudget -= 1;
+            // Emit EVERY whole credit this tick earned. The heartbeat is a
+            // timer, and Windows rounds short intervals to ~15.6ms (longer in
+            // a background tab). Emitting exactly one frame per tick while the
+            // credit is capped at 2 permanently discarded the surplus: a 60fps
+            // stream collapsed to ~32-50fps whenever the timer slipped, with
+            // no way to catch up. Two frames per turn is the credit cap, so
+            // this can never burst more than one frame interval of catch-up.
+            const dueFrames = Math.min(2, Math.floor(this.frameBudget));
+            this.frameBudget -= dueFrames;
 
             const duration = Math.round(1000000 / this.fps);
             // Wall-clock media time, not frameIndex * duration. If a slot is
@@ -674,34 +692,56 @@
             // frame's timestamp must jump by the real elapsed time. Compressing
             // it would make the relay's paced timeline run slower than the
             // clock and accumulate latency until it starts dropping frames.
-            const timestamp = Math.max(
-                this.lastTimestampUs + 1,
-                Math.round((now - this.startedAt) * 1000) + 1
-            );
-            this.lastTimestampUs = timestamp;
-            const frame = this._frameForEncode(timestamp, duration);
-            if (!frame) return;
-            const keyFrame = this.forceKeyframe
-                || this.frameIndex === 0
-                || (now - this.lastKeyAt) >= KEYFRAME_INTERVAL_MS;
-            if (keyFrame) {
-                this.forceKeyframe = false;
-                this.lastKeyAt = now;
+            // Frames emitted together still get distinct, evenly spaced media
+            // times so the relay never writes two of them on one clock tick.
+            const wallUs = Math.round((now - this.startedAt) * 1000);
+            for (let i = 0; i < dueFrames; i++) {
+                if (!this.running) return;
+                // A late timer can push the encoder queue over its limit
+                // halfway through the catch-up. Stop rather than deepen it.
+                if (encoder.encodeQueueSize > ENCODER_QUEUE_LIMIT) {
+                    this.encoderSkipped += Math.max(0, dueFrames - i);
+                    break;
+                }
+                const slotUs = wallUs - (dueFrames - 1 - i) * duration;
+                const timestamp = Math.max(this.lastTimestampUs + 1, slotUs + 1);
+                this.lastTimestampUs = timestamp;
+                const frame = this._frameForEncode(timestamp, duration);
+                if (!frame) continue;
+                const keyFrame = this.forceKeyframe
+                    || this.frameIndex === 0
+                    || (now - this.lastKeyAt) >= KEYFRAME_INTERVAL_MS;
+                if (keyFrame) {
+                    this.forceKeyframe = false;
+                    this.lastKeyAt = now;
+                }
+                try {
+                    encoder.encode(frame, { keyFrame });
+                } catch (err) {
+                    this._fail(`Could not encode a frame: ${(err && err.message) || err}`);
+                } finally {
+                    frame.close();
+                }
+                this.frameIndex += 1;
             }
-            try {
-                encoder.encode(frame, { keyFrame });
-            } catch (err) {
-                this._fail(`Could not encode a frame: ${(err && err.message) || err}`);
-            } finally {
-                frame.close();
-            }
-            this.frameIndex += 1;
         }
 
         _markRelayLive() {
             if (this.relayLive) return;
             this.relayLive = true;
             this.emit('relay-live', {});
+        }
+
+        // Ask for one IDR, not one per batch. Both the status poll and the
+        // batch response can report the same outstanding request before the
+        // forced keyframe has travelled back to the relay; re-arming on each
+        // one produced a run of IDRs (a bitrate spike and a visible stutter).
+        _requestKeyframe() {
+            const now = performance.now();
+            if (this.forceKeyframe) return;
+            if (now - this.lastForcedKeyAt < 200) return;
+            this.lastForcedKeyAt = now;
+            this.forceKeyframe = true;
         }
 
         // A worker's timers keep running when its tab is hidden; the page's
@@ -879,6 +919,16 @@
         _setEncoderBitrate(bitrate) {
             const encoder = this.encoder;
             if (!encoder || encoder.state !== 'configured' || !this.encoderConfig) return false;
+            // Reconfiguring an already-configured VideoEncoder RESETS the codec
+            // and cancels every encode job still in its queue. The adaptation
+            // runs on the upload pump, not on the encode tick, so a normal
+            // hardware encoder has frames in flight on every sample: each
+            // retarget threw away a burst of frames the viewer never received,
+            // up to once every ADAPT_MIN_INTERVAL_MS, on exactly the congested
+            // link the adaptation was meant to help. Wait for an idle encoder;
+            // _noteUpload leaves lastAdaptAt alone when this returns false, so
+            // the very next sample retries instead of latching a stale target.
+            if (encoder.encodeQueueSize > 0) return false;
             try {
                 encoder.configure(Object.assign({}, this.encoderConfig, { bitrate }));
             } catch (err) {
@@ -949,6 +999,10 @@
                 let accepted = null;
                 try { accepted = JSON.parse(text); } catch (err) { /* older relay */ }
                 if (accepted && Number(accepted.frames) > 0) this._markRelayLive();
+                // The relay reports a broken reference chain on the batch
+                // response itself. Waiting for the 900ms status poll used to
+                // leave the viewer decoding corrupt deltas for up to a second.
+                if (accepted && accepted.needKeyframe) this._requestKeyframe();
             }
         }
 
@@ -1037,7 +1091,7 @@
                 const status = await response.json();
                 this.statusFailures = 0;
                 this.lastStatus = status;
-                if (status.needKeyframe) this.forceKeyframe = true;
+                if (status.needKeyframe) this._requestKeyframe();
                 this.serverDropped = status.droppedVideo || 0;
                 if (Number(status.videoFrames) > 0 || Number(status.audioFrames) > 0) {
                     this._markRelayLive();

@@ -10,10 +10,15 @@
  *
  *   source AV1       -> live-h264 (h264_nvenc, default 6000k) for legacy browsers
  *   source H265/VP9  -> live-av1  (av1_nvenc,  default 3000k) for AV1 browsers
- *   source H264+Opus -> live-h264 (720p H264 rescue, 2500k) — the studio; a
- *                       second AV1 output in the same ffmpeg cannot hold 60 fps
- *                       here, and the relay backpressures when it falls behind
- *   source H264+AAC  -> live-av1 + live-h264 (video copy + Opus audio rescue)
+ *   source H264+AAC  -> live-h264 (video copy + Opus audio rescue)
+ *   source H264+Opus -> none: the native path already carries H264 + sound
+ *
+ * There is deliberately no 720p H.264 rescue for H264 sources. The studio's
+ * viewers can decode the 1080p H264 they already receive, and the extra
+ * NVDEC+NVENC 60 fps session competed with OBS/the studio relay on this host.
+ * For OBS (H264 + AAC) the only missing piece is WebRTC-playable audio, so the
+ * companion output copies the source video untouched and re-encodes audio;
+ * it must not publish a second, re-encoded AV1 video path either.
  *
  * Audio rescue: MediaMTX cannot hand the AAC audio of an RTMP/SRT source to
  * WebRTC readers, so the native path plays video-only. Whenever the source
@@ -45,7 +50,7 @@
  *
  * Environment (defaults match mediamtx.yml):
  *   MTX_PATH, RTSP_PORT, BRIDGE_RTMP_PORT, BRIDGE_API_BASE,
- *   BRIDGE_H264_BITRATE, BRIDGE_AV1_BITRATE, BRIDGE_H264_RESCUE_BITRATE,
+ *   BRIDGE_H264_BITRATE, BRIDGE_AV1_BITRATE,
  *   BRIDGE_AUDIO_BITRATE, BRIDGE_FFMPEG,
  *   BRIDGE_GPU_DECODE (=0 disables NVDEC, defaults on when the decoder exists),
  *   BRIDGE_GOP (keyframes in FRAMES; skips the frame-rate probe),
@@ -64,10 +69,6 @@ const RTMP_PORT = process.env.BRIDGE_RTMP_PORT || '1935';
 const API_BASE = process.env.BRIDGE_API_BASE || 'http://127.0.0.1:8888';
 const H264_BITRATE = process.env.BRIDGE_H264_BITRATE || '6000k';
 const AV1_BITRATE = process.env.BRIDGE_AV1_BITRATE || '3000k';
-// 720p H.264 rescue for viewers whose software decoder cannot sustain the
-// source resolution. 2.5 Mbps is deliberately below the 4 Mbps studio source:
-// the point of this rendition is decode headroom, not pixel-perfect fidelity.
-const H264_RESCUE_BITRATE = process.env.BRIDGE_H264_RESCUE_BITRATE || '2500k';
 const AUDIO_BITRATE = process.env.BRIDGE_AUDIO_BITRATE || '160k';
 const BUNDLED_FFMPEG = path.join(__dirname,
     'ffmpeg_win', 'ffmpeg-n8.1-latest-win64-gpl-shared-8.1', 'bin', 'ffmpeg.exe');
@@ -489,6 +490,11 @@ function probeGopFrames() {
     }
 }
 
+function sourceHasVideo(tracks) {
+    return Array.isArray(tracks)
+        && tracks.some((t) => typeof t === 'string' && VIDEO_CODECS.includes(t.toUpperCase()));
+}
+
 function decideBridge(tracks, env = {}) {
     if (!Array.isArray(tracks)) return null;
     const upper = tracks
@@ -648,70 +654,36 @@ function decideBridge(tracks, env = {}) {
         : upper.includes('VP9') ? 'VP9'
         : 'VP8';
     const av1Rate = env.av1Bitrate || AV1_BITRATE;
-    let extraOutputs;
-    if (sourceCodec === 'H264' && (hasOpusAudio || !hasAudio)) {
-        // H264 + Opus (the in-browser studio) and video-only H264 get ONE
-        // rendition: the 720p H264 rescue. Do NOT also publish live-av1 here.
-        //
-        // The native path is the studio's 1080p H264 + Opus, and app.js
-        // prefers it for every viewer; the AV1 rendition was only the ABR
-        // rung. Encoding BOTH 1080p AV1 and 720p H264 in one ffmpeg could not
-        // sustain 60 fps on this host: MediaMTX logged "reader is too slow"
-        // for the bridge, the studio relay's RTSP write backpressured, and
-        // studio_ingest's live-edge resync dropped ~18 frames every 300 ms.
-        // The studio meter still read 60 while the viewer got ~30-35 fps.
-        // Either output alone keeps up at 60 fps; the pair does not. The 720p
-        // rescue is the one studio viewers can actually use (ABR now targets
-        // it too), so it is the one we keep.
-        //
-        // This output re-encodes (unlike the AAC rescue below, which copies
-        // video): the whole point is fewer pixels for the decoder. The scale
-        // filter is materialized in buildFfmpegArgs().
-        return {
-            sourceCodec,
-            target: 'live-h264',
-            scale: { maxWidth: 1280, maxHeight: 720 },
-            videoArgs: buildH264RescueVideoArgs(env),
-            audioArgs,
-        };
-    }
-    if (sourceCodec === 'H264' && hasAudio) {
-        // Audio rescue: an H264 source with non-WebRTC audio (RTMP/SRT AAC)
-        // leaves every viewer of the native path without sound. One extra
-        // FLV output copies the video untouched (zero extra GPU) and
-        // re-encodes audio to Opus, so the player can route EVERYONE to a
-        // full-quality, full-audio rendition instead of the muted native path.
-        extraOutputs = [{
-            target: 'live-h264',
-            videoArgs: ['-c:v', 'copy'],
-            audioArgs,
-        }];
+    if (sourceCodec === 'H264') {
+        if (hasAudio && !hasOpusAudio) {
+            // OBS / RTMP / SRT: the source is H264 + AAC. MediaMTX cannot
+            // hand AAC to WebRTC readers, so the native path is muted. Copy
+            // the video untouched and re-encode only the audio to Opus. This
+            // keeps full 1080p quality with zero video transcoding on the
+            // machine that is already encoding the OBS feed.
+            return {
+                sourceCodec,
+                target: 'live-h264',
+                videoArgs: ['-c:v', 'copy'],
+                audioArgs,
+                // No decoded frames are needed: -c:v copy means ffmpeg never
+                // opens the H264 decoder, so do not start an NVDEC session.
+                decode: false,
+            };
+        }
+        // H264 + Opus (the in-browser studio) or video-only H264: the native
+        // path already carries everything a browser needs. Publishing a
+        // companion rendition here is pure load: a 720p NVENC re-encode
+        // competed with OBS/the studio relay and pinned viewers to a lower
+        // resolution they never needed.
+        return null;
     }
     return {
         sourceCodec,
         target: 'live-av1',
         videoArgs: buildAv1VideoArgs(env, av1Rate),
         audioArgs,
-        extraOutputs,
     };
-}
-
-// 720p H.264 rescue encoder. Same WebRTC-safe block as the AV1-source
-// rendition (8-bit 4:2:0, no B-frames, forced IDR, passthrough timestamps) at
-// a resolution a software decoder can actually sustain.
-function buildH264RescueVideoArgs(env = {}) {
-    const rate = env.h264RescueBitrate || H264_RESCUE_BITRATE;
-    return [
-        '-c:v', 'h264_nvenc',
-        '-pix_fmt', 'yuv420p',
-        '-preset', 'p4', '-tune', 'ull',
-        '-spatial-aq', '1', '-aq-strength', '8',
-        '-b:v', rate,
-        '-maxrate', rate,
-        '-bufsize', rate,
-        '-bf', '0', '-g', env.gopFrames || assumedGopFrames(), '-forced-idr', '1',
-        '-fps_mode', 'passthrough',
-    ];
 }
 
 // Shared AV1 encoder argument block (the live-av1 rendition in both the
@@ -1313,6 +1285,13 @@ function startFfmpeg(plan, decodeArgs = []) {
  * codec switch gets the right decoder, not the previous one's.
  */
 function resolveDecodeArgs(plan) {
+    // A video-copy plan never decodes the source. Starting NVDEC would still
+    // cost a CUDA context and a decoder session on a machine that is already
+    // encoding OBS/the studio, with no frames to show for it.
+    if (plan.decode === false) {
+        log('video is copied; not starting a decoder');
+        return [];
+    }
     const gpuDecoder = probeGpuDecoder(plan.sourceCodec);
     const gpuUsable = Boolean(gpuDecoder) && !gpuDecodeBlocked(gpuDecoder);
     const decodeArgs = pickDecoderArgs(plan.sourceCodec, {
@@ -1356,26 +1335,49 @@ async function main() {
        path is available, so this normally succeeds on the first try). */
     let plan = null;
     let gopFrames = null;
-    for (let attempt = 0; attempt < 10 && !plan; attempt++) {
+    let sawSource = false;
+    let missingPolls = 0;
+    let idleLogged = false;
+    // This loop is also the bridge's idle state. An H264+Opus or video-only
+    // H264 source needs no companion rendition, so the correct behavior is to
+    // leave no transcoder running — not to invent a 720p copy. Stay alive and
+    // poll cheaply so a mid-broadcast codec change (OBS H264 -> AV1) is still
+    // picked up without relying on MediaMTX re-running the hook.
+    while (!plan) {
+        let tracks = null;
         try {
-            const tracks = await fetchSourceTracks();
-            if (tracks) {
-                // Probe the real frame rate once the source is up: -g counts
-                // frames, so only the measured fps makes the GOP "one second"
-                // (null from a failed probe lets the next attempt retry;
-                // decideBridge falls back to the 60-frame default).
-                if (!gopFrames) gopFrames = probeGopFrames();
-                plan = decideBridge(tracks, { gopFrames });
-            }
-            if (!plan) log(`waiting for a ready source with video (attempt ${attempt + 1})`);
+            tracks = await fetchSourceTracks();
         } catch (err) {
-            log(`control API not ready (attempt ${attempt + 1}): ${err.message}`);
+            tracks = null;
+        }
+        if (tracks) {
+            sawSource = true;
+            missingPolls = 0;
+            if (sourceHasVideo(tracks) && !decideBridge(tracks)) {
+                if (!idleLogged) {
+                    log(`source '${SOURCE_PATH}' is H264 with Opus or no audio — `
+                        + 'the native path is complete; no companion rendition needed');
+                    idleLogged = true;
+                }
+                await sleep(2000);
+                continue;
+            }
+            // Probe the real frame rate once the source needs an encoder: -g
+            // counts frames, so only the measured fps makes the GOP the
+            // designed interval. A video-copy plan has no GOP to tune.
+            if (!gopFrames) gopFrames = probeGopFrames();
+            plan = decideBridge(tracks, { gopFrames });
+            if (!plan) log('waiting for a ready source with video');
+        } else {
+            if (sawSource) missingPolls += 1;
+            if (missingPolls >= 5) {
+                log('source is no longer ready; exiting');
+                clearPidFile();
+                process.exit(0);
+            }
+            log('waiting for a ready source with video');
         }
         if (!plan) await sleep(1000);
-    }
-    if (!plan) {
-        logError(`giving up: source '${SOURCE_PATH}' never reported a decodable track list`);
-        process.exit(1);
     }
 
     log(`source '${SOURCE_PATH}' -> ${planTargets(plan).join(' + ')}` +
@@ -1427,7 +1429,20 @@ async function main() {
         // total unavailability, comfortably longer than a restart or a config
         // reload, and far shorter than the indefinite freeze it prevents.
         let startupUnknownTicks = 0;
+        let watchdogTickInFlight = false;
         const watchdog = setInterval(async () => {
+            // setInterval does NOT wait for an async callback. One tick performs
+            // several control-API reads with 3s timeouts (6-9s worst case), so
+            // the next 3s tick used to overlap it. Both ticks then read the same
+            // `lastBytesSeen`, both wrote it, both incremented `stalledSamples`,
+            // and five "consecutive" stalled samples could be reached in two
+            // wall-clock polls — killing a perfectly healthy ffmpeg, dropping
+            // its RTMP publisher and disconnecting EVERY WHEP viewer. Serialize
+            // ticks; the typeof guards keep the extracted-function test sandbox
+            // (which does not define this binding) working.
+            if (typeof watchdogTickInFlight !== 'undefined' && watchdogTickInFlight) return;
+            if (typeof watchdogTickInFlight !== 'undefined') watchdogTickInFlight = true;
+            try {
             // Pin the child this tick is judging. `child` is a main()-scope binding
             // that the retry loop reassigns, and the startup check below awaits the
             // control API (up to 3s): without this capture, a tick already inside
@@ -1541,6 +1556,9 @@ async function main() {
             logError(`rendition '${planTargetList.join('+')}' stopped publishing bytes for `
                 + `${Math.round(RENDITION_STALL_TIMEOUT_MS / 1000)}s — restarting the transcoder`);
             try { judged.kill(); } catch (err) { /* already dead */ }
+            } finally {
+                if (typeof watchdogTickInFlight !== 'undefined') watchdogTickInFlight = false;
+            }
         }, RENDITION_WATCHDOG_POLL_MS);
 
         const exit = await new Promise((resolve) => {
@@ -1665,6 +1683,15 @@ async function main() {
             break;
         }
         const freshPlan = decideBridge(fetchedTracks, { gopFrames });
+        if (!freshPlan && sourceHasVideo(fetchedTracks)) {
+            // The source switched to H264+Opus/video-only mid-broadcast. The
+            // rendition this process was publishing is now pure load, so stop
+            // it. runOnAvailableRestart re-runs the hook, which lands in the
+            // idle poll above instead of starting another transcode.
+            log('source no longer needs a companion rendition; exiting');
+            clearPidFile();
+            process.exit(0);
+        }
         if (freshPlan) {
             const { codecChanged, keptExtras, nextPlan, changed } = mergeReplan(plan, freshPlan);
             // A plan change is NOT proof the configuration works, so it must not
@@ -1737,7 +1764,7 @@ async function main() {
     process.exit(0);
 }
 
-module.exports = { decideBridge, buildFfmpegArgs, buildH264RescueVideoArgs, buildScaleFilter, pickDecoderArgs, probeGopFrames, planTargets, mergeReplan, isNvdecFailure, shouldGiveUp, MAX_CONSECUTIVE_FFMPEG_FAILURES, NO_HEALTHY_RUN_LIMIT_MS, VIDEO_CODECS };
+module.exports = { decideBridge, buildFfmpegArgs, buildScaleFilter, pickDecoderArgs, probeGopFrames, planTargets, mergeReplan, isNvdecFailure, shouldGiveUp, MAX_CONSECUTIVE_FFMPEG_FAILURES, NO_HEALTHY_RUN_LIMIT_MS, VIDEO_CODECS };
 
 if (require.main === module) {
     main().catch((err) => {
