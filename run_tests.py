@@ -3054,6 +3054,44 @@ class StudioPageChecks(_SiteUnderTest):
         self.assertIn("Broken pipe", self.client_js)
         self.assertIn("describeRelayFailure(status.error)", self.client_js)
 
+    def test_studio_microphone_prompt_cannot_hang_the_start(self):
+        """A permission prompt is not a progress bar.
+
+        The microphone box is checked by default, so the first Start on a
+        browser that has never granted access opens a permission prompt. If it
+        is hidden behind a fullscreen share or simply ignored, the old
+        await never resolved: the busy overlay stayed on "Starting the
+        encoder" and the server never received a session request. The wait
+        must be bounded and fall back to video-only.
+        """
+        self.assertIn("const MIC_PERMISSION_TIMEOUT_MS = 10000;", self.studio_js)
+        self.assertIn("Allow microphone access if prompted", self.studio_js)
+
+        start = self.studio_js.find("async function requestMicrophone(")
+        stop = self.studio_js.find("function initModeSelector(", start)
+        self.assertGreater(start, 0, "requestMicrophone was not found")
+        self.assertGreater(stop, start, "requestMicrophone is not bounded")
+        body = self.studio_js[start:stop]
+        self.assertIn("Promise.race", body)
+        self.assertIn("MIC_PERMISSION_TIMEOUT_MS", body)
+        self.assertIn("Microphone permission was not answered", body)
+        self.assertIn("pending.then", body)
+
+    def test_studio_audio_start_cannot_hang_before_the_session_post(self):
+        """Audio is optional; it must never be the reason video never starts.
+
+        A suspended AudioContext and an addModule fetch both sit on the path
+        before the session POST. Either one can stay pending indefinitely
+        (autoplay policy, a stalled static-file request), which used to leave
+        the studio on "Starting the encoder" with no server session at all.
+        Both waits are bounded and fall back to video-only.
+        """
+        self.assertIn("const AUDIO_RESUME_TIMEOUT_MS = 2000;", self.studio_js)
+        self.assertIn("const WORKLET_LOAD_TIMEOUT_MS = 5000;", self.client_js)
+        self.assertIn("The audio worklet did not load in time.", self.client_js)
+        self.assertIn("audioContext.resume()", self.studio_js)
+        self.assertIn("AUDIO_RESUME_TIMEOUT_MS", self.studio_js)
+
     def test_studio_static_allowlist_covers_the_new_assets(self):
         for marker in ("['/studio', 'studio.html']",
                        "['/streaming/studio', 'studio.html']",
@@ -3087,6 +3125,11 @@ class StudioPageChecks(_SiteUnderTest):
     def test_studio_reports_the_hardware_encoder_and_loud_failures(self):
         self.assertIn("chooseEncoderConfig", self.client_js)
         self.assertIn("isConfigSupported", self.client_js)
+        # The probe runs before the session POST. An unbounded await left the
+        # studio on "Starting the encoder" with no request reaching the server
+        # (pinned by execution in js_checks).
+        self.assertIn("const CONFIG_PROBE_TIMEOUT_MS = 3000;", self.client_js)
+        self.assertIn("probeEncoderConfig", self.client_js)
         self.assertIn("This machine cannot encode H.264", self.client_js)
         self.assertIn("handlePublisherError", self.studio_js)
         self.assertIn("audio-unavailable", self.client_js)

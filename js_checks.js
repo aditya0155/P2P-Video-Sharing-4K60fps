@@ -5677,6 +5677,25 @@ Object.assign(cases, {
             assertEqual(config.contentHint, 'detail', 'the page content hint must reach the encoder');
             assert(seen.length > 1, 'the first refused candidate must not end the search');
 
+            // A wedged isConfigSupported must not hang the start. The probe
+            // runs before the session POST, so an unanswered one used to leave
+            // the page on "Starting the encoder" with no request reaching the
+            // server at all.
+            const hung = function VideoEncoder() {};
+            hung.isConfigSupported = () => new Promise(() => {});
+            const wedged = studioIngestPure({ VideoEncoder: hung });
+            const probeStarted = Date.now();
+            const timeoutConfig = await wedged.chooseEncoderConfig({
+                width: 1920, height: 1080, fps: 24, bitrate: 4000000,
+                cbr: true, contentHint: 'detail'
+            });
+            assert(timeoutConfig, 'a wedged probe must still return a config');
+            assert(Date.now() - probeStarted < 10000, 'the probe must be time-bounded');
+            assertEqual(timeoutConfig.codec, 'avc1.42E028',
+                'the timeout fallback uses the requested resolution and frame rate');
+            assertEqual(timeoutConfig.avc.format, 'annexb',
+                'the timeout fallback must stay compatible with the relay');
+
             const noSupport = function VideoEncoder() {};
             noSupport.isConfigSupported = async () => ({ supported: false });
             const none = studioIngestPure({ VideoEncoder: noSupport });

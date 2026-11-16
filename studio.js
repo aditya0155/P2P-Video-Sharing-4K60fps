@@ -51,6 +51,17 @@ document.addEventListener('DOMContentLoaded', () => {
     const PATH_PROBE_TIMEOUT_MS = 5000;
     const PUBLISHER_PROBE_INTERVAL_MS = 4000;
     const STATS_INTERVAL_MS = 1000;
+    // A browser permission prompt is not a progress bar. Chrome asks for the
+    // microphone on the first Start when the box is left checked (the
+    // default), and a prompt that is dismissed, hidden behind a fullscreen
+    // share, or simply ignored leaves getUserMedia pending forever. The busy
+    // overlay then says "Starting the encoder" with no request ever reaching
+    // the server: exactly the state this bound prevents.
+    const MIC_PERMISSION_TIMEOUT_MS = 10000;
+    // A resumed AudioContext is normally instant. If the browser leaves the
+    // resume pending, audio must be dropped rather than holding the whole
+    // broadcast before the session request.
+    const AUDIO_RESUME_TIMEOUT_MS = 2000;
 
     // Requested as `ideal`, never `exact`: a display track cannot be forced to
     // an exact size, and `min`/`exact` throw a TypeError inside
@@ -999,7 +1010,12 @@ document.addEventListener('DOMContentLoaded', () => {
         audioIsSilent = true;
         if (master && audioContext) {
             if (audioContext.state === 'suspended') {
-                try { await audioContext.resume(); } catch (err) { /* checked below */ }
+                try {
+                    await Promise.race([
+                        audioContext.resume(),
+                        new Promise((resolve) => setTimeout(resolve, AUDIO_RESUME_TIMEOUT_MS))
+                    ]);
+                } catch (err) { /* checked below */ }
             }
             if (audioContext.state === 'running') {
                 audioInput = master;
@@ -1262,6 +1278,13 @@ document.addEventListener('DOMContentLoaded', () => {
     // are OFF: echo cancellation and noise suppression are tuned for a voice
     // call, and on a broadcast mic next to the speakers they pump and gate.
 
+    function releaseMicrophone(message) {
+        if (micCheckbox) micCheckbox.checked = false;
+        if (micGainRow) micGainRow.style.opacity = '0.45';
+        micStream = null;
+        if (message) showToast(message, 'warning');
+    }
+
     async function requestMicrophone() {
         if (!micCheckbox || !micCheckbox.checked) {
             if (micStream) {
@@ -1273,30 +1296,62 @@ document.addEventListener('DOMContentLoaded', () => {
         if (micStream) return micStream;
         if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return null;
 
+        // The overlay is already up (the Start handler sets it before calling
+        // here), so say what the prompt is for. Without this the operator sees
+        // the page dim, a spinner, and nothing that says the browser is
+        // waiting on THEM.
+        if (busy && !busy.hidden) {
+            setBusy(true, 'Starting the encoder… Allow microphone access if prompted.');
+        }
+
+        const pending = navigator.mediaDevices.getUserMedia({
+            audio: {
+                echoCancellation: false,
+                noiseSuppression: false,
+                autoGainControl: false,
+                channelCount: 2,
+                sampleRate: 48000
+            },
+            video: false
+        });
+
+        let timer = null;
+        let stream = null;
         try {
-            micStream = await navigator.mediaDevices.getUserMedia({
-                audio: {
-                    echoCancellation: false,
-                    noiseSuppression: false,
-                    autoGainControl: false,
-                    channelCount: 2,
-                    sampleRate: 48000
-                },
-                video: false
-            });
+            stream = await Promise.race([
+                pending,
+                new Promise((resolve) => {
+                    timer = setTimeout(() => resolve(null), MIC_PERMISSION_TIMEOUT_MS);
+                })
+            ]);
         } catch (err) {
             const name = (err && err.name) || '';
             if (name === 'NotAllowedError' || name === 'SecurityError') {
-                showToast('Microphone permission was denied. The stream will publish without a mic.', 'warning');
+                releaseMicrophone('Microphone permission was denied. The stream will publish without a mic.');
             } else if (name === 'NotFoundError') {
-                showToast('No microphone was found. The stream will publish without audio.', 'warning');
+                releaseMicrophone('No microphone was found. The stream will publish without audio.');
             } else {
-                showToast(`The microphone could not be opened: ${(err && err.message) || 'unknown error'}.`, 'warning');
+                releaseMicrophone(`The microphone could not be opened: ${(err && err.message) || 'unknown error'}.`);
             }
-            if (micCheckbox) micCheckbox.checked = false;
-            if (micGainRow) micGainRow.style.opacity = '0.45';
-            micStream = null;
+            return null;
+        } finally {
+            if (timer) clearTimeout(timer);
+            if (busy && !busy.hidden) setBusy(true, 'Starting the encoder…');
         }
+
+        if (!stream) {
+            // A prompt that never got an answer must not hold the broadcast
+            // hostage: go video-only. If the operator answers late, stop the
+            // stream that arrives so a page which already decided to start
+            // without a mic does not keep the device open behind their back.
+            pending.then((late) => {
+                late.getTracks().forEach((track) => track.stop());
+            }).catch(() => { /* denied late; nothing to stop */ });
+            releaseMicrophone('Microphone permission was not answered in time. Starting without a microphone; tick Microphone and start again to include audio.');
+            return null;
+        }
+
+        micStream = stream;
         return micStream;
     }
 

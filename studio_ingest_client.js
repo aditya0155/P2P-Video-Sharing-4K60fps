@@ -105,9 +105,17 @@
     // normally answers in well under a second; this bound exists so a wedged
     // host cannot leave the studio stuck on its busy overlay.
     const SESSION_TIMEOUT_MS = 15000;
+    // VideoEncoder.isConfigSupported is a promise the browser controls, and it
+    // runs BEFORE the session POST. A wedged GPU or codec process leaves it
+    // pending forever, which looks exactly like a dead page: the busy overlay
+    // never moves and the server never receives a session request.
+    const CONFIG_PROBE_TIMEOUT_MS = 3000;
     // Teardown must always finish. If the DELETE stalls, the upload socket is
     // already closed and the relay frees the session on its own.
     const STOP_TIMEOUT_MS = 5000;
+    // addModule is a network fetch. If it never settles, audio is unavailable,
+    // not the entire broadcast: the caller falls back to video-only.
+    const WORKLET_LOAD_TIMEOUT_MS = 5000;
 
     const WORKLET_URL = '/streaming/broadcast_audio_worklet.js';
 
@@ -328,6 +336,21 @@
         }
     }
 
+    // Bounded probe: the browser owns this promise, and one that never settles
+    // must degrade to a conservative config instead of stopping the broadcast
+    // before it reaches the server.
+    function probeEncoderConfig(config) {
+        let timer = null;
+        return Promise.race([
+            global.VideoEncoder.isConfigSupported(config),
+            new Promise((resolve) => {
+                timer = setTimeout(() => resolve(null), CONFIG_PROBE_TIMEOUT_MS);
+            })
+        ]).finally(() => {
+            if (timer) clearTimeout(timer);
+        });
+    }
+
     async function chooseEncoderConfig(options) {
         if (typeof global.VideoEncoder !== 'function') return null;
         const candidates = h264CodecCandidates(options.width, options.height, options.fps);
@@ -350,9 +373,26 @@
                         avc: { format: 'annexb' }
                     };
                     try {
-                        const support = await global.VideoEncoder.isConfigSupported(config);
+                        const support = await probeEncoderConfig(config);
                         if (support && support.supported) {
                             return support.config || config;
+                        }
+                        if (support === null) {
+                            // The probe itself stopped answering. More probes
+                            // would only add another timeout each, so hand back
+                            // a conservative configuration; configure() below
+                            // validates it synchronously and the encoder's own
+                            // error callback reports a real failure.
+                            return {
+                                codec: candidates[0],
+                                width: options.width,
+                                height: options.height,
+                                bitrate: options.bitrate,
+                                framerate: options.fps,
+                                latencyMode: 'realtime',
+                                contentHint: options.contentHint || 'detail',
+                                avc: { format: 'annexb' }
+                            };
                         }
                     } catch (err) {
                         // An unsupported codec string throws on some builds;
@@ -1023,7 +1063,20 @@
             const context = this.audioContext;
             if (!context.audioWorklet) throw new Error('This browser has no AudioWorklet support.');
 
-            await context.audioWorklet.addModule(`${WORKLET_URL}?v=3`);
+            let workletTimer = null;
+            try {
+                await Promise.race([
+                    context.audioWorklet.addModule(`${WORKLET_URL}?v=3`),
+                    new Promise((resolve, reject) => {
+                        workletTimer = setTimeout(
+                            () => reject(new Error('The audio worklet did not load in time.')),
+                            WORKLET_LOAD_TIMEOUT_MS
+                        );
+                    })
+                ]);
+            } finally {
+                if (workletTimer) clearTimeout(workletTimer);
+            }
             let node = null;
             let sink = null;
             try {
