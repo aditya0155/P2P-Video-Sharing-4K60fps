@@ -534,7 +534,13 @@ function handleTurnCredentials(req, res) {
         // entries are appended only when CF_TURN_KEY_* credentials exist.
         const iceServers = [CF_STUN_ENTRY, ...turnEntries];
         const body = JSON.stringify({ iceServers });
+        // no-store prevents HTTP caching, but the player also keeps an
+        // in-memory copy. Bound it for short TTLs and temporary STUN fallback.
+        const cacheMs = turnEntries.length
+            ? Math.min(600000, CF_TURN_TTL_SECONDS * 500 - 5000)
+            : (CF_TURN_KEY_ID && CF_TURN_KEY_TOKEN ? 30000 : 600000);
         res.writeHead(200, setCorsHeaders({
+            'X-Rydius-Ice-Cache-Ms': String(cacheMs),
             'Content-Type': 'application/json; charset=utf-8',
             'Cache-Control': CACHE_CONTROL,
             'Content-Length': Buffer.byteLength(body)
@@ -802,7 +808,10 @@ function broadcastChatEvent(eventType, data, eventId) {
                     sub.destroy();
                     continue;
                 }
-                if (sub._lagging) continue;
+                if (sub._lagging) {
+                    sub._needsReplay = true;
+                    continue;
+                }
                 const buffered = sub.write(payload);
                 if (buffered) {
                     // Drained quickly enough: the kernel took it.
@@ -817,6 +826,8 @@ function broadcastChatEvent(eventType, data, eventId) {
                         if (!sub._lagging) {
                             sub._lagging = true;
                             sub._lagSince = Date.now();
+                            // write(false) *accepted* this event. Only replay later ones.
+                            sub._lagAfter = lastChatMessageId;
                             console.warn('[Chat] SSE subscriber is not reading — pausing its event stream.');
                         }
                     }
@@ -952,21 +963,21 @@ function handleChat(req, res, requestUrl) {
         const replayable = Number.isFinite(lastEventId)
             && lastEventId > 0
             && lastEventId <= lastChatMessageId
-            && (!chatHistory.length || lastEventId >= chatHistory[0].id);
+            && (!chatHistory.length || lastEventId >= chatHistory[0].id - 1);
         if (replayable) {
             initialHistory = chatHistory.filter((m) => m.id > lastEventId);
         } else {
             initialHistory = chatHistory.slice(-50);
         }
 
-        res.write(`event: init\ndata: ${JSON.stringify({
-            isHost,
-            history: initialHistory,
-            reactionCounts,
-            subscriberCount: chatSubscribers.size + 1
-        })}\n\n`);
-
+        function sendSnapshot(history) {
+            const cursor = history.length ? `id: ${history[history.length - 1].id}\n` : '';
+            res.write(`${cursor}event: init\ndata: ${JSON.stringify({
+                isHost, history, reactionCounts, subscriberCount: chatSubscribers.size
+            })}\n\n`);
+        }
         chatSubscribers.add(res);
+        sendSnapshot(initialHistory);
         broadcastViewerCount();
 
         // Dead-viewer detection. An SSE client never sends data, and writes
@@ -1014,6 +1025,13 @@ function handleChat(req, res, requestUrl) {
             res._lagging = false;
             res._slowWrites = 0;
             res._lagSince = 0;
+            // Resuming writes alone would silently skip messages forever.
+            // Reuse the existing init format and bounded shared history, with
+            // current totals instead of replaying every reaction animation.
+            if (res._needsReplay && !res.destroyed && !res.writableEnded) {
+                res._needsReplay = false;
+                sendSnapshot(chatHistory.filter((message) => message.id > res._lagAfter));
+            }
         });
 
         // res 'close' fires on some Node/OS combinations where req 'close'

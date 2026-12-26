@@ -148,7 +148,10 @@ class HostChecks(unittest.TestCase):
             with host(preload=clock, CF_TURN_API_BASE=f'http://127.0.0.1:{stub.server_port}',
                       CF_TURN_KEY_ID='fixture', CF_TURN_KEY_TOKEN='fixture', CF_TURN_TTL_SECONDS='60') as port:
                 def get(_):
-                    return json.loads(request(port, '/stream-api/turn')[2])['iceServers']
+                    status, headers, body = request(port, '/stream-api/turn')
+                    self.assertEqual(status, 200)
+                    self.assertEqual(headers['X-Rydius-Ice-Cache-Ms'], '30000' if stub.failed else '25000')
+                    return json.loads(body)['iceServers']
                 with ThreadPoolExecutor(8) as pool:
                     answers = list(pool.map(get, range(8)))
                 self.assertTrue(all(len(answer) == 2 for answer in answers))
@@ -185,3 +188,53 @@ class HostChecks(unittest.TestCase):
                                            body=json.dumps(dict(fields, clientId='x'*12000)))
                     self.assertEqual(status, 400)
                 self.assertEqual(request(port, path, method='POST', body=json.dumps(fields))[0], 200)
+
+    def test_slow_chat_recovers_missed_messages_on_drain(self):
+        # Exercise the real HTTP handlers with deterministic backpressure.
+        # The first five reactions fill the queue. The second missed message
+        # triggers drain, with no client reconnect or new message to wake it.
+        with tempfile.TemporaryDirectory() as tmp:
+            setup = Path(tmp) / 'pressure.js'
+            setup.write_text("""
+const proto = require('http').ServerResponse.prototype;
+const write = proto.write;
+const end = proto.end;
+let subscriber, messages = 0;
+proto.write = function(chunk, ...args) {
+    const ok = write.call(this, chunk, ...args);
+    if (String(chunk).startsWith('event: reaction')) {
+        subscriber = this;
+        return false;
+    }
+    return ok;
+};
+proto.end = function(...args) {
+    const result = end.apply(this, args);
+    if (this.req.url.endsWith('/messages') && ++messages === 2) subscriber.emit('drain');
+    return result;
+};
+""")
+            with host(preload=setup) as port:
+                conn = HTTPConnection('127.0.0.1', port, timeout=2)
+                try:
+                    conn.request('GET', '/stream-api/chat/events')
+                    response = conn.getresponse()
+                    self.assertEqual(response.status, 200)
+                    for _ in range(5):
+                        self.assertEqual(request(port, '/stream-api/chat/reactions', method='POST',
+                                                 body='{"emoji":"fire"}')[0], 200)
+                    for text in ['first', 'second']:
+                        self.assertEqual(request(port, '/stream-api/chat/messages', method='POST',
+                                                 body=json.dumps({'text': text}))[0], 200)
+                    snapshots = []
+                    while len(snapshots) < 2:
+                        line = response.readline()
+                        self.assertTrue(line)
+                        if line.startswith(b'data: '):
+                            event = json.loads(line[6:])
+                            if 'history' in event:
+                                snapshots.append(event)
+                    self.assertEqual([m['text'] for m in snapshots[-1]['history']], ['first', 'second'])
+                    self.assertEqual(snapshots[-1]['reactionCounts']['fire'], 5)
+                finally:
+                    conn.close()
