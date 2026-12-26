@@ -18,6 +18,7 @@ import socket
 import subprocess
 import sys
 import threading
+import tempfile
 import time
 import shutil
 from urllib.request import urlopen
@@ -35,15 +36,31 @@ FFMPEG = os.path.join(ROOT, "ffmpeg_win", "ffmpeg-n8.1-latest-win64-gpl-shared-8
 MEDIAMTX = os.path.join(ROOT, "mediamtx_win", "mediamtx.exe")
 
 
+# Explicit paths let a Linux test exercise the same hook without replacing
+# binaries in the working tree. The defaults remain the laptop bundles.
+FFMPEG = os.environ.get("RYDIUS_TEST_FFMPEG", FFMPEG)
+MEDIAMTX = os.environ.get("RYDIUS_TEST_MEDIAMTX", MEDIAMTX)
+
+
 def free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
 
 
-def kill_tree(pid):
-    subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
-                   capture_output=True, timeout=15)
+def stop_process(proc):
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                       capture_output=True, timeout=15)
+    else:
+        proc.terminate()  # let MediaMTX shut down its hooks
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
 
 
 def start_publisher(rtmp, duration=None):
@@ -53,8 +70,8 @@ def start_publisher(rtmp, duration=None):
          "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
          "-pix_fmt", "yuv420p", "-g", "30", "-b:v", "2000k",
          "-c:a", "aac", "-b:a", "128k",
-         "-f", "flv", f"rtmp://127.0.0.1:{rtmp}/live",
-         *(["-t", str(duration)] if duration else [])]
+         *(["-t", str(duration)] if duration else []),
+         "-f", "flv", f"rtmp://127.0.0.1:{rtmp}/live"]
     return subprocess.Popen(
         args,
         cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -85,9 +102,10 @@ def renditions_up(snapshot):
 
 
 def wait_renditions(api, timeout_s, label, mtx=None, publisher=None):
-    deadline = time.time() + timeout_s
+    started_at = time.monotonic()
+    deadline = started_at + timeout_s
     snapshot = {}
-    while time.time() < deadline:
+    while time.monotonic() < deadline:
         if mtx is not None and mtx.poll() is not None:
             print(f"[e2e] {label}: MEDIAMTX EXITED with code {mtx.returncode}")
             break
@@ -96,12 +114,12 @@ def wait_renditions(api, timeout_s, label, mtx=None, publisher=None):
             break
         snapshot = paths_snapshot(api)
         live_ok, av1_up, h264_ok = renditions_up(snapshot)
-        if live_ok and h264_ok and not av1_up:
-            print(f"[e2e] {label}: AUDIO RESCUE UP (no AV1 transcode)")
+        if live_ok and h264_ok and not av1_up and snapshot["live-h264"].get("bytesReceived", 0) > 0:
+            print(f"[e2e] {label}: AUDIO RESCUE UP in {time.monotonic()-started_at:.2f}s (no AV1 transcode)")
             print("      live      tracks:", snapshot.get("live", {}).get("tracks"))
             print("      live-h264 tracks:", snapshot.get("live-h264", {}).get("tracks"))
             return True
-        time.sleep(1)
+        time.sleep(0.1)
     print(f"[e2e] {label}: renditions NOT up in {timeout_s}s")
     print(f"      last API error: {LAST_API_ERROR}")
     for name in ("live", "live-av1", "live-h264"):
@@ -120,11 +138,16 @@ def wait_renditions(api, timeout_s, label, mtx=None, publisher=None):
 
 def main():
     if not (os.path.isfile(FFMPEG) and os.path.isfile(MEDIAMTX)):
-        print("SKIP: bundled binaries missing")
+        print("SKIP: install bundled binaries or set RYDIUS_TEST_FFMPEG and RYDIUS_TEST_MEDIAMTX")
         return 2
     node = shutil.which("node")
     assert node, "node required"
 
+    with tempfile.TemporaryDirectory(prefix="bridge-check-") as work:
+        return run_check(work)
+
+
+def run_check(work):
     rtsp, rtmp, api, srt = (free_port() for _ in range(4))
     env = os.environ.copy()
     env.update({
@@ -139,6 +162,9 @@ def main():
         "MTX_WEBRTC": "no",
         "MTX_RTSPTRANSPORTS": "tcp",
         # Bridge env (inherited by the runOnAvailable hook):
+        "BRIDGE_FFMPEG": FFMPEG,
+        "BRIDGE_PID_FILE": os.path.join(work, "bridge.pid"),
+        "BRIDGE_GPU_STATE_FILE": os.path.join(work, "gpu.json"),
         "RTSP_PORT": str(rtsp),
         "BRIDGE_RTMP_PORT": str(rtmp),
         "BRIDGE_API_BASE": f"http://127.0.0.1:{api}",
@@ -166,6 +192,8 @@ def main():
         print("[e2e] phase 1: publishing testsrc2 H264 + AAC to RTMP live")
         publisher = start_publisher(rtmp, duration=9)
         if not wait_renditions(api, 50, "phase 1", mtx=mtx, publisher=publisher):
+            for line in mtx_log[-20:]:
+                print(line.decode("utf-8", "replace").rstrip())
             return 1
 
         # --- Phase 2: OBS stop, then start again ---
@@ -173,17 +201,23 @@ def main():
         try:
             publisher.wait(timeout=20)
         except subprocess.TimeoutExpired:
-            kill_tree(publisher.pid)
+            print("FAIL: finite publisher did not finish")
+            return 1
+        if publisher.returncode:
+            print("FAIL: publisher exited with", publisher.returncode)
+            return 1
         publisher = None
         deadline = time.time() + 20
         while time.time() < deadline:
             snapshot = paths_snapshot(api)
-            live = snapshot.get("live", {})
-            if not (live.get("ready") or live.get("online")):
+            if snapshot and not any(
+                    item.get("ready") or item.get("online")
+                    for item in snapshot.values()):
                 break
             time.sleep(0.5)
         else:
-            print("WARN: live path never went offline; continuing anyway")
+            print("FAIL: cannot verify a restart without observing the previous paths go offline")
+            return 1
         print("[e2e] phase 2: republishing (OBS start)")
         publisher = start_publisher(rtmp)
         ok = wait_renditions(api, 40, "phase 2 (second broadcast)", mtx=mtx, publisher=publisher)
@@ -198,11 +232,8 @@ def main():
         return 0
     finally:
         for proc in (publisher, mtx):
-            if proc and proc.poll() is None:
-                try:
-                    kill_tree(proc.pid)
-                except Exception:
-                    pass
+            if proc:
+                stop_process(proc)
 
 
 if __name__ == "__main__":
