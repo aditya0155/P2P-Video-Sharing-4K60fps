@@ -961,7 +961,8 @@ function clearGpuDecodeFailure(decoder) {
 function codecNames(pathDesc) {
     if (!pathDesc) return [];
     if (Array.isArray(pathDesc.tracks) && pathDesc.tracks.length) {
-        return pathDesc.tracks.filter((t) => typeof t === 'string');
+        const names = pathDesc.tracks.filter((t) => typeof t === 'string' && t.trim());
+        if (names.length) return names;
     }
     if (Array.isArray(pathDesc.tracks2)) {
         return pathDesc.tracks2
@@ -971,13 +972,28 @@ function codecNames(pathDesc) {
     return [];
 }
 
-async function fetchSourceTracks() {
+async function fetchPaths() {
     const response = await fetch(`${API_BASE}/v3/paths/list`, {
         signal: AbortSignal.timeout(3000),
     });
-    if (!response.ok) throw new Error(`control API answered ${response.status}`);
+    if (!response.ok) {
+        await response.body?.cancel();
+        throw new Error(`control API answered ${response.status}`);
+    }
     const data = await response.json();
-    const items = Array.isArray(data && data.items) ? data.items : [];
+    return Array.isArray(data && data.items) ? data.items : [];
+}
+
+// A poll observes one instant across *all* renditions. Share the promise,
+// including failures, for the duration of this tick only.
+async function snapshotPath(snapshot, target) {
+    snapshot.paths ??= fetchPaths().catch(() => []);
+    const items = await snapshot.paths;
+    return items.find((item) => item && item.name === target);
+}
+
+async function fetchSourceTracks() {
+    const items = await fetchPaths();
     const source = items.find((item) => item && item.name === SOURCE_PATH);
     if (!source) return null;
     const ready = source.ready === true || source.online === true;
@@ -1065,24 +1081,8 @@ function ownerIsAlive(pid) {
 // session on the path - a room-wide hard stop caused by a 500 that lasted one
 // tick. The stall half of the same watchdog already refuses to score an unknown
 // reading as a stall for exactly this reason; both halves now agree.
-async function renditionHasVideo(target) {
-    let response;
-    try {
-        response = await fetch(`${API_BASE}/v3/paths/list`, {
-            signal: AbortSignal.timeout(3000),
-        });
-    } catch (err) {
-        return null;   // API unreachable / timed out: unknown, not "no video"
-    }
-    if (!response.ok) return null;
-    let data;
-    try {
-        data = await response.json();
-    } catch (err) {
-        return null;
-    }
-    const items = Array.isArray(data && data.items) ? data.items : [];
-    const targetPath = items.find((item) => item && item.name === target);
+async function renditionHasVideo(target, snapshot) {
+    const targetPath = await snapshotPath(snapshot, target);
     if (!targetPath) return null;   // not listed: unknown, not "no video"
     if (!(targetPath.ready === true || targetPath.online === true)) return false;
     const tracks = codecNames(targetPath);
@@ -1107,17 +1107,13 @@ async function renditionHasVideo(target) {
 // on a scratch MediaMTX: with 0 readers bytesReceived climbed 3.5MB -> 9.0MB
 // over 8s while bytesSent stayed 0; attaching one reader made bytesSent
 // advance at the full source rate.
-async function renditionBytesIngested(target) {
-    const response = await fetch(`${API_BASE}/v3/paths/list`, {
-        signal: AbortSignal.timeout(3000),
-    });
-    if (!response.ok) return null;
-    const data = await response.json();
-    const items = Array.isArray(data && data.items) ? data.items : [];
-    const targetPath = items.find((item) => item && item.name === target);
-    if (!targetPath) return null;
-    const bytes = Number(targetPath.bytesReceived);
-    return Number.isFinite(bytes) ? bytes : null;
+async function renditionBytesIngested(target, snapshot) {
+    const targetPath = await snapshotPath(snapshot, target);
+    const value = targetPath?.bytesReceived;
+    // Number(null), Number('') and Number(false) all produce a spurious 0.
+    if (typeof value !== 'number' && !(typeof value === 'string' && /^\d+$/.test(value))) return null;
+    const bytes = Number(value);
+    return Number.isFinite(bytes) && bytes >= 0 ? bytes : null;
 }
 
 /*
@@ -1353,7 +1349,8 @@ async function main() {
         if (tracks) {
             sawSource = true;
             missingPolls = 0;
-            if (sourceHasVideo(tracks) && !decideBridge(tracks)) {
+            const candidate = decideBridge(tracks);
+            if (sourceHasVideo(tracks) && !candidate) {
                 if (!idleLogged) {
                     log(`source '${SOURCE_PATH}' is H264 with Opus or no audio — `
                         + 'the native path is complete; no companion rendition needed');
@@ -1365,8 +1362,12 @@ async function main() {
             // Probe the real frame rate once the source needs an encoder: -g
             // counts frames, so only the measured fps makes the GOP the
             // designed interval. A video-copy plan has no GOP to tune.
-            if (!gopFrames) gopFrames = probeGopFrames();
-            plan = decideBridge(tracks, { gopFrames });
+            if (candidate && candidate.decode !== false) {
+                gopFrames = probeGopFrames();
+                plan = decideBridge(tracks, { gopFrames });
+            } else {
+                plan = candidate;
+            }
             if (!plan) log('waiting for a ready source with video');
         } else {
             if (sawSource) missingPolls += 1;
@@ -1421,7 +1422,7 @@ async function main() {
         let renditionEverReady = false;
         let watchdogKilled = false;
         let lastBytesSeen = null;
-        let stalledSamples = 0;
+        const stallsByTarget = planTargetList.map(() => 0);
         // Consecutive startup polls the control API could not answer at all.
         // Bounded so "unknown" is not a permanent exemption: past this many the
         // watchdog stops waiting for a verdict it is never going to get and
@@ -1431,9 +1432,8 @@ async function main() {
         let startupUnknownTicks = 0;
         let watchdogTickInFlight = false;
         const watchdog = setInterval(async () => {
-            // setInterval does NOT wait for an async callback. One tick performs
-            // several control-API reads with 3s timeouts (6-9s worst case), so
-            // the next 3s tick used to overlap it. Both ticks then read the same
+            // setInterval does NOT wait for an async callback. If the API
+            // takes the full poll period, two ticks could read the same
             // `lastBytesSeen`, both wrote it, both incremented `stalledSamples`,
             // and five "consecutive" stalled samples could be reached in two
             // wall-clock polls — killing a perfectly healthy ffmpeg, dropping
@@ -1452,10 +1452,11 @@ async function main() {
             // good.
             const judged = child;
             if (!judged || watchdogKilled) return;
+            const snapshot = {};
             if (!renditionEverReady) {
                 if (Date.now() - startedAt < RENDITION_START_TIMEOUT_MS) return;
                 try {
-                    const checks = await Promise.all(planTargetList.map((t) => renditionHasVideo(t)));
+                    const checks = await Promise.all(planTargetList.map((t) => renditionHasVideo(t, snapshot)));
                     // An UNKNOWN reading is not a negative one. renditionHasVideo
                     // answers null when the control API could not tell us (HTTP
                     // error, timeout, unparseable body, path not listed), and
@@ -1486,12 +1487,8 @@ async function main() {
                     }
                     renditionEverReady = checks.every((c) => c === true);
                     if (renditionEverReady) {
-                        // Start the stall baseline from real counters, so the
-                        // first mid-broadcast comparison is not against null.
-                        try {
-                            const counts = await Promise.all(planTargetList.map((t) => renditionBytesIngested(t)));
-                            lastBytesSeen = counts.map((n) => (Number.isFinite(n) ? n : 0));
-                        } catch (err) { /* re-baseline on the next tick */ }
+                        const counts = await Promise.all(planTargetList.map((t) => renditionBytesIngested(t, snapshot)));
+                        lastBytesSeen = counts.every(Number.isFinite) ? counts : null;
                         return;
                     }
                 } catch (err) {
@@ -1503,49 +1500,31 @@ async function main() {
                 try { judged.kill(); } catch (err) { /* already dead */ }
                 return;
             }
-            let counts;
-            try {
-                counts = await Promise.all(planTargetList.map((t) => renditionBytesIngested(t)));
-            } catch (err) {
-                return; /* API hiccup: re-check on the next tick */
+            const counts = await Promise.all(planTargetList.map((t) => renditionBytesIngested(t, snapshot)));
+            // A gap invalidates the previous comparison. Re-baseline on the
+            // next usable tick instead of judging the entire API outage.
+            let stalledSamples = 0;
+            if (counts.some((n) => !Number.isFinite(n))) {
+                stallsByTarget.fill(0);
+                lastBytesSeen = null;
+                return;
             }
             if (lastBytesSeen === null) {
-                lastBytesSeen = counts.map((n) => (Number.isFinite(n) ? n : 0));
+                lastBytesSeen = counts;
                 return;
             }
-            // UNKNOWN is not STALLED. A path that has disappeared from the
-            // control API (MediaMTX restart, a re-created path) or a counter
-            // that came back non-numeric returns null, and `Number.isFinite(null)`
-            // is false — so an unknown reading contributed nothing to `advanced`
-            // and was scored exactly like a frozen counter. This watchdog runs on
-            // a box that also runs OBS, NVENC, MediaMTX, Node and a tunnel, and
-            // each API read has a 3s timeout: five consecutive timeouts during
-            // a GC pause or a config reload would kill a PERFECTLY HEALTHY
-            // transcoder, which drops its RTMP publish and therefore tears down
-            // every WHEP session on the path — a room-wide hard stop for a
-            // broadcast that never stalled. Reset and wait instead.
-            if (counts.some((n) => !Number.isFinite(n))) {
-                stalledSamples = 0;
-                return;
-            }
-            // A DECREASE is activity, not a stall: MediaMTX resets a path's
-            // counter when a new publisher connects to it, and the bridge's own
-            // restart does exactly that. Only an UNCHANGED value is evidence of
-            // a stall, so compare for inequality rather than for growth.
-            //
-            // EVERY target must advance, not just one. This is a single ffmpeg
-            // process with one output per rendition; if one output has stopped
-            // receiving bytes while another still advances, the viewers of the
-            // dead rendition are already hard-stopped. `some` treated that as a
-            // healthy publisher forever, so the watchdog could never restart
-            // the process that would repair them.
+            // A decrease is a new publisher. When outputs take turns pausing,
+            // only a run of identical samples on the SAME output is a stall.
             const advanced = counts.every((n, i) => n !== lastBytesSeen[i]);
-            lastBytesSeen = counts.map((n) => (Number.isFinite(n) ? n : 0));
             if (advanced) {
-                stalledSamples = 0;
-                return;
+                stallsByTarget.fill(0);
+            } else {
+                counts.forEach((n, i) => {
+                    stallsByTarget[i] = n !== lastBytesSeen[i] ? 0 : stallsByTarget[i] + 1;
+                    stalledSamples = Math.max(stalledSamples, stallsByTarget[i]);
+                });
             }
-            stalledSamples += 1;
+            lastBytesSeen = counts;
             // FIVE consecutive stalled samples are required: 15000 / 3000 = 5.
             // The comment beside this used to say "two", which is 2.5x faster
             // than the arithmetic allows. Worst-case detection latency is
@@ -1682,7 +1661,13 @@ async function main() {
             log('source is no longer ready; exiting');
             break;
         }
-        const freshPlan = decideBridge(fetchedTracks, { gopFrames });
+        let freshPlan = decideBridge(fetchedTracks, { gopFrames });
+        // An encoder switch can also change frame rate. Never reuse the old
+        // codec's frame count or an assumption from a video-copy session.
+        if (freshPlan && freshPlan.decode !== false && freshPlan.sourceCodec !== plan.sourceCodec) {
+            gopFrames = probeGopFrames();
+            freshPlan = decideBridge(fetchedTracks, { gopFrames });
+        }
         if (!freshPlan && sourceHasVideo(fetchedTracks)) {
             // The source switched to H264+Opus/video-only mid-broadcast. The
             // rendition this process was publishing is now pure load, so stop
