@@ -479,7 +479,7 @@ document.addEventListener('DOMContentLoaded', () => {
         videoEncoder: typeof window.VideoEncoder === 'function',
         audioEncoder: typeof window.AudioEncoder === 'function',
         scriptTransform: typeof window.RTCRtpScriptTransform === 'function',
-        audioWorklet: !!(window.AudioContext && window.AudioContext.prototype.audioWorklet),
+        audioWorklet: !!(window.AudioContext && 'audioWorklet' in window.AudioContext.prototype),
         displayMedia: !!(navigator.mediaDevices && typeof navigator.mediaDevices.getDisplayMedia === 'function'),
     };
     // All-or-nothing: the WebCodecs engine feeds both tracks through the same
@@ -517,9 +517,9 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
-    function saveSettings() {
+    function saveSettings(value = settings) {
         try {
-            localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+            localStorage.setItem(SETTINGS_KEY, JSON.stringify(value));
         } catch (err) {
             /* non-fatal */
         }
@@ -653,16 +653,13 @@ document.addEventListener('DOMContentLoaded', () => {
         // them with different thresholds.
         framesDropped: 0,
         audioFramesDropped: 0,
-        statsTickInFlight: false,
+        statsTickInFlight: null,
         lastStats: null,
         sessionToken: 0,
         // The AudioContext clock value used for the most recent video frame.
         // Held so two frames captured inside the same 128-sample render quantum
         // cannot share or reverse a timestamp. See mediaTimestampUs().
         lastMediaClockSeconds: 0,
-        // Wall-clock deadline for the transient "disconnected" grace window.
-        // See the connectionstatechange handler.
-        disconnectGraceUntil: 0,
     };
 
     function log(message, kind) {
@@ -762,7 +759,13 @@ document.addEventListener('DOMContentLoaded', () => {
                 return null;
             }
 
+            if (!stream.getVideoTracks().length) {
+                stopStream(stream);
+                log('The shared source has no video track.', 'error');
+                return null;
+            }
             stopStream(state.screenStream);
+            releaseVideoElement(state.screenVideo);
             state.screenStream = stream;
 
             const videoTrack = stream.getVideoTracks()[0];
@@ -783,7 +786,16 @@ document.addEventListener('DOMContentLoaded', () => {
                 videoTrack.addEventListener('ended', () => {
                     if (state.screenStream !== stream) return;
                     log('Screen sharing was stopped by the browser.', 'warn');
+                    stopStream(stream);
+                    releaseVideoElement(state.screenVideo);
+                    state.screenStream = null;
+                    state.screenVideo = null;
+                    el['studio-screen-name'].textContent = 'Screen / window / tab';
+                    el['studio-screen-meta'].textContent = 'Not selected';
+                    el['mix-system'].disabled = true;
+                    el['mix-system-value'].textContent = 'none';
                     stopBroadcast('Screen sharing ended.');
+                    startCompositor();
                 });
             }
 
@@ -799,7 +811,6 @@ document.addEventListener('DOMContentLoaded', () => {
             }
 
             state.screenVideo = attachVideoElement(videoTrack);
-            el['studio-preview-placeholder'].style.display = 'none';
             startCompositor();
 
             // The system-audio track belongs to the captured stream, so
@@ -856,6 +867,10 @@ document.addEventListener('DOMContentLoaded', () => {
                     log('Camera-only has no camera now. Pick a screen or re-enable the camera.', 'warn');
                 }
             }
+            if (!state.screenStream && (state.state === 'live' || state.state === 'preparing')) {
+                stopBroadcast('Camera disconnected. No video source remains.');
+            }
+            startCompositor();
             return;
         }
         state.cameraPending = true;
@@ -867,7 +882,12 @@ document.addEventListener('DOMContentLoaded', () => {
                 audio: false,
             });
             state.cameraStream = stream;
-            state.cameraVideo = attachVideoElement(stream.getVideoTracks()[0]);
+            const track = stream.getVideoTracks()[0];
+            state.cameraVideo = attachVideoElement(track);
+            track.addEventListener('ended', () => {
+                if (state.cameraStream === stream) toggleCamera();
+            });
+            startCompositor();
             el['studio-camera-meta'].textContent = 'On (PiP)';
             el['btn-toggle-camera'].textContent = 'Disable';
             log('Camera enabled.');
@@ -913,6 +933,9 @@ document.addEventListener('DOMContentLoaded', () => {
                 },
             });
             state.micStream = stream;
+            stream.getAudioTracks()[0].addEventListener('ended', () => {
+                if (state.micStream === stream) toggleMic();
+            });
             el['studio-mic-meta'].textContent = 'On';
             el['btn-toggle-mic'].textContent = 'Disable';
             el['mix-mic'].disabled = false;
@@ -934,7 +957,9 @@ document.addEventListener('DOMContentLoaded', () => {
     function setScene(scene) {
         state.scene = scene;
         settings.scene = scene;
-        saveSettings();
+        const next = { ...settings };
+        readSettingsFromUi(next);
+        saveSettings(next);
         const buttons = el['studio-scene-group'].querySelectorAll('.studio-seg');
         buttons.forEach((button) => {
             button.classList.toggle('active', button.dataset.scene === scene);
@@ -1002,9 +1027,6 @@ document.addEventListener('DOMContentLoaded', () => {
                 + 'Playback to viewers will stutter until this tab is visible.', 'warn');
         }
 
-        ctx.fillStyle = '#000000';
-        ctx.fillRect(0, 0, width, height);
-
         const screen = state.screenVideo;
         const camera = state.cameraVideo;
         const hasScreen = screen && screen.readyState >= 2 && (screen.videoWidth || 0) > 0;
@@ -1016,6 +1038,7 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         if (!hasScreen) {
             if (hasCamera) drawContained(ctx, camera, width, height);
+            else ctx.clearRect(0, 0, width, height);
             return;
         }
 
@@ -1039,6 +1062,9 @@ document.addEventListener('DOMContentLoaded', () => {
             ctx.arcTo(pipX, pipY, pipX + pipSize, pipY, radius);
             ctx.closePath();
             ctx.clip();
+            // The clip is in canvas coordinates but drawContained starts
+            // at (0, 0). Translate into the inset before drawing the camera.
+            ctx.translate(pipX, pipY);
             drawContained(ctx, camera, pipSize, pipSize);
             ctx.restore();
             ctx.strokeStyle = 'rgba(255,255,255,0.85)';
@@ -1050,21 +1076,30 @@ document.addEventListener('DOMContentLoaded', () => {
         drawContained(ctx, screen, width, height);
     }
 
-    // A self-correcting interval timer rather than rAF: rAF stops entirely in a
-    // hidden tab, which would freeze the broadcast, and setInterval keeps a
-    // steady cadence that does not depend on paint scheduling. The interval is
-    // half the frame period and the draw is skipped when the frame is not due
-    // yet, which smooths out timer jitter without halving the output rate.
+    // Use absolute deadlines. A rounded half-period interval that misses
+    // its draw threshold by a fraction waits another half frame every time.
+    // Skip missed slots after a stall instead of bursting through old frames.
     function startCompositor() {
-        if (compositorTimer) clearInterval(compositorTimer);
+        clearTimeout(compositorTimer);
+        compositorTimer = null;
         applyOutputResolution();
-        const tickMs = Math.max(4, Math.round(500 / settings.framerate));
+        const hasSource = Boolean(state.screenStream || state.cameraStream);
+        el['studio-preview-placeholder'].style.display = hasSource ? 'none' : '';
         lastDrawAt = performance.now();
-        compositorTimer = setInterval(() => {
+        drawFrame();
+        if (!hasSource) return;
+        const period = 1000 / settings.framerate;
+        let next = lastDrawAt + period;
+        function tick() {
             const now = performance.now();
-            if (now - lastDrawAt < 1000 / settings.framerate - 1) return;
-            drawFrame();
-        }, tickMs);
+            if (now >= next - 0.5) {
+                drawFrame();
+                next += period;
+                if (next <= now) next = now + period;
+            }
+            compositorTimer = setTimeout(tick, Math.max(1, Math.round(next - performance.now())));
+        }
+        compositorTimer = setTimeout(tick, Math.round(period));
     }
     /* ======================================================================
        Audio mixer
@@ -1704,9 +1739,18 @@ document.addEventListener('DOMContentLoaded', () => {
         // answer is never cached here: publishing happens once per session and
         // a stale relay credential would silently fail the handshake.
         try {
-            const response = await fetch('/stream-api/turn', { cache: 'no-store' });
-            if (!response.ok) return [];
-            const data = await response.json();
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), 6000);
+            let data;
+            try {
+                const response = await fetch('/stream-api/turn', {
+                    cache: 'no-store', signal: controller.signal
+                });
+                if (!response.ok) return [];
+                data = await response.json();
+            } finally {
+                clearTimeout(timer);
+            }
             const servers = Array.isArray(data.iceServers) ? data.iceServers : [];
             // The server always injects the STUN entry; keep only what it
             // returned so the browser never invents its own STUN.
@@ -1759,7 +1803,8 @@ document.addEventListener('DOMContentLoaded', () => {
             // The cap must be armed before the first poll: poll() would
             // otherwise reschedule against a cap that does not exist yet.
             capTimer = setTimeout(() => finish('gather cap reached'), ICE_GATHER_CAP_MS);
-            poll();
+            onState();
+            if (!settled) poll();
         });
     }
 
@@ -1843,8 +1888,6 @@ document.addEventListener('DOMContentLoaded', () => {
         // clock forward would make the first video frame of the new broadcast
         // look like a huge forward jump to the RTP timestamp mapper.
         state.lastMediaClockSeconds = 0;
-        state.disconnectGraceUntil = 0;
-        applyOutputResolution();
         startCompositor();
 
         // The TURN/STUN answer is independent of the local media setup, and a
@@ -1885,14 +1928,22 @@ document.addEventListener('DOMContentLoaded', () => {
         // Capture only once this attempt is known to be current. stopBroadcast()
         // during any await above has already run, so a stream captured earlier
         // would stay live and unreferenced for the rest of the page's life.
-        state.canvasStream = canvas.captureStream(settings.framerate);
-        const pc = new RTCPeerConnection({ iceServers, bundlePolicy: 'max-bundle' });
+        let pc;
+        try {
+            state.canvasStream = canvas.captureStream(settings.framerate);
+            pc = new RTCPeerConnection({ iceServers, bundlePolicy: 'max-bundle' });
+        } catch (error) {
+            log('Cannot initialize browser capture: ' + error.message, 'error');
+            stopBroadcast('Capture unavailable. Check browser support and permissions.');
+            return;
+        }
         state.peerConnection = pc;
 
         pc.onconnectionstatechange = () => {
             if (token !== state.sessionToken) return;
             if (pc.connectionState === 'connected') {
-                state.disconnectGraceUntil = 0;
+                clearTimeout(disconnectGraceTimer);
+                disconnectGraceTimer = null;
                 if (state.publishWatchdog) {
                     clearTimeout(state.publishWatchdog);
                     state.publishWatchdog = null;
@@ -1913,8 +1964,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 // So: warn, and only give up if the link has not recovered
                 // within the grace window. 'failed' is terminal by definition
                 // and still stops at once.
-                if (Date.now() < state.disconnectGraceUntil) return;
-                state.disconnectGraceUntil = Date.now() + DISCONNECT_GRACE_MS;
+                if (disconnectGraceTimer !== null) return;
                 setUiState('preparing', 'Connection interrupted — reconnecting...');
                 log('Publishing connection dropped. Waiting up to '
                     + Math.round(DISCONNECT_GRACE_MS / 1000)
@@ -1922,7 +1972,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 disconnectGraceTimer = setTimeout(() => {
                     disconnectGraceTimer = null;
                     if (token !== state.sessionToken) return;
-                    if (pc.connectionState !== 'disconnected') return;
+                    if (pc.connectionState === 'connected') return;
                     stopBroadcast('The publishing connection did not recover.');
                 }, DISCONNECT_GRACE_MS);
                 return;
@@ -2049,10 +2099,9 @@ document.addEventListener('DOMContentLoaded', () => {
                 : null,
         });
 
-        state.whipAbortController = new AbortController();
-        const postTimeout = setTimeout(() => {
-            if (state.whipAbortController) state.whipAbortController.abort();
-        }, WHIP_POST_TIMEOUT_MS);
+        const controller = new AbortController();
+        state.whipAbortController = controller;
+        const postTimeout = setTimeout(() => controller.abort(), WHIP_POST_TIMEOUT_MS);
 
         let response;
         try {
@@ -2060,12 +2109,23 @@ document.addEventListener('DOMContentLoaded', () => {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/sdp' },
                 body: munged,
-                signal: state.whipAbortController.signal,
+                signal: controller.signal,
             });
         } finally {
             clearTimeout(postTimeout);
         }
-        if (token !== state.sessionToken) return;
+        // A stop can race a successful POST before its headers are processed.
+        // Release only the resource returned by this attempt.
+        const location = response.ok && response.headers.get('Location');
+        const resource = location ? new URL(location, window.location.origin + WHIP_PATH) : null;
+        const sessionUrl = resource && resource.origin === window.location.origin
+            && resource.pathname.startsWith(WHIP_PATH + '/') ? resource.href : null;
+        if (token !== state.sessionToken) {
+            if (sessionUrl && state.whipSessionUrl !== sessionUrl) {
+                fetch(sessionUrl, { method: 'DELETE', keepalive: true }).catch(() => {});
+            }
+            return;
+        }
 
         if (!response.ok) {
             let detail = 'HTTP ' + response.status;
@@ -2078,31 +2138,15 @@ document.addEventListener('DOMContentLoaded', () => {
 
         // The Location header is the session resource; the DELETE at teardown
         // frees the publisher immediately instead of waiting for readTimeout.
-        const location = response.headers.get('Location');
-        const sessionUrl = location
-            ? new URL(location, window.location.origin).toString()
-            : null;
         if (sessionUrl) {
             state.whipSessionUrl = sessionUrl;
         } else {
-            log('No Location header from MediaMTX; the session cannot be released early.', 'warn');
+            log('No valid local WHIP session URL. Early release is unavailable.', 'warn');
         }
 
         const answerSdp = await response.text();
-        if (token !== state.sessionToken) {
-            // A late answer for a session that no longer exists still has to
-            // release its server-side resource, or MediaMTX keeps publishing to
-            // nobody until the read timeout expires. Delete the URL captured
-            // for THIS request, never state.whipSessionUrl: a later start may
-            // own that field by now, and deleting it would tear down the new
-            // broadcast. A duplicate DELETE of a session stopBroadcast already
-            // released is a harmless 404.
-            if (sessionUrl) {
-                fetch(sessionUrl, { method: 'DELETE', keepalive: true }).catch(() => {});
-                if (state.whipSessionUrl === sessionUrl) state.whipSessionUrl = null;
-            }
-            return;
-        }
+        // stopBroadcast owns the registered URL once headers have arrived.
+        if (token !== state.sessionToken) return;
         await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
         if (token !== state.sessionToken) return;
 
@@ -2134,6 +2178,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function stopStatsLoop() {
+        state.statsTickInFlight = null;
         if (state.statsTimer) {
             clearInterval(state.statsTimer);
             state.statsTimer = null;
@@ -2146,18 +2191,16 @@ document.addEventListener('DOMContentLoaded', () => {
         // tick, and two overlapping reads would each compute a bitrate against
         // the same previous baseline, reporting double the real rate.
         if (!pc || token !== state.sessionToken || state.statsTickInFlight) return;
-        state.statsTickInFlight = true;
+        state.statsTickInFlight = token;
         let report;
         try {
             report = await pc.getStats();
         } catch (err) {
-            state.statsTickInFlight = false;
             return;
+        } finally {
+            if (state.statsTickInFlight === token) state.statsTickInFlight = null;
         }
-        if (token !== state.sessionToken) {
-            state.statsTickInFlight = false;
-            return;
-        }
+        if (token !== state.sessionToken) return;
 
         let bytesSent = 0;
         let framesSent = 0;
@@ -2182,7 +2225,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
         const previous = state.lastStats;
         const now = Date.now();
-        if (previous && now > previous.at) {
+        if (previous && now > previous.at && bytesSent >= previous.bytesSent
+            && framesSent >= previous.framesSent) {
             const seconds = (now - previous.at) / 1000;
             const kbps = ((bytesSent - previous.bytesSent) * 8) / seconds / 1000;
             el['tele-bitrate'].textContent = kbps.toFixed(0) + ' kbps';
@@ -2198,7 +2242,6 @@ document.addEventListener('DOMContentLoaded', () => {
             : 'n/a';
 
         state.lastStats = { at: now, bytesSent, framesSent, framesEncodedStat };
-        state.statsTickInFlight = false;
     }
 
     function sizeLabel() {
@@ -2312,12 +2355,16 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         if (wasLive) {
+            readSettingsFromUi(settings);
+            startCompositor();
             log('Broadcast stopped. ' + (reason || ''), 'warn');
         }
         setUiState('idle', reason || 'Idle.');
         el['tele-bitrate'].textContent = '--';
         el['tele-fps'].textContent = '--';
         el['tele-rtt'].textContent = '--';
+        el['tele-resolution'].textContent = '--';
+        el['tele-queue'].textContent = '--';
         el['tele-dropped'].textContent = '0';
         el['tele-audio-dropped'].textContent = '0';
     }
@@ -2336,7 +2383,7 @@ document.addEventListener('DOMContentLoaded', () => {
        UI wiring
        ====================================================================== */
 
-    function readSettingsFromUi() {
+    function readSettingsFromUi(settings) {
         settings.engine = el['set-engine'].value;
         settings.codec = el['set-codec'].value;
         const size = resolutionFromValue(el['set-resolution'].value);
@@ -2368,20 +2415,20 @@ document.addEventListener('DOMContentLoaded', () => {
     // and closes every viewer's WHEP session. So the change is applied on the
     // next Go live and clearly said so, rather than silently doing nothing.
     function onSettingChanged(liveToo) {
-        readSettingsFromUi();
-        saveSettings();
+        const next = liveToo ? { ...settings } : settings;
+        readSettingsFromUi(next);
+        saveSettings(next);
         if (liveToo) {
             log('Encoder settings apply on the next Go live (changing them mid-broadcast '
                 + 'would restart the codec bridge and drop every viewer).', 'warn');
             return;
         }
-        applyOutputResolution();
         startCompositor();
         el['engine-hint'].textContent = resolveEngine().reason;
     }
 
     function suggestBitrate() {
-        readSettingsFromUi();
+        readSettingsFromUi(settings);
         const suggestion = suggestedBitrateBps(settings.width, settings.height, settings.framerate, settings.codec);
         settings.bitrateKbps = Math.round(suggestion / 1000);
         el['set-bitrate'].value = String(settings.bitrateKbps);
@@ -2392,7 +2439,8 @@ document.addEventListener('DOMContentLoaded', () => {
     function initStudio() {
         loadSettings();
         applySettingsToUi();
-        applyOutputResolution();
+        readSettingsFromUi(settings);
+        setScene(['screen', 'pip', 'camera'].includes(settings.scene) ? settings.scene : 'screen');
 
         const live = () => state.state === 'live' || state.state === 'preparing';
 
