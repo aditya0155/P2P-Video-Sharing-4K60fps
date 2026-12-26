@@ -5,6 +5,7 @@ const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
 const { pipeline } = require('stream');
+const gzip = require('util').promisify(zlib.gzip);
 const { URL } = require('url');
 const { execFileSync } = require('child_process');
 const { createStudioIngest } = require('./studio_ingest');
@@ -330,6 +331,10 @@ function proxyToMediaMTX(req, res, requestUrl) {
         agent: MEDIAMTX_AGENT
     }, (proxyRes) => {
         const responseHeaders = { ...proxyRes.headers };
+        const localHeaders = connectionNominatedHeaders(responseHeaders);
+        for (const name of Object.keys(responseHeaders)) {
+            if (HOP_BY_HOP_HEADERS.has(name) || localHeaders.has(name)) delete responseHeaders[name];
+        }
         // Never let browsers cache proxied signaling/API responses — a stale path-state
         // answer would make the player wrongly believe the stream is online or offline.
         responseHeaders['cache-control'] = CACHE_CONTROL;
@@ -337,7 +342,7 @@ function proxyToMediaMTX(req, res, requestUrl) {
         if (responseHeaders.location) {
             try {
                 const upstreamOrigin = `http://${MEDIAMTX_HOST}:${targetPort}`;
-                const location = new URL(responseHeaders.location, upstreamOrigin);
+                const location = new URL(responseHeaders.location, upstreamOrigin + targetPath);
                 if (location.origin === upstreamOrigin) {
                     responseHeaders.location = `/stream-api${location.pathname}${location.search}${location.hash}`;
                 }
@@ -347,35 +352,6 @@ function proxyToMediaMTX(req, res, requestUrl) {
         }
 
         res.writeHead(proxyRes.statusCode, setCorsHeaders(responseHeaders));
-        // The upstream RESPONSE stream needs its own error handling, and the
-        // proxyReq handler below cannot cover it. Once MediaMTX has sent
-        // response headers the request side is already complete, so any later
-        // failure (MediaMTX restarted or crashed mid-body, a proxy in front of
-        // it reset the connection) is reported on `proxyRes` — and
-        // `proxyRes.pipe(res)` does NOT forward errors to the destination.
-        // With nothing listening, `res` was never ended and never destroyed:
-        // the client's fetch() neither resolved nor rejected, so the player's
-        // 5s status probe hung forever and its reconnect loop stalled on a
-        // request that would never settle, while the ServerResponse, the
-        // IncomingMessage and the client socket were retained for the lifetime
-        // of the process — one permanent leak per interrupted request. The
-        // 30s proxyReq.setTimeout does not help: the socket is already gone by
-        // then, so the timer is cleared without ever firing.
-        //
-        // `aborted` is emitted alongside `error` for a truncated body on some
-        // Node versions, so both are handled and the handler is idempotent.
-        const abortUpstream = () => {
-            if (res.destroyed || res.writableEnded) return;
-            // Headers are already on the wire, so there is no status code left
-            // to change: cutting the connection is the only honest signal, and
-            // appending an error body would corrupt the partial payload.
-            res.destroy();
-        };
-        proxyRes.on('error', abortUpstream);
-        proxyRes.on('aborted', abortUpstream);
-        // A clean upstream end is the normal path; pipe() calls res.end().
-        proxyRes.pipe(res);
-
         // A response that dies AFTER its headers is reported on proxyRes, never
         // on proxyReq -- so the error handler below cannot see it, and pipe()
         // does not forward source errors to the destination. The client's
@@ -403,6 +379,7 @@ function proxyToMediaMTX(req, res, requestUrl) {
         proxyRes.on('close', () => {
             if (!proxyRes.complete) cutPartialResponse('upstream closed before the body completed');
         });
+        proxyRes.pipe(res);
     });
 
     // Cap the wait on MediaMTX: a hung response would stall the player's status
@@ -462,7 +439,8 @@ function proxyToMediaMTX(req, res, requestUrl) {
 // --- Cloudflare TURN credential minting ------------------------------------
 // One mint is shared by every viewer until half its TTL has elapsed, so
 // a full room costs a single Cloudflare API call per hour, not one per viewer.
-let turnMintCache = { iceServers: null, renewAt: 0, retryAt: 0 };
+const turnMintCache = { iceServers: null, renewAt: 0, retryAt: 0 };
+let pendingMint = null;
 
 // Mints may include STUN entries and the alternate port-53 URL (blocked by
 // browsers); only turn:/turns: URLs pass through here — the handler prepends
@@ -493,9 +471,15 @@ async function mintTurnIceServers() {
     if (turnMintCache.iceServers && now < turnMintCache.renewAt) {
         return turnMintCache.iceServers;
     }
-    if (now < turnMintCache.retryAt) {
-        return [];
+    if (now < turnMintCache.retryAt) return [];
+    // Share the initial request and each renewal across a burst of joins.
+    if (!pendingMint) {
+        pendingMint = refreshTurnIceServers(now).finally(() => { pendingMint = null; });
     }
+    return pendingMint;
+}
+
+async function refreshTurnIceServers(now) {
     try {
         const response = await fetch(
             `${CF_TURN_API_BASE}/v1/turn/keys/${encodeURIComponent(CF_TURN_KEY_ID)}/credentials/generate-ice-servers`,
@@ -510,10 +494,13 @@ async function mintTurnIceServers() {
             }
         );
         if (!response.ok) {
+            await response.body?.cancel();
             throw new Error(`HTTP ${response.status}`);
         }
         const payload = await response.json();
-        turnMintCache.iceServers = turnOnlyIceServers(payload && payload.iceServers);
+        const entries = turnOnlyIceServers(payload && payload.iceServers);
+        if (!entries.length) throw new Error('No usable relay URLs');
+        turnMintCache.iceServers = entries;
         // Renew at half-life instead of TTL-300s: under the old schedule a
         // mint served at the tail of its window carried only ~5 minutes of
         // validity, while viewers cache this answer for 10 minutes (app.js) —
@@ -533,7 +520,10 @@ async function mintTurnIceServers() {
         // Any failure just means "host candidates only" for the next 30s; a
         // viewer on the LAN or in the tailnet never needs TURN to connect.
         console.error(`[TURN] Credential mint failed (${error.message}); serving host-candidate-only ICE.`);
-        turnMintCache.retryAt = now + 30000;
+        // A failed renewal must never republish the previous mint. A viewer
+        // can cache it beyond expiry even if a few seconds remain right now.
+        turnMintCache.iceServers = null;
+        turnMintCache.retryAt = Date.now() + 30000;
     }
     return turnMintCache.iceServers || [];
 }
@@ -878,13 +868,13 @@ function readJsonBody(req, maxBytes = 16384) {
             if (settled) return;
             size += chunk.length;
             if (size > maxBytes) {
-                // Stop consuming but leave the socket alive: rejecting with a
+                // Drain without buffering and leave the socket alive: rejecting with a
                 // typed error lets the caller answer 413 on a live response.
                 // Destroying the request here (the old behavior) closed the
                 // connection before any response was written, so the client
                 // saw an opaque network error instead of the 413.
                 settled = true;
-                req.pause();
+                req.resume();
                 const error = new Error(`Payload exceeds the ${maxBytes}-byte limit`);
                 error.payloadTooLarge = true;
                 reject(error);
@@ -901,7 +891,19 @@ function readJsonBody(req, maxBytes = 16384) {
                     resolve({});
                     return;
                 }
-                resolve(JSON.parse(bodyStr));
+                const data = JSON.parse(bodyStr);
+                if (!data || typeof data !== 'object' || Array.isArray(data)) {
+                    reject(new Error('Expected a JSON object'));
+                    return;
+                }
+                // These identifiers are echoed to every subscriber and stored
+                // in replay history. Bound them just like author and text.
+                if ([data.clientId, data.clientMsgId].some((id) =>
+                    typeof id === 'string' && id.length > 128)) {
+                    reject(new Error('Client identifiers must be at most 128 characters'));
+                    return;
+                }
+                resolve(data);
             } catch (err) {
                 reject(new Error('Invalid JSON'));
             }
@@ -1347,7 +1349,10 @@ async function livePathHasForeignPublisher() {
             `http://127.0.0.1:${MEDIAMTX_API_PORT}/v3/paths/list`,
             { signal: AbortSignal.timeout(2000) }
         );
-        if (!response.ok) return null;
+        if (!response.ok) {
+            await response.body?.cancel();
+            return null;
+        }
         const data = await response.json();
         const items = Array.isArray(data && data.items) ? data.items : [];
         const live = items.find((item) => item && item.name === 'live');
@@ -1390,6 +1395,37 @@ function studioSessionRateLimited(req) {
         }
     }
     return false;
+}
+
+// One promise per allowlisted filename, shared by concurrent requests and
+// route aliases. Large replacements stream directly to keep retained data bounded.
+const gzipAssets = new Map();
+const MAX_CACHED_ASSET_BYTES = 1024 * 1024;
+
+function compressedAsset(filePath, etag) {
+    const cached = gzipAssets.get(filePath);
+    if (cached && cached.etag === etag) return cached.body;
+    const body = fs.promises.readFile(filePath).then((bytes) => gzip(bytes, { level: 6 }));
+    gzipAssets.set(filePath, { etag, body });
+    body.catch(() => {
+        if (gzipAssets.get(filePath)?.body === body) gzipAssets.delete(filePath);
+    });
+    return body;
+}
+
+function selectEncoding(header) {
+    const quality = new Map();
+    for (const token of (header || '').split(',')) {
+        const [name, ...params] = token.trim().toLowerCase().split(';');
+        const q = params.map((p) => p.trim()).find((p) => p.startsWith('q='));
+        const weight = q ? Number(q.slice(2)) : 1;
+        quality.set(name.trim(), weight >= 0 && weight <= 1 ? weight : 0);
+    }
+    const gzipWeight = quality.get('gzip') ?? quality.get('*') ?? 0;
+    const identity = quality.get('identity');
+    if (gzipWeight > 0 && gzipWeight >= (identity ?? 0)) return 'gzip';
+    if (identity === 0 || (identity === undefined && quality.get('*') === 0)) return null;
+    return 'identity';
 }
 
 const server = http.createServer((req, res) => {
@@ -1524,6 +1560,7 @@ const server = http.createServer((req, res) => {
             if (requestUrl.pathname === '/stream-api/studio/session'
                 && req.method === 'POST') {
                 livePathHasForeignPublisher().then((publishing) => {
+                    if (req.aborted || res.destroyed) return;
                     if (publishing === true && !studioIngest.hasActiveSession()) {
                         const body = JSON.stringify({
                             error: 'Another publisher is live on the stream path. '
@@ -1631,7 +1668,13 @@ const server = http.createServer((req, res) => {
         // repeat viewers over Tailscale skip re-downloading the page assets.
         // Any edit changes size/mtime and therefore the ETag, so stale content
         // can never be served from cache.
-        const etag = `W/"${stats.size}-${Math.floor(stats.mtimeMs)}"`;
+        const etag = `W/"${stats.size}-${stats.mtimeMs}-${stats.ctimeMs}-${stats.ino}"`;
+        const encoding = selectEncoding(req.headers['accept-encoding']);
+        if (!encoding) {
+            res.writeHead(406, { 'Vary': 'Accept-Encoding', 'Cache-Control': CACHE_CONTROL });
+            res.end();
+            return;
+        }
         // RFC 9110 §13.1.2: If-None-Match is `*` or a comma-separated list, and
         // ANY member matching makes the precondition fail (=> 304). Comparing the
         // whole header to the etag only ever caught the exact-single-value form,
@@ -1639,7 +1682,7 @@ const server = http.createServer((req, res) => {
         // time and the conditional-GET win was lost exactly where it mattered.
         const inm = req.headers['if-none-match'];
         const etagMatches = inm === '*'
-            || (typeof inm === 'string' && inm.split(',').some((tag) => tag.trim() === etag));
+            || (typeof inm === 'string' && inm.split(',').some((tag) => tag.trim().replace(/^W\//, '') === etag.slice(2)));
         if (etagMatches) {
             res.writeHead(304, {
                 'Cache-Control': STATIC_CACHE_CONTROL,
@@ -1658,32 +1701,31 @@ const server = http.createServer((req, res) => {
         }
 
         const contentType = MIME_TYPES[path.extname(filePath).toLowerCase()] || 'application/octet-stream';
-        // Compressible page assets ride gzip when the browser allows it:
-        // app.js is ~170 KB raw and ~40 KB gzipped, which cuts the first page
-        // load on the LAN/Tailscale paths roughly 4x (the Cloudflare tunnel
-        // already compresses). 304 revalidation above is untouched — the ETag
-        // identifies the uncompressed content on both paths. No store would
-        // ever serve a body without this header, so no Vary poisoning risk.
-        const gzippable = contentType.startsWith('text/') || contentType.startsWith('application/javascript');
-        const wantsGzip = /\bgzip\b/.test(String(req.headers['accept-encoding'] || ''));
         const headers = {
+            'Vary': 'Accept-Encoding',
             'Content-Type': contentType,
             'Cache-Control': STATIC_CACHE_CONTROL,
             'CDN-Cache-Control': 'no-store',
             'ETag': etag,
             'X-Content-Type-Options': 'nosniff'
         };
-        if (gzippable && wantsGzip) {
+        if (encoding === 'gzip') {
             // Content-Length must go: the encoded size is only known after
             // streaming, and a stale value would truncate the body.
             headers['Content-Encoding'] = 'gzip';
-            headers['Vary'] = 'Accept-Encoding';
             res.writeHead(200, headers);
             if (req.method === 'HEAD') {
                 res.end();
                 return;
             }
-            pipeline(fs.createReadStream(filePath), zlib.createGzip({ level: 6 }), res, () => {});
+            if (stats.size > MAX_CACHED_ASSET_BYTES) {
+                gzipAssets.delete(filePath);
+                pipeline(fs.createReadStream(filePath), zlib.createGzip({ level: 6 }), res, () => {});
+                return;
+            }
+            compressedAsset(filePath, etag).then((bytes) => {
+                if (!res.destroyed) res.end(bytes);
+            }).catch(() => res.destroy());
             return;
         }
         headers['Content-Length'] = stats.size;
@@ -1696,12 +1738,7 @@ const server = http.createServer((req, res) => {
         // between stat and open — normal on a Windows editor save) must not
         // reach the process-level handlers with a half-sent response: cut
         // the connection cleanly instead.
-        const fileStream = fs.createReadStream(filePath);
-        fileStream.on('error', (streamError) => {
-            console.error(`[Static] Failed reading ${fileName}:`, streamError.message);
-            res.destroy();
-        });
-        fileStream.pipe(res);
+        pipeline(fs.createReadStream(filePath), res, () => {});
     });
 });
 
