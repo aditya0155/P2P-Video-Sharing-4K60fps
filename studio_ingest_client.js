@@ -569,6 +569,9 @@
             this.lastOutputAt = 0;
             this.waitingSince = null;
             this.encoderRestarts = 0;
+            this.restartLocked = false;
+            this.recoveryHealthySince = null;
+            this.recoveryFrames = 0;
             this.serverDropped = 0;
             this.audioOpen = false;
             this.audioOriginUs = null;
@@ -655,6 +658,18 @@
             this.encodeDelayMs += (age - this.encodeDelayMs) * 0.2;
             if (this.encodeDelayMs > 180) this.overloaded = true;
             if (this.encodeDelayMs < 70) this.overloaded = false;
+            if (this.restartLocked) {
+                // Re-arm after a sustained minute of successful output, not
+                // just a single callback between consecutive device hangs.
+                if (this.recoveryHealthySince === null || this.lastOutputAt - this.recoveryLastAt > 1500) {
+                    this.recoveryHealthySince = this.lastOutputAt;
+                    this.recoveryFrames = 0;
+                }
+                this.recoveryLastAt = this.lastOutputAt;
+                if (++this.recoveryFrames >= 60 && this.lastOutputAt - this.recoveryHealthySince >= 60000) {
+                    this.restartLocked = false;
+                }
+            }
             this.encoderWarm = true;
             this.videoChunks += 1;
             this.videoBytes += chunk.byteLength;
@@ -770,11 +785,13 @@
         // A wedged hardware codec can accept requests indefinitely without
         // delivering output. Recovery probes must not extend this deadline.
         _recoverEncoder() {
-            if (this.encoderRestarts) {
+            if (this.restartLocked) {
                 this._fail('H.264 output stalled again after restarting the encoder.');
                 return;
             }
             this.encoderRestarts++;
+            this.restartLocked = true;
+            this.recoveryHealthySince = null;
             this.pendingRate = null;
             const old = this.encoder;
             this.encoder = null;
@@ -804,7 +821,11 @@
                 this._fail('Audio capture stopped. Restart the broadcast or select video only.');
                 return;
             }
-            if (this.waitingSince !== null && now - this.waitingSince >= 3000) {
+            // Give a warm codec two 750 ms probe windows. Preserve the
+            // cold-start allowance for slow devices and growing encode lag.
+            const stallMs = this.encoderWarm
+                ? Math.min(3000, Math.max(1500, 6 * this.encodeDelayMs)) : 3000;
+            if (this.waitingSince !== null && now - this.waitingSince >= stallMs) {
                 this._recoverEncoder();
                 return;
             }

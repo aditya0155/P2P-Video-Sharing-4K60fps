@@ -65,9 +65,9 @@ test('queue loss discards dependants up to a buffered IDR or requests one', () =
 
 const fs = require('node:fs');
 const vm = require('node:vm');
-function publisher(window = {}) {
+function publisher(window = {}, now = () => 5000) {
     vm.runInNewContext(fs.readFileSync(__dirname + '/studio_ingest_client.js', 'utf8'),
-        {window, performance: {now: () => 5000}, console});
+        {window, performance: {now}, console});
     const pub = window.StudioIngest.createPublisher({fps: 60});
     pub.running = true;
     return pub;
@@ -583,4 +583,30 @@ test('bad capture surfaces signal one failure instead of throwing through the he
         assert.equal(reasons.length,1);
         assert.match(reasons[0], unreadable ? /readable video/ : /surface lost/);
     }
+});
+
+test('warm recovery deadline respects cold start and prior encode latency', () => {
+    for (const [warm,delay,recover] of [[true,80,true],[false,0,false],[true,400,false]]) {
+        const pub = publisher();
+        pub.encoderWarm = warm;
+        pub.encodeDelayMs = delay;
+        pub.waitingSince = 3300;
+        let resets = 0;
+        pub._recoverEncoder = () => resets++;
+        pub._tick();
+        assert.equal(resets,Number(recover));
+    }
+});
+
+test('an isolated later stall is recoverable only after sustained output', () => {
+    let now = 1000;
+    const pub = publisher({},() => now);
+    pub.restartLocked = true;
+    const deliver = () => pub._onChunk({type:'key', timestamp:now*1000,byteLength:1,copyTo() {}});
+    deliver();
+    now += 65000;
+    for (let i=0;i<60;i++,now+=1000) deliver();
+    assert.equal(pub.restartLocked,true);
+    deliver();
+    assert.equal(pub.restartLocked,false);
 });
