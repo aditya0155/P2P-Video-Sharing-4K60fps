@@ -2997,8 +2997,14 @@ document.addEventListener('DOMContentLoaded', () => {
         
         console.log("[WebRTC] Starting connection sequence...");
         
+        // Until a peer exists, teardown/retry replaces the setup timer.
+        // Both failure paths also need this guard, including constructor errors.
+        const setupTimer = connectTimeout;
+        let pc = null;
+        const superseded = () => pc ? peerConnection !== pc : connectTimeout !== setupTimer;
         try {
             const iceServers = await fetchIceServers();
+            if (superseded()) return;
             console.log("[WebRTC] Creating RTCPeerConnection (iceServers:", iceServers.length, ")...");
             peerConnection = new RTCPeerConnection({
                 iceServers: iceServers,
@@ -3033,8 +3039,7 @@ document.addEventListener('DOMContentLoaded', () => {
             // the orphaned one could never be DELETEd. Binding the pc locally and
             // re-checking identity after every await makes a superseded attempt
             // a no-op instead of a saboteur.
-            const pc = peerConnection;
-            const superseded = () => peerConnection !== pc;
+            pc = peerConnection;
 
             console.log("[WebRTC] ICE config ready (iceServers:", peerConnection.getConfiguration().iceServers.length, "- host candidates, TURN relay when remote).");
 
@@ -3359,6 +3364,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     // Release the shared slot only while it still holds OUR
                     // handle. A newer attempt's cap must survive us.
                     if (gatherTimeout === gatherCap) gatherTimeout = null;
+                    clearTimeout(gatherCap);
                     gatherCap = null;
                     if (routablePoll) { clearTimeout(routablePoll); routablePoll = null; }
                     if (routableSettle) { clearTimeout(routableSettle); routableSettle = null; }
@@ -3412,17 +3418,10 @@ document.addEventListener('DOMContentLoaded', () => {
                 gatherOpen = true;
                 gatherCap = setTimeout(() => finish('6s cap reached'), 6000);
                 gatherTimeout = gatherCap;
-                pollRoutable();
+                // The final state change can precede listener registration.
+                checkState();
+                if (gatherOpen) pollRoutable();
             });
-            // The window owns its cap; clear it only if this attempt is still
-            // the one holding the shared slot. (finish() above normally already
-            // did, but the promise can resolve via a path that left it armed.)
-            if (gatherTimeout === gatherCap) {
-                clearTimeout(gatherCap);
-                gatherTimeout = null;
-            }
-            gatherCap = null;
-            gatherOpen = false;
             if (superseded()) {
                 console.log("[WebRTC] Gather window exited but a newer connection took over; not sending WHEP.");
                 return;
@@ -3464,60 +3463,48 @@ document.addEventListener('DOMContentLoaded', () => {
                 try { myAbortController.abort(); } catch (e) { /* already aborted */ }
             }, 10000);
             whepPostTimeout = myPostTimeout;
-            let response;
+            let answerSdp;
             try {
-                response = await fetch(activeWhepUrl, {
+                const response = await fetch(activeWhepUrl, {
                     method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/sdp'
-                    },
+                    headers: { 'Content-Type': 'application/sdp' },
                     body: finalOfferSdp,
                     signal: myAbortController.signal
                 });
+                console.log("[WHEP POST Response Status]:", response.status, response.statusText);
+
+                // Only a successful POST can create a reader. Never send a
+                // teardown to another origin or outside this stream's WHEP path.
+                let sessionUrl = null;
+                const location = response.ok && response.headers.get('Location');
+                if (location) {
+                    try {
+                        const resource = new URL(location, activeWhepUrl);
+                        if (resource.href.startsWith(activeWhepUrl + '/')) sessionUrl = resource.href;
+                    } catch (_) { /* a bad Location must not prevent playback */ }
+                }
+                if (superseded()) {
+                    if (sessionUrl && sessionUrl !== whepSessionUrl) {
+                        fetch(sessionUrl, { method: 'DELETE', keepalive: true }).catch(() => {});
+                    }
+                    return;
+                }
+                // Register the URL before awaiting the body so timeout or
+                // teardown can immediately release the reader.
+                whepSessionUrl = sessionUrl;
+                const body = await response.text();
+                if (superseded()) return;
+                if (!response.ok) {
+                    throw new Error(`WHEP signaling failed (Status ${response.status}): ${body}`);
+                }
+                answerSdp = body;
             } finally {
-                // Clear only our own handle, and release the shared slots only
-                // while they still hold it.
+                // The POST deadline includes the answer body, even if the
+                // server supplied headers immediately and then stalled.
                 clearTimeout(myPostTimeout);
                 if (whepPostTimeout === myPostTimeout) whepPostTimeout = null;
+                if (whepAbortController === myAbortController) whepAbortController = null;
             }
-
-            console.log("[WHEP POST Response Status]:", response.status, response.statusText);
-
-            // The POST is the longest await in this function. If the attempt was
-            // torn down while it was in flight, the answer that comes back
-            // belongs to a dead session: applying it (and recording its Location)
-            // would overwrite the live attempt's whepSessionUrl and orphan a
-            // MediaMTX reader this client can no longer DELETE.
-            if (superseded()) {
-                console.log("[WHEP POST] Answer discarded: a newer connection superseded this one.");
-                // We just made a reader on the server, so release it rather than
-                // leaking one per superseded attempt.
-                try {
-                    const staleLocation = response.headers.get('Location');
-                    if (staleLocation) {
-                        fetch(new URL(staleLocation, window.location.origin).href, { method: 'DELETE' })
-                            .catch(() => {});
-                    }
-                } catch (e) { /* best-effort */ }
-                return;
-            }
-
-            if (!response.ok) {
-                const errText = await response.text();
-                throw new Error(`WHEP signaling failed (Status ${response.status}): ${errText}`);
-            }
-
-            // Capture WHEP Location header for graceful session teardown
-            const locationHeader = response.headers.get('Location');
-            if (locationHeader) {
-                whepSessionUrl = new URL(locationHeader, window.location.origin).href;
-                console.log("[WebRTC] WHEP session resource URL recorded:", whepSessionUrl);
-            } else {
-                whepSessionUrl = null;
-            }
-
-            // Set remote SDP answer from MediaMTX
-            const answerSdp = await response.text();
             console.log("[WebRTC] Received SDP answer from MediaMTX.");
 
             console.log("[WebRTC] Setting remote description...");
@@ -3525,6 +3512,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 type: 'answer',
                 sdp: answerSdp
             }));
+            if (superseded() || isConnected) return;
             console.log("[WebRTC] Set remote description successfully! Waiting for media packets...");
 
             // Re-arm the connect watchdog to cover ICE ONLY, from the moment the
