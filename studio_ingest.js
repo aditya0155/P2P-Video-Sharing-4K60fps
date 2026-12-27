@@ -40,6 +40,7 @@
    ========================================================================== */
 
 const net = require('net');
+const os = require('node:os');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -302,6 +303,19 @@ function normaliseConfig(input) {
 
 function pipeName(id, suffix) {
     return `\\\\.\\pipe\\rydius_studio_${id}_${suffix}`;
+}
+
+// FFmpeg auto-detection can size multiple pools from the host CPU count
+// despite a smaller container quota. Frame-threaded H.264 decode adds one
+// frame of latency per extra thread. Keep presets and rate control intact.
+function relayThreadBudget(encoder, concurrency) {
+    if (encoder !== 'libx264' || !(concurrency > 0 && concurrency <= 2)) {
+        return {input: [], output: []};
+    }
+    return {
+        input: ['-threads:v', '1', '-filter_threads', '1'],
+        output: ['-threads:v', String(concurrency)]
+    };
 }
 
 function relayRateControl(encoder, config) {
@@ -1322,12 +1336,15 @@ function createStudioIngest(options = {}) {
         }
         session.videoEncoder = videoEncoder ? videoEncoder.name : 'copy';
         if (videoEncoder) {
+            const threads = relayThreadBudget(videoEncoder.name, os.availableParallelism?.());
+            args.unshift(...threads.input);
             // One-second GOPs match the browser's cadence, so a viewer who
             // joins mid-stream waits no longer than before. CBR plus a small
             // buffer is what makes the selected bitrate the rate that actually
             // leaves the host, not just the number on the slider.
             args.push(
                 '-c:v', videoEncoder.name,
+                ...threads.output,
                 ...videoEncoder.args,
                 ...relayRateControl(videoEncoder.name, config),
                 '-sc_threshold', '0',
@@ -1595,6 +1612,7 @@ module.exports = {
     normaliseConfig,
     createVideoTransportStream,
     relayRateControl,
+    relayThreadBudget,
     containsIdr,
     pacingDecision,
     videoNeedsResync,
