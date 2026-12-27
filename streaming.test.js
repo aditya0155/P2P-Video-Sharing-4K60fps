@@ -393,3 +393,17 @@ test('silent encoder restarts once, ignores obsolete callbacks and fails on repe
     assert.match(failure, /stalled again/);
     assert.equal(instances.length, 2);
 });
+
+test('healthy upload traffic cannot mask a blocked video or audio pipe', () => {
+    const now = 50000000;
+    const session = { config:{audio:true}, lastActivityUs:now,
+        videoProgressUs:now, audioProgressUs:0 };
+    assert.equal(relay.stalledPipe(session, now), 'audio');
+    session.config.audio = false;
+    assert.equal(relay.stalledPipe(session, now), null);
+    session.videoProgressUs = now - 45000000;
+    assert.equal(relay.stalledPipe(session, now), null);
+    session.audioProgressUs = now;
+    session.config.audio = true;
+    assert.equal(relay.stalledPipe(session, now + 1), 'video');
+});

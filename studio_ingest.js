@@ -124,6 +124,15 @@ const DEFAULT_RTSP_URL = 'rtsp://127.0.0.1:8554/live';
 // differences between this clock and the client's PTS are used, so the zero
 // point can be the process start.
 const hrtimeOrigin = process.hrtime.bigint();
+function stalledPipe(session, nowUs) {
+    // A live HTTP request or a healthy companion track can mask a dead
+    // publisher. Require progress into every configured FFmpeg input.
+    const limit = INGEST_STALL_MS * 1000;
+    if (nowUs - session.videoProgressUs > limit) return 'video';
+    if (session.config.audio && nowUs - session.audioProgressUs > limit) return 'audio';
+    return null;
+}
+
 function monotonicUs() {
     return Number((process.hrtime.bigint() - hrtimeOrigin) / 1000n);
 }
@@ -763,6 +772,7 @@ function createStudioIngest(options = {}) {
         while (session.pendingAudio.length) {
             const payload = session.pendingAudio.shift();
             session.pendingAudioBytes = Math.max(0, session.pendingAudioBytes - payload.length);
+            session.audioProgressUs = monotonicUs();
             if (!socket.write(payload)) {
                 session.audioBlocked = true;
                 socket.once('drain', () => {
@@ -863,6 +873,7 @@ function createStudioIngest(options = {}) {
             // A false write has already accepted THIS packet. Wait for
             // drain before removing another one from the timed queue. That
             // keeps late-drop and IDR repair in control of the backlog.
+            session.videoProgressUs = nowUs;
             if (!socket.write(session.muxVideo(item.payload, item.ptsUs))) {
                 session.pipeBackpressure++;
                 session.videoBlocked = true;
@@ -1000,9 +1011,15 @@ function createStudioIngest(options = {}) {
         // perfectly healthy session and kill its publisher (black screen for
         // every viewer) with no restart until the operator noticed.
         session.lastActivityUs = monotonicUs();
+        session.videoProgressUs = session.audioProgressUs = session.lastActivityUs;
         session.stallTimer = setInterval(() => {
             if (monotonicUs() - session.lastActivityUs > INGEST_STALL_MS * 1000) {
                 failSession(session, 'The browser stopped sending data.');
+                return;
+            }
+            const stalled = stalledPipe(session, monotonicUs());
+            if (stalled) {
+                failSession(session, `The ${stalled} input to FFmpeg stopped progressing.`);
             }
         }, 5000);
         if (session.stallTimer.unref) session.stallTimer.unref();
@@ -1563,6 +1580,7 @@ function createStudioIngest(options = {}) {
 }
 
 module.exports = {
+    stalledPipe,
     createStudioIngest,
     createFrameReader,
     repairVideoQueue,
