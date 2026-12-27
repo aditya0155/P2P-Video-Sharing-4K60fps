@@ -517,6 +517,9 @@
             this.encoder = null;
             this.canvas = null;
             this.context2d = null;
+            this.nativeRetryAt = 0;
+            this.captureMissingSince = null;
+            this.captureSkipped = 0;
             this.timer = null;
             this.statusTimer = null;
             this.heartbeat = null;
@@ -682,18 +685,31 @@
             this._fail(`The H.264 encoder failed: ${message}`);
         }
 
-        // Produces the frame to encode. The capture is drawn into a fixed
-        // canvas so scaling and letterboxing happen once, on the GPU, and the
-        // encoder always receives a frame of exactly the configured size.
+        // A matching native surface needs no staging buffer. Allocate the
+        // 4K RGBA canvas only when scaling, letterboxing or falling back.
+        _ensureCanvas() {
+            if (this.context2d) return;
+            this.canvas = new global.OffscreenCanvas(this.width, this.height);
+            this.context2d = this.canvas.getContext('2d', { alpha: false, desynchronized: true });
+            if (!this.context2d) {
+                throw new Error('Could not create the video canvas.');
+            }
+            this.context2d.imageSmoothingEnabled = true;
+            this.context2d.imageSmoothingQuality = 'medium';
+            this.context2d.fillStyle = '#000';
+            this.context2d.fillRect(0, 0, this.width, this.height);
+        }
+
         _frameForEncode(timestamp, duration) {
             const video = this.video;
             const sourceWidth = video ? video.videoWidth : 0;
             const sourceHeight = video ? video.videoHeight : 0;
-            if (!sourceWidth || !sourceHeight) return null;
+            if (!sourceWidth || !sourceHeight || video.readyState < 2) return null;
 
             // When capture and output match, retain the browser's native
             // video surface. Avoid an extra YUV -> RGB -> YUV round trip.
-            if (sourceWidth === this.width && sourceHeight === this.height && !this.canvasOnly) {
+            if (sourceWidth === this.width && sourceHeight === this.height && !this.canvasOnly
+                    && timestamp >= this.nativeRetryAt) {
                 try {
                     const native = new global.VideoFrame(video, { timestamp, duration });
                     if (native.timestamp === timestamp && native.displayWidth === this.width
@@ -703,9 +719,11 @@
                     }
                     native.close();
                     this.canvasOnly = true;
-                } catch (_) {
-                    // Some browsers only support canvas-backed input.
-                    this.canvasOnly = true;
+                } catch (error) {
+                    // A transient unreadable frame during a monitor switch
+                    // must not permanently force a full-frame RGB conversion.
+                    if (error?.name === 'InvalidStateError') this.nativeRetryAt = timestamp + 250000;
+                    else this.canvasOnly = true;
                 }
             }
 
@@ -718,6 +736,7 @@
             const x = Math.floor((this.width - drawWidth) / 2);
             const y = Math.floor((this.height - drawHeight) / 2);
 
+            this._ensureCanvas();
             const ctx = this.context2d;
             if (x !== 0 || y !== 0) {
                 ctx.fillStyle = '#000';
@@ -845,8 +864,23 @@
                 const slotUs = Math.round(slot * frameUs);
                 const timestamp = slotUs + 1;
                 const duration = Math.round((slot + 1) * frameUs) - slotUs;
-                const frame = this._frameForEncode(timestamp, duration);
-                if (!frame) continue;
+                let frame;
+                try {
+                    frame = this._frameForEncode(timestamp, duration);
+                } catch (error) {
+                    this._fail(`Could not prepare a video frame: ${error.message || error}`);
+                    return;
+                }
+                if (!frame) {
+                    this.captureSkipped++;
+                    if (this.captureMissingSince === null) this.captureMissingSince = now;
+                    if (now - this.captureMissingSince >= 5000) {
+                        this._fail('Screen capture stopped delivering readable video frames.');
+                        return;
+                    }
+                    continue;
+                }
+                this.captureMissingSince = null;
                 const keyFrame = this.forceKeyframe
                     || this.frameIndex === 0
                     || (now - this.lastKeyAt) >= KEYFRAME_INTERVAL_MS;
@@ -1397,6 +1431,8 @@
                 try { this.encoder.close(); } catch (err) { /* already closed */ }
             }
             this.encoder = null;
+            this.canvas = null;
+            this.context2d = null;
             if (this.audioNode) {
                 try { this.audioInput.disconnect(this.audioNode); } catch (err) { /* already gone */ }
                 try { this.audioNode.disconnect(); } catch (err) { /* disconnected */ }
@@ -1446,16 +1482,6 @@
                 throw new Error(`This machine cannot encode H.264 at ${this.width}×${this.height} and ${this.fps} fps. Try a lower resolution or frame rate.`);
             }
             this.encoderConfig = config;
-
-            this.canvas = new global.OffscreenCanvas(this.width, this.height);
-            this.context2d = this.canvas.getContext('2d', { alpha: false, desynchronized: true });
-            if (!this.context2d) {
-                throw new Error('Could not create the video canvas.');
-            }
-            this.context2d.imageSmoothingEnabled = true;
-            this.context2d.imageSmoothingQuality = 'medium';
-            this.context2d.fillStyle = '#000';
-            this.context2d.fillRect(0, 0, this.width, this.height);
 
             try {
                 this._openEncoder(config);
@@ -1663,6 +1689,8 @@
                 encoderSkipped: this.encoderSkipped,
                 encoderRestarts: this.encoderRestarts,
                 directFrames: this.directFrames,
+                captureSkipped: this.captureSkipped,
+                stagingCanvas: Boolean(this.canvas),
                 inFlight: this.pendingTimestamps.length,
                 encodeDelayMs: Math.round(this.encodeDelayMs),
                 overloaded: this.overloaded,

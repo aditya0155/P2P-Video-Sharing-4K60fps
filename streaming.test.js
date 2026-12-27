@@ -530,3 +530,57 @@ test('failed stats require independent presentation failure, and fresh frames pr
     await env.statsInterval();
     assert.equal(switches,1);
 });
+
+test('native capture allocates no staging surface, recovers after a monitor switch', () => {
+    let buffers = 0, native = 0, transient = false, draws = 0;
+    const video = {videoWidth:1920,videoHeight:1080,readyState:4};
+    const pub = publisher({
+        OffscreenCanvas:class {
+            constructor() {buffers++;}
+            getContext() {return {fillRect() {},drawImage() {draws++;}};}
+        },
+        VideoFrame:class {
+            constructor(source, opts) {
+                if (source === video) {
+                    native++;
+                    if (transient) throw Object.assign(Error('changing monitor'),{name:'InvalidStateError'});
+                }
+                Object.assign(this,{timestamp:opts.timestamp,displayWidth:1920,displayHeight:1080});
+            }
+            close() {}
+        }
+    });
+    pub.video = video;
+    pub._frameForEncode(1,16667).close();
+    assert.equal(buffers,0);
+    transient = true;
+    pub._frameForEncode(16668,16667).close();
+    transient = false;
+    pub._frameForEncode(33335,16667).close();
+    assert.equal(native,2);
+    assert.equal(buffers,1);
+    assert.equal(draws,2);
+    pub._frameForEncode(300001,16667).close();
+    assert.equal(pub.directFrames,2);
+    video.videoWidth = 1280;
+    pub._frameForEncode(316668,16667).close();
+    assert.equal(draws,3);
+    assert.equal(buffers,1);
+});
+
+test('bad capture surfaces signal one failure instead of throwing through the heartbeat', () => {
+    for (const unreadable of [false,true]) {
+        const pub = publisher();
+        pub.encoder = {state:'configured',encodeQueueSize:0,encode:assert.fail};
+        const reasons = [];
+        pub._fail = message => reasons.push(message);
+        pub.captureMissingSince = 0;
+        pub._frameForEncode = () => {
+            if (unreadable) return null;
+            throw Error('surface lost');
+        };
+        pub._tick();
+        assert.equal(reasons.length,1);
+        assert.match(reasons[0], unreadable ? /readable video/ : /surface lost/);
+    }
+});
