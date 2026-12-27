@@ -191,7 +191,6 @@ document.addEventListener('DOMContentLoaded', () => {
     let connectionStartTime = 0;
     let connectTimeout = null;           // 26s connection watchdog timer
     let statsInterval = null;
-    let statsTickInFlight = false;      // Overlap guard: a slow getStats() must not double-count deltas
     let streamActiveCheckTimeout = null;
     let lastBytesReceived = 0;
     let lastFramesDecodedCount = 0;
@@ -2064,14 +2063,24 @@ document.addEventListener('DOMContentLoaded', () => {
         const OUTLIER_RATIO = 3;   // >3x the established mean is a stall, not jitter
         if (typeof gapMs !== 'number' || !Number.isFinite(gapMs) || gapMs <= 0) return window;
         if (gapMs >= MAX_STALL_MS) return window;
-        if (window.length >= 8) {
-            let sum = 0;
-            for (const g of window) sum += g;
-            const mean = sum / window.length;
-            if (mean > 0 && gapMs > mean * OUTLIER_RATIO) return window;   // outlier
+        // The consumers only use mean and absolute deviation, so order
+        // inside the ring is immaterial. Keep the sum with its own window.
+        if (window.sumMs === undefined) {
+            window.sumMs = window.reduce((sum, n) => sum + n, 0);
+            window.cursor = 0;
         }
-        const next = window.concat(gapMs);
-        return next.length > WINDOW ? next.slice(next.length - WINDOW) : next;
+        if (window.length >= 8 && gapMs > window.sumMs / window.length * OUTLIER_RATIO) {
+            return window;
+        }
+        if (window.length === WINDOW) {
+            window.sumMs -= window[window.cursor];
+            window[window.cursor] = gapMs;
+            window.cursor = (window.cursor + 1) % WINDOW;
+        } else {
+            window.push(gapMs);
+        }
+        window.sumMs += gapMs;
+        return window;
     }
 
     function resetPresentationEvenness() {
@@ -4738,7 +4747,11 @@ document.addEventListener('DOMContentLoaded', () => {
         // the loop (re)starts must establish fresh baselines instead of
         // publishing a quality reading that describes the throttle.
         presentationRebasePending = true;
-        statsInterval = setInterval(async () => {
+        // Every resume/reconnect owns a separate guard. A pending request
+        // from a hidden tab must neither block nor unlock the next loop.
+        let statsTickInFlight = false;
+        let missingVideoSince = null;
+        const loop = setInterval(async () => {
             // Capture the connection this tick is FOR. The interval callback is
             // async and setInterval does not wait for it, so a teardown can land
             // while getStats() is in flight. getStats() on a CLOSING
@@ -4751,7 +4764,7 @@ document.addEventListener('DOMContentLoaded', () => {
             // session's counters as the baseline. Nothing throws, so it was
             // invisible; it is a state-corruption window on every teardown path.
             const pc = peerConnection;
-            if (!pc || pc.connectionState !== 'connected') return;
+            if (statsInterval !== loop || !pc || pc.connectionState !== 'connected') return;
 
             // A slow getStats() (low-end receiver under decode load — the
             // exact viewer this session is trying to protect) must not let
@@ -4780,7 +4793,14 @@ document.addEventListener('DOMContentLoaded', () => {
             statsTickInFlight = true;
 
             try {
-                const stats = await pc.getStats();
+                let deadline;
+                const stats = await Promise.race([
+                    pc.getStats(),
+                    new Promise(resolve => {
+                        deadline = setTimeout(() => resolve(null), 5000);
+                    })
+                ]).finally(() => clearTimeout(deadline));
+                if (statsInterval !== loop || !stats) return;
                 // The world may have moved on across that await. Bail rather than
                 // publish a dead session's counters into a live one's state.
                 if (pc !== peerConnection || pc.connectionState !== 'connected'
@@ -4857,6 +4877,29 @@ document.addEventListener('DOMContentLoaded', () => {
                     }
                     if (hudVideoState) hudVideoState.innerText = `${playState} · ${stateText}`;
                     if (hudResolution) hudResolution.innerText = player.videoWidth > 0 ? `${player.videoWidth}x${player.videoHeight}` : "--";
+                }
+
+                // An ICE connection can have NO inbound video report at
+                // all. Require sustained absence after a working stream, so
+                // one incomplete stats sample cannot cause a teardown.
+                const decoded = videoStats && videoStats.framesDecoded;
+                if (!viewerActiveNow || videoStats) missingVideoSince = null;
+                else if (missingVideoSince === null) missingVideoSince = performance.now();
+                const absent = missingVideoSince !== null && performance.now() - missingVideoSince >= 10000;
+                const black = decoded === 0 && performance.now() - connectionStartTime > 10000;
+                if (viewerActiveNow && !viewerPausedByChoice && (absent || black)) {
+                    if (noMediaRejoinCount < 4) {
+                        noMediaRejoinCount += 1;
+                        if (noMediaRejoinCount <= 3) {
+                            switchRendition(activeStreamPath,
+                                'No video arrived on this session — rejoining at the live edge…');
+                            return;
+                        }
+                        addSystemMessage('⚠️ Still no video after several rejoin attempts — this broadcast may be '
+                            + 'incompatible with this browser. Try reloading the page or another browser.');
+                    }
+                } else if (decoded > 0) {
+                    noMediaRejoinCount = 0;
                 }
 
                 if (videoStats) {
@@ -4971,30 +5014,6 @@ document.addEventListener('DOMContentLoaded', () => {
                         at: snapTime
                     };
                     if (hudFrames) hudFrames.innerText = `${decoded} / ${dropped} (Recv:${received})`;
-
-                    // Connected-but-black limbo: the WHEP handshake and ICE
-                    // both succeeded yet no frame EVER decoded — the publisher
-                    // vanished between the status probe and the handshake, or
-                    // the offered codec cannot decode on this device. The
-                    // freeze watchdog cannot fire here (it needs bytes to flow
-                    // AND at least one decoded frame), so this state would sit
-                    // black forever. Rejoin the session, capped so a genuinely
-                    // broken broadcast cannot rejoin in an unbounded loop.
-                    if (viewerActiveNow && decoded === 0 && performance.now() - connectionStartTime > 10000) {
-                        noMediaRejoinCount += 1;
-                        if (noMediaRejoinCount <= 3) {
-                            console.warn('[FreezeGuard] No video frame decoded 10s after connecting — rejoining the session.');
-                            switchRendition(activeStreamPath,
-                                'No video arrived on this session — rejoining at the live edge…');
-                            return;
-                        }
-                        if (noMediaRejoinCount === 4) {
-                            addSystemMessage('⚠️ Still no video after several rejoin attempts — this broadcast may be '
-                                + 'incompatible with this browser. Try reloading the page or another browser.');
-                        }
-                    } else if (decoded > 0) {
-                        noMediaRejoinCount = 0;
-                    }
 
                     // Sustained frame-drop pressure means decode/render is losing to
                     // everything else on the GPU; maybeAutoPerfMode() strips the
@@ -5561,6 +5580,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 statsTickInFlight = false;
             }
         }, 1000);
+        statsInterval = loop;
     }
 
     function stopTelemetry() {
@@ -5764,10 +5784,14 @@ document.addEventListener('DOMContentLoaded', () => {
                 // (it is a cumulative count) but do not measure cadence while
                 // inactive; noteViewerActive() establishes a fresh baseline.
                 if (viewerIsActive() && metadata && Number.isFinite(metadata.mediaTime)) {
+                    // Callback dispatch can be delayed by unrelated main-thread
+                    // work. Measure the compositor schedule when available.
+                    const displayAt = Number.isFinite(metadata.expectedDisplayTime)
+                        ? metadata.expectedDisplayTime : now;
                     if (lastMediaTimeSec !== null) {
-                        const wallSec = (now - lastFramePresentAt) / 1000;
+                        const wallSec = (displayAt - lastFramePresentAt) / 1000;
                         const mediaDelta = metadata.mediaTime - lastMediaTimeSec;
-                        lastFrameGapMs = now - lastFramePresentAt;
+                        lastFrameGapMs = displayAt - lastFramePresentAt;
                         // Fold the inter-frame gap into the evenness window. This
                         // is the only place in the file that can observe the
                         // SPACING of presented frames, and spacing is what "not
@@ -5789,7 +5813,7 @@ document.addEventListener('DOMContentLoaded', () => {
                         }
                     }
                     lastMediaTimeSec = metadata.mediaTime;
-                    lastFramePresentAt = now;
+                    lastFramePresentAt = displayAt;
                 }
                 frozenSince = 0;
                 if (isConnected) {

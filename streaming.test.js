@@ -113,3 +113,34 @@ test('codec-internal work stays bounded even when encodeQueueSize is zero', () =
     pub._onChunk({type:'key', timestamp:4800000, byteLength:1, copyTo() {}});
     assert.equal(pub.pendingTimestamps.length, 0);
 });
+
+test('resumed telemetry ignores obsolete requests and recovers when video reports never appear', async () => {
+    const source = fs.readFileSync(__dirname + '/app.js', 'utf8');
+    const body = source.slice(source.indexOf('    function beginStatsLoop()'),
+        source.indexOf('    function stopTelemetry()'));
+    let now = 0, requests = 0, switches = 0, releases = 0, resolveOld;
+    const sandbox = {
+        setInterval: fn => fn, clearInterval() {}, setTimeout: () => 1, clearTimeout,
+        statsInterval:null, performance:{now: () => now}, console:{error: assert.fail},
+        peerConnection: {connectionState:'connected', getStats() {
+            requests++;
+            return requests === 1 ? new Promise(r => {resolveOld = r;}) : Promise.resolve(new Map());
+        }},
+        isConnected:true, player:null, viewerPausedByChoice:false,
+        viewerIsActive:() => true, viewerMeasurementValid:() => true, measureAudioStats() {},
+        activeStreamPath:'live', noMediaRejoinCount:0, connectionStartTime:0, hudRoute:null, hudLatency:{}, streamRtt:null,
+        superviseAdaptiveBuffer() { releases++; }, switchRendition() { switches++; }
+    };
+    vm.runInNewContext(body, sandbox);
+    sandbox.beginStatsLoop();
+    const old = sandbox.statsInterval();
+    sandbox.beginStatsLoop();
+    await sandbox.statsInterval();
+    resolveOld(new Map());
+    await old;
+    assert.equal(requests, 2);
+    assert.equal(releases, 1);
+    now = 10001;
+    await sandbox.statsInterval();
+    assert.equal(switches, 1);
+});

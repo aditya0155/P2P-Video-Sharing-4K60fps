@@ -36,6 +36,8 @@ LAUNCHER_PATH = ROOT / "start_host.ps1"
 MEDIAMTX_PATH = Path(os.environ.get("TEST_MEDIAMTX", ROOT / "mediamtx_win" / "mediamtx.exe"))
 BUNDLED_FFMPEG = (ROOT / "ffmpeg_win" / "ffmpeg-n8.1-latest-win64-gpl-shared-8.1"
                   / "bin" / "ffmpeg.exe")
+if os.environ.get("TEST_FFMPEG"):
+    BUNDLED_FFMPEG = Path(os.environ["TEST_FFMPEG"])
 # The browser broadcaster ("Rydius Studio"). Separate files from the player so
 # the player's own load path and its tests are untouched by this feature.
 BROADCAST_HTML_PATH = ROOT / "broadcast.html"
@@ -3100,9 +3102,9 @@ class StudioPageChecks(_SiteUnderTest):
         versions = set(re.findall(
             r"/streaming/(?:studio\.css|studio\.js|studio_ingest_client\.js)\?v=([^\"']+)",
             self.studio_html))
-        self.assertEqual(versions, {"3.0.7"},
+        self.assertEqual(versions, {"3.0.8"},
                          "studio assets must share one cache version, got {}".format(versions))
-        self.assertIn('href="/streaming/studio?v=3.0.7"', self.html)
+        self.assertIn('href="/streaming/studio?v=3.0.8"', self.html)
 
     def test_studio_match_source_clears_the_existing_resolution_cap(self):
         run_js_check(self, "studio-match-source-clears-the-existing-resolution-cap")
@@ -3755,7 +3757,7 @@ class StudioRelayChecks(unittest.TestCase):
         )
 
     def test_timestamped_pipe_keeps_capture_cadence_and_missing_slots(self):
-        ffprobe = BUNDLED_FFMPEG.with_name("ffprobe.exe")
+        ffprobe = BUNDLED_FFMPEG.with_name("ffprobe" + BUNDLED_FFMPEG.suffix)
         if not BUNDLED_FFMPEG.is_file() or not ffprobe.is_file():
             self.skipTest("bundled ffmpeg and ffprobe required")
         raw = subprocess.run(
