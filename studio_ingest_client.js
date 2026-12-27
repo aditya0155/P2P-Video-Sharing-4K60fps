@@ -564,6 +564,8 @@
             this.directFrames = 0;
             this.pendingTimestamps = [];
             this.lastOutputAt = 0;
+            this.waitingSince = null;
+            this.encoderRestarts = 0;
             this.serverDropped = 0;
             this.audioOpen = false;
             this.audioOriginUs = null;
@@ -637,6 +639,7 @@
             while (this.pendingTimestamps.length && this.pendingTimestamps[0] <= chunk.timestamp) {
                 this.pendingTimestamps.shift();
             }
+            this.waitingSince = this.pendingTimestamps.length ? this.lastOutputAt : null;
             const isKey = chunk.type === 'key';
             const age = Math.max(0, performance.now() - this.startedAt - chunk.timestamp / 1000);
             // A keyframe spike can fill a healthy GPU queue briefly. Only
@@ -727,6 +730,41 @@
             return new global.VideoFrame(this.canvas, { timestamp, duration });
         }
 
+        _openEncoder(config) {
+            const encoder = new global.VideoEncoder({
+                output: chunk => {
+                    if (encoder === this.encoder) this._onChunk(chunk);
+                },
+                error: err => {
+                    if (encoder === this.encoder) this._onEncoderError(err);
+                }
+            });
+            this.encoder = encoder;
+            encoder.configure(config);
+        }
+
+        // A wedged hardware codec can accept requests indefinitely without
+        // delivering output. Recovery probes must not extend this deadline.
+        _recoverEncoder() {
+            if (this.encoderRestarts) {
+                this._fail('H.264 output stalled again after restarting the encoder.');
+                return;
+            }
+            this.encoderRestarts++;
+            const old = this.encoder;
+            this.encoder = null;
+            try { old.close(); } catch (_) { /* already closed */ }
+            this.pendingTimestamps.length = 0;
+            this.waitingSince = null;
+            this.encoderWarm = false;
+            this.forceKeyframe = true;
+            try {
+                this._openEncoder(this.encoderConfig);
+            } catch (err) {
+                this._onEncoderError(err);
+            }
+        }
+
         _tick() {
             if (!this.running) return;
             const now = performance.now();
@@ -734,6 +772,10 @@
             const elapsedSlots = latestSlot - this.lastVideoSlot;
             if (elapsedSlots < 1) return;
 
+            if (this.waitingSince !== null && now - this.waitingSince >= 3000) {
+                this._recoverEncoder();
+                return;
+            }
             const encoder = this.encoder;
             if (!encoder || encoder.state !== 'configured') return;
             this.lastVideoSlot = latestSlot;
@@ -787,6 +829,7 @@
                     if (this.audioEnabled && this.audioOriginUs === null) {
                         this.audioOriginUs = Math.round(this.audioContext.currentTime * 1e6);
                     }
+                    if (this.waitingSince === null) this.waitingSince = now;
                     this.pendingTimestamps.push(timestamp);
                     encoder.encode(frame, { keyFrame });
                 } catch (err) {
@@ -1342,11 +1385,7 @@
             this.context2d.fillRect(0, 0, this.width, this.height);
 
             try {
-                this.encoder = new global.VideoEncoder({
-                    output: (chunk) => this._onChunk(chunk),
-                    error: (err) => this._onEncoderError(err)
-                });
-                this.encoder.configure(config);
+                this._openEncoder(config);
             } catch (err) {
                 this._closeLocal();
                 throw new Error(`Could not start the H.264 encoder: ${(err && err.message) || err}`);
@@ -1547,6 +1586,7 @@
                 droppedVideo: this.droppedVideo,
                 droppedAudio: this.droppedAudio,
                 encoderSkipped: this.encoderSkipped,
+                encoderRestarts: this.encoderRestarts,
                 directFrames: this.directFrames,
                 inFlight: this.pendingTimestamps.length,
                 encodeDelayMs: Math.round(this.encodeDelayMs),

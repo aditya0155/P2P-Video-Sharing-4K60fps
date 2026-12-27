@@ -65,8 +65,7 @@ test('queue loss discards dependants up to a buffered IDR or requests one', () =
 
 const fs = require('node:fs');
 const vm = require('node:vm');
-function publisher() {
-    const window = {};
+function publisher(window = {}) {
     vm.runInNewContext(fs.readFileSync(__dirname + '/studio_ingest_client.js', 'utf8'),
         {window, performance: {now: () => 5000}, console});
     const pub = window.StudioIngest.createPublisher({fps: 60});
@@ -364,4 +363,33 @@ test('mid-body disconnect and lost ACK commit each PCM frame once in order', () 
     assert.equal(next.status,200);
     assert.deepEqual(session.pendingAudio.map(item => item[0]),[0,1,2,3]);
     assert.equal(upload(0).status,409);
+});
+
+test('silent encoder restarts once, ignores obsolete callbacks and fails on repeat', () => {
+    const instances = [];
+    const pub = publisher({VideoEncoder: class {
+        constructor(callbacks) { this.callbacks = callbacks; instances.push(this); }
+        configure(config) { this.config = config; this.state = 'configured'; }
+        close() { this.state = 'closed'; }
+    }});
+    pub.encoderConfig = {bitrate: 4000000};
+    pub._openEncoder(pub.encoderConfig);
+    pub.forceKeyframe = false;
+    pub.waitingSince = 1000;
+    pub.lastOutputAt = 4900; // a recent probe, no real output
+    pub.pendingTimestamps.push(1000000);
+    pub._fail = assert.fail;
+    pub._tick();
+    assert.equal(instances[0].state, 'closed');
+    assert.equal(instances[1].config, pub.encoderConfig);
+    assert.equal(pub.pendingTimestamps.length, 0);
+    assert.equal(pub.forceKeyframe, true);
+    instances[0].callbacks.error(Error('old codec'));
+    instances[0].callbacks.output({type:'key', copyTo:assert.fail});
+    pub.waitingSince = 1000;
+    let failure;
+    pub._fail = message => { failure = message; };
+    pub._tick();
+    assert.match(failure, /stalled again/);
+    assert.equal(instances.length, 2);
 });
