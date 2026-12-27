@@ -53,9 +53,6 @@ const HEADER_BYTES = 13;
 // A single encoded access unit at 4K is well under 4 MB; this is a sanity
 // bound on a hostile length prefix, not a codec limit.
 const MAX_FRAME_BYTES = 8 * 1024 * 1024;
-// The browser paces itself. This only stops a broken or hostile writer from
-// growing the parse buffer without bound.
-const MAX_BUFFERED_BYTES = 16 * 1024 * 1024;
 // ffmpeg reads the video pipe continuously. If this much is queued, the relay
 // is behind, and a frame is not worth an ever-growing latency: drop it and let
 // the client's next keyframe repair the reference chain.
@@ -491,6 +488,47 @@ function videoNeedsResync(nowUs, mediaStartUs, firstPtsUs, headPtsUs, queuedFram
     const newest = Number.isFinite(newestPtsUs) ? newestPtsUs : headPtsUs;
     const dueUs = mediaStartUs + (newest - firstPtsUs);
     return nowUs - dueUs > lateUs;
+}
+
+// A POST is an ordered sequence of complete frames. Keep only one partial
+// frame, copying each fragment once even when a large IDR spans many reads.
+function createFrameReader(onFrame) {
+    const header = Buffer.allocUnsafe(HEADER_BYTES);
+    let used = 0;
+    let payload = null;
+    let filled = 0;
+    return {
+        get partial() { return used !== 0; },
+        push(chunk) {
+            let offset = 0;
+            while (offset < chunk.length) {
+                if (used < HEADER_BYTES) {
+                    const count = Math.min(HEADER_BYTES - used, chunk.length - offset);
+                    chunk.copy(header, used, offset, offset + count);
+                    used += count;
+                    offset += count;
+                    if (used < HEADER_BYTES) return;
+                }
+                const length = header.readUInt32BE(1);
+                if (length > MAX_FRAME_BYTES) throw new RangeError(
+                    `Protocol error: frame length ${length} exceeds the limit.`);
+                const count = Math.min(length - filled, chunk.length - offset);
+                if (!payload && count === length) {
+                    payload = chunk.subarray(offset, offset + count);
+                } else {
+                    if (!payload) payload = Buffer.allocUnsafe(length);
+                    chunk.copy(payload, filled, offset, offset + count);
+                }
+                offset += count;
+                filled += count;
+                if (filled < length) return;
+                const keepReading = onFrame(header[0], payload, Number(header.readBigUInt64BE(5)));
+                used = filled = 0;
+                payload = null;
+                if (keepReading === false) return;
+            }
+        }
+    };
 }
 
 function createStudioIngest(options = {}) {
@@ -934,7 +972,15 @@ function createStudioIngest(options = {}) {
         }
         session.lastActivityUs = monotonicUs();
 
-        let pending = Buffer.alloc(0);
+        if (session.uploading) {
+            writeJson(res, 409, { error: 'Another batch is still uploading.' });
+            req.resume();
+            return;
+        }
+        session.uploading = true;
+        const release = () => { session.uploading = false; };
+        req.once('end', release);
+        req.once('aborted', release);
         let responded = false;
         let frames = 0;
 
@@ -947,46 +993,29 @@ function createStudioIngest(options = {}) {
             req.resume();
         }
 
+        const reader = createFrameReader((type, payload, ptsUs) => {
+            dispatchFrame(session, type, payload, ptsUs);
+            frames += 1;
+            if (session.state !== 'live') {
+                reject(409, session.error || `Session is ${session.state}.`);
+                return false;
+            }
+            return true;
+        });
         req.on('data', (chunk) => {
-            if (responded) return;
+            if (responded || session.stopping) return;
             session.lastActivityUs = monotonicUs();
-            pending = pending.length ? Buffer.concat([pending, chunk]) : chunk;
-
-            let offset = 0;
-            while (pending.length - offset >= HEADER_BYTES) {
-                const type = pending[offset];
-                const length = pending.readUInt32BE(offset + 1);
-                if (length > MAX_FRAME_BYTES) {
-                    failSession(session, `Protocol error: frame length ${length} exceeds the limit.`);
-                    reject(400, session.error);
-                    return;
-                }
-                if (pending.length - offset < HEADER_BYTES + length) break;
-                const ptsUs = Number(pending.readBigUInt64BE(offset + 5));
-                const payload = pending.subarray(offset + HEADER_BYTES, offset + HEADER_BYTES + length);
-                dispatchFrame(session, type, payload, ptsUs);
-                frames += 1;
-                offset += HEADER_BYTES + length;
-                if (session.state !== 'live') {
-                    reject(409, session.error || `Session is ${session.state}.`);
-                    return;
-                }
-            }
-
-            if (offset >= pending.length) {
-                pending = Buffer.alloc(0);
-            } else if (offset > 0) {
-                pending = pending.subarray(offset);
-            }
-            if (pending.length > MAX_BUFFERED_BYTES) {
-                failSession(session, 'Protocol error: receive buffer overflow.');
+            try {
+                reader.push(chunk);
+            } catch (err) {
+                failSession(session, err.message);
                 reject(400, session.error);
             }
         });
 
         req.on('end', () => {
             if (responded) return;
-            if (pending.length) {
+            if (reader.partial) {
                 reject(400, 'Protocol error: a batch ended in the middle of a frame.');
                 return;
             }
@@ -1429,6 +1458,7 @@ function createStudioIngest(options = {}) {
 
 module.exports = {
     createStudioIngest,
+    createFrameReader,
     normaliseConfig,
     createVideoTransportStream,
     relayRateControl,
