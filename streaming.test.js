@@ -463,3 +463,24 @@ test('a stranded ACK can only be confirmed by matching live session, sequence an
     pub._confirmUpload(status);
     assert.ok(abort.signal.aborted && pub.pendingAck.confirmed);
 });
+
+test('a dead audio worklet cannot leave a video-only zombie publisher', () => {
+    for (const error of [false,true]) {
+        const pub = publisher();
+        pub.audioEnabled = true;
+        pub.audioProcessorFailed = error;
+        pub.lastPcmAt = error ? 4999 : -1;
+        let failure;
+        pub._fail = message => {failure = message;};
+        pub._tick();
+        assert.match(failure,/Audio capture stopped/);
+    }
+    const pub = publisher();
+    pub._fail = assert.fail;
+    pub.audioEnabled = true;
+    pub.lastPcmAt = 0;
+    pub._tick();
+    pub.lastPcmAt = -1;
+    pub.audioEnabled = false;
+    pub._tick();
+});

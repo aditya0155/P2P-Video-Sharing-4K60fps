@@ -506,7 +506,10 @@ document.addEventListener('DOMContentLoaded', () => {
             // the video for the whole broadcast.
             audioContext = new (window.AudioContext || window.webkitAudioContext)({
                 sampleRate: 48000,
-                latencyHint: 'interactive'
+                // This graph feeds a muted sink, not a local monitor. A
+                // 50 ms render buffer tolerates video encode/GC preemption
+                // without starving the PCM clock. Worklet packets stay 10 ms.
+                latencyHint: 0.05
             });
         } catch (err) {
             try {

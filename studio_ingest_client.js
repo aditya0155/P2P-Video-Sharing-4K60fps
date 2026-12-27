@@ -569,6 +569,8 @@
             this.serverDropped = 0;
             this.audioOpen = false;
             this.audioOriginUs = null;
+            this.lastPcmAt = null;
+            this.audioProcessorFailed = false;
             this.audioPreroll = [];
             this.lastStatus = null;
             this.statusFailures = 0;
@@ -776,6 +778,13 @@
             const elapsedSlots = latestSlot - this.lastVideoSlot;
             if (elapsedSlots < 1) return;
 
+            // The relay cannot produce the configured A/V stream without
+            // PCM. Do not leave the host reporting Live on video traffic alone.
+            if (this.audioEnabled && (this.audioProcessorFailed ||
+                    (this.lastPcmAt !== null && now - this.lastPcmAt > 5000))) {
+                this._fail('Audio capture stopped. Restart the broadcast or select video only.');
+                return;
+            }
             if (this.waitingSince !== null && now - this.waitingSince >= 3000) {
                 this._recoverEncoder();
                 return;
@@ -848,6 +857,7 @@
                 try {
                     if (!this.pendingTimestamps.length) this.lastOutputAt = now;
                     if (this.audioEnabled && this.audioOriginUs === null) {
+                        this.lastPcmAt = now;
                         this.audioOriginUs = Math.round(this.audioContext.currentTime * 1e6);
                     }
                     if (this.waitingSince === null) this.waitingSince = now;
@@ -1272,6 +1282,9 @@
             this.audioNode = node;
             this.audioSink = sink;
 
+            node.onprocessorerror = () => {
+                if (this.audioNode === node) this.audioProcessorFailed = true;
+            };
             node.port.onmessage = event => this._onPcm(event.data);
         }
 
@@ -1280,6 +1293,7 @@
                     || message.format !== 's16le' || !message.buffer
                     || message.buffer.byteLength !== AUDIO_FRAME_BYTES
                     || message.timestamp < this.audioOriginUs) return;
+            this.lastPcmAt = performance.now();
             if (this.audioOpen) {
                 this._sendPcm(message);
                 return;
@@ -1386,6 +1400,7 @@
             if (this.audioNode) {
                 try { this.audioInput.disconnect(this.audioNode); } catch (err) { /* already gone */ }
                 try { this.audioNode.disconnect(); } catch (err) { /* disconnected */ }
+                this.audioNode.onprocessorerror = null;
                 try { this.audioNode.port.onmessage = null; } catch (err) { /* gone */ }
             }
             if (this.audioSink) {
