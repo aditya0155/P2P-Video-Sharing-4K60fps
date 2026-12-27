@@ -10,7 +10,7 @@
 
      browser VideoEncoder (hardware H.264, Annex B)
         -> framed batched HTTP POSTs (video + PCM)
-        -> two Windows named pipes
+        -> Windows named pipes or inherited POSIX file descriptors
         -> bundled ffmpeg (H.264 CBR transcode, PCM -> Opus)
         -> RTSP publish to the same `live` path OBS uses
 
@@ -153,7 +153,7 @@ function defaultFfmpegPath() {
         'bin',
         'ffmpeg.exe'
     );
-    return fs.existsSync(bundled) ? bundled : 'ffmpeg';
+    return process.platform === 'win32' && fs.existsSync(bundled) ? bundled : 'ffmpeg';
 }
 
 // Chrome's WebCodecs H.264 encoder does not apply the configured bitrate on
@@ -985,8 +985,12 @@ function createStudioIngest(options = {}) {
         sessions.set(id, session);
         activeId = id;
 
-        const videoPath = pipeName(id, 'v');
-        const audioPath = pipeName(id, 'a');
+        // net.Server.listen(path) creates a Unix socket on POSIX, which
+        // ffmpeg cannot open as a file. Give only the child process access
+        // to the media via inherited descriptors instead.
+        const namedPipes = process.platform === 'win32';
+        const videoPath = namedPipes ? pipeName(id, 'v') : 'pipe:3';
+        const audioPath = namedPipes ? pipeName(id, 'a') : 'pipe:4';
 
         function attachPipeServer(sessionKey, onSocket) {
             const server = net.createServer((socket) => {
@@ -1015,7 +1019,7 @@ function createStudioIngest(options = {}) {
             return server;
         }
 
-        session.videoServer = attachPipeServer('video', () => {
+        if (namedPipes) session.videoServer = attachPipeServer('video', () => {
             // ffmpeg can take a moment to open its inputs. Frames queued while
             // it was starting must not be judged stale by the late-drop path:
             // shift the whole queue's release times forward by the startup
@@ -1030,7 +1034,7 @@ function createStudioIngest(options = {}) {
             }
             pumpVideo(session);
         });
-        if (config.audio) {
+        if (namedPipes && config.audio) {
             session.audioServer = attachPipeServer('audio', () => {
                 flushAudioQueue(session);
             });
@@ -1105,12 +1109,26 @@ function createStudioIngest(options = {}) {
 
         let ffmpeg;
         try {
-            ffmpeg = spawn(ffmpegPath, args, { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
+            const stdio = ['ignore', 'ignore', 'pipe'];
+            if (!namedPipes) {
+                stdio.push('pipe');
+                if (config.audio) stdio.push('pipe');
+            }
+            ffmpeg = spawn(ffmpegPath, args, { stdio, windowsHide: true });
         } catch (err) {
             failSession(session, `Could not start ffmpeg: ${err.message}`);
             return Promise.resolve(session);
         }
         session.ffmpeg = ffmpeg;
+        if (!namedPipes) {
+            session.videoSocket = ffmpeg.stdio[3];
+            if (config.audio) session.audioSocket = ffmpeg.stdio[4];
+            for (const socket of [session.videoSocket, session.audioSocket]) {
+                // A writer can see EPIPE before ffmpeg reports the actual
+                // muxer error. Let the child lifecycle report it once.
+                socket?.on('error', () => {});
+            }
+        }
         ffmpeg.stderr.on('data', (chunk) => noteStderr(session, chunk));
         ffmpeg.on('error', (err) => {
             failSession(session, `ffmpeg could not run: ${err.message}`);
