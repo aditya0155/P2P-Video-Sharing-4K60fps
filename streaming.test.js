@@ -242,3 +242,21 @@ test('watchdog uses each measured interval once and does not invent compositor s
     }
     assert.deepEqual(spans, [1,3,1,2]);
 });
+
+test('cold encoder preserves captured PCM in order behind the first picture', async () => {
+    const pub = publisher();
+    const pcm = timestamp => ({timestamp, format:'s16le', buffer:new ArrayBuffer(1920)});
+    pub.audioOriginUs = 4900000;
+    pub._onPcm(pcm(4890000));
+    for (let t=4900000; t<5000000; t+=10000) pub._onPcm(pcm(t));
+    assert.equal(pub.queue.length, 0);
+    pub._onChunk({type:'key', timestamp:4900000, byteLength:1, copyTo() {}});
+    pub._onPcm(pcm(5000000));
+    const batch = await pub.queue.takeBatch(65536, 0);
+    assert.equal(batch[0].kind, 'video');
+    assert.equal(batch.length, 12);
+    batch.slice(1).forEach((item,i) => {
+        assert.equal(item.kind, 'audio');
+        assert.equal(Number(Buffer.from(item.data).readBigUInt64BE(5)),4900000+i*10000);
+    });
+});

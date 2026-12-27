@@ -566,6 +566,8 @@
             this.lastOutputAt = 0;
             this.serverDropped = 0;
             this.audioOpen = false;
+            this.audioOriginUs = null;
+            this.audioPreroll = [];
             this.lastStatus = null;
             this.statusFailures = 0;
             this.statusPolling = false;
@@ -655,12 +657,13 @@
             }
             this.awaitingKey = false;
 
-            // Audio is deliberately held until the first video frame exists on
-            // the wire. ffmpeg normalises each input's first timestamp to zero,
-            // so starting the PCM earlier than the video would play audio
-            // slightly ahead of the picture for the whole broadcast.
+            // FFmpeg zeroes both inputs independently. Start PCM at video
+            // CAPTURE, not at encoder output, which may be hundreds of ms
+            // later on a cold GPU. Keep video first on the wire.
             if (!this.audioOpen) {
                 this.audioOpen = true;
+                for (const message of this.audioPreroll) this._sendPcm(message);
+                this.audioPreroll.length = 0;
                 this.emit('first-frame', {});
             }
         }
@@ -780,6 +783,9 @@
                 }
                 try {
                     if (!this.pendingTimestamps.length) this.lastOutputAt = now;
+                    if (this.audioEnabled && this.audioOriginUs === null) {
+                        this.audioOriginUs = Math.round(this.audioContext.currentTime * 1e6);
+                    }
                     this.pendingTimestamps.push(timestamp);
                     encoder.encode(frame, { keyFrame });
                 } catch (err) {
@@ -1147,19 +1153,31 @@
             this.audioNode = node;
             this.audioSink = sink;
 
-            node.port.onmessage = (event) => {
-                const message = event.data;
-                if (!message || message.format !== 's16le' || !message.buffer) return;
-                if (!this.audioOpen || !this.running) return;
-                const payload = new Uint8Array(message.buffer);
-                if (payload.byteLength !== AUDIO_FRAME_BYTES) return;
-                this.audioChunks += 1;
-                this.audioBytes += payload.byteLength;
-                // The PCM timestamp is advisory (ffmpeg derives audio time from
-                // the sample count), but keeping the header uniform means the
-                // relay never needs a special case.
-                this._enqueue(frameMessage(AUDIO, payload, message.timestamp), 'audio');
-            };
+            node.port.onmessage = event => this._onPcm(event.data);
+        }
+
+        _onPcm(message) {
+            if (!this.running || this.audioOriginUs === null || !message
+                    || message.format !== 's16le' || !message.buffer
+                    || message.buffer.byteLength !== AUDIO_FRAME_BYTES
+                    || message.timestamp < this.audioOriginUs) return;
+            if (this.audioOpen) {
+                this._sendPcm(message);
+                return;
+            }
+            // Bounded at two seconds even if the GPU never calls back.
+            if (this.audioPreroll.length >= 2 * AUDIO_RATE / AUDIO_FRAME_SAMPLES) {
+                this.audioPreroll.shift();
+                this.droppedAudio++;
+            }
+            this.audioPreroll.push(message);
+        }
+
+        _sendPcm(message) {
+            const payload = new Uint8Array(message.buffer);
+            this.audioChunks++;
+            this.audioBytes += payload.byteLength;
+            this._enqueue(frameMessage(AUDIO, payload, message.timestamp), 'audio');
         }
 
         async _pollStatus() {
@@ -1246,6 +1264,7 @@
                 try { this.pumpAbort.abort(); } catch (err) { /* aborted */ }
                 this.pumpAbort = null;
             }
+            this.audioPreroll.length = 0;
             this.queue.clear();
             this.queue.close();
         }
