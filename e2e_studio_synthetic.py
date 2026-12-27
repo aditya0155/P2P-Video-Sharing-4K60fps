@@ -247,6 +247,12 @@ async def exercise(origin, height, seconds, faults):
             samples['start_to_whep_ms'] = whep_ms
             # The UI consumes getStats() deltas itself. Use cumulative totals.
             sender = await page.evaluate('publisher.getStats()')
+            # Distinguish a starved Web Audio clock from upload loss. The
+            # context starts before the first captured picture.
+            sender['audioClockMs'], sender['baseLatencyMs'] = await page.evaluate('''[
+                publisher.audioContext.currentTime * 1000 - publisher.audioOriginUs / 1000,
+                publisher.audioContext.baseLatency * 1000
+            ]''')
             sender['fps'] = round(sender['videoChunks'] * 1000 / sender['uptimeMs'], 2)
             wall, media = await page.evaluate('[encodeTimes, encodePts]')
             sender.update(delivery=intervals(wall), pts=intervals(media))
