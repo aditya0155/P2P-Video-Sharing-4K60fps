@@ -10,8 +10,8 @@
 
      browser VideoEncoder (hardware H.264, Annex B)
         -> framed batched HTTP POSTs (video + PCM)
-        -> two Windows named pipes
-        -> bundled ffmpeg (H.264 CBR transcode, PCM -> Opus)
+        -> Windows named pipes (timestamped H.264 and PCM)
+        -> bundled ffmpeg (H.264 transcode at the selected rate, PCM -> Opus)
         -> RTSP publish to the same `live` path OBS uses
 
    The relay re-encodes video at the operator's selected bitrate. Chromium's
@@ -100,11 +100,7 @@ const MAX_JITTER_REMOTE_US = 2500000;
 // healthy link because the jitter buffer keeps the queue at one or two frames.
 const MAX_QUEUE_SPAN_LOCAL_US = 1500000;
 const MAX_QUEUE_SPAN_REMOTE_US = 3000000;
-// Never write a long backlog into the pipe in one turn. ffmpeg stamps the raw
-// H.264 input with its wall clock at read time, so 18 frames written in the
-// same tick would all carry the same timestamp: the receiver then sees a burst
-// followed by a 300ms freeze. Three frames per turn still allows ~190fps on a
-// 15.6ms Windows timer, so it cannot reintroduce the old 32fps ceiling.
+// Yield while catching up so a large burst cannot monopolize the host.
 const MAX_WRITES_PER_TURN = 3;
 // A remote batch arrives as one burst covering several hundred milliseconds
 // of media. Without a playout buffer the relay writes the oldest frames in
@@ -113,14 +109,6 @@ const MAX_WRITES_PER_TURN = 3;
 // frame lets the relay emit at the media rate; the buffer is shorter than one
 // batch, so it costs latency once rather than growing.
 const REMOTE_PLAYOUT_DELAY_US = 700000;
-// ffmpeg stamps each raw H.264 access unit with the wall clock at read time
-// (-use_wallclock_as_timestamps). A minimum gap between writes used to be the
-// only thing keeping two late frames off the same clock tick. It also capped
-// the relay at one frame per timer turn, and Windows rounds a 17ms timer up to
-// ~31ms, so a healthy 60fps ingress could never be written faster than ~32fps:
-// the queue then grew ~300ms, "re-synchronised" and dropped a burst every
-// 300ms. The pump now writes every frame that is already due in the same turn
-// and only uses a timer for the next one that is still in the future.
 const VIDEO_MIN_WRITE_GAP_MS = 1;
 
 // The first POST can spend a long time in a remote uplink before its body
@@ -177,7 +165,7 @@ const VIDEO_ENCODERS = [
     },
     {
         name: 'h264_nvenc',
-        args: ['-preset', 'p4', '-tune', 'ull', '-rc', 'cbr',
+        args: ['-preset', 'p4', '-tune', 'ull',
             '-spatial-aq', '1', '-bf', '0']
     },
     {
@@ -186,7 +174,7 @@ const VIDEO_ENCODERS = [
     },
     {
         name: 'h264_amf',
-        args: ['-quality', 'speed', '-rc', 'cbr', '-bf', '0']
+        args: ['-quality', 'speed', '-bf', '0']
     }
 ];
 
@@ -297,6 +285,7 @@ function normaliseConfig(input) {
         height: even(source.height, 90, 2160, 1080),
         fps: clampInt(source.fps, 1, 120, 60),
         bitrate: clampInt(source.bitrate, 100000, 50000000, 6000000),
+        cbr: source.cbr !== false,
         audio: Boolean(source.audio),
         audioBitrate: clampInt(source.audioBitrate, 32000, 320000, 128000),
         // A remote publisher's frames cross a tunnel, so their arrival is
@@ -308,6 +297,116 @@ function normaliseConfig(input) {
 
 function pipeName(id, suffix) {
     return `\\\\.\\pipe\\rydius_studio_${id}_${suffix}`;
+}
+
+function relayRateControl(encoder, config) {
+    const target = String(config.bitrate);
+    const peak = Math.round(config.bitrate * (config.cbr ? 1 : 1.5));
+    const args = ['-b:v', target, '-maxrate', String(peak),
+        '-bufsize', String(config.bitrate * 2)];
+    if (config.cbr) args.push('-minrate', target);
+    if (encoder === 'h264_nvenc') args.push('-rc', config.cbr ? 'cbr' : 'vbr');
+    if (encoder === 'h264_amf') args.push('-rc', config.cbr ? 'cbr' : 'vbr_peak');
+    if (encoder === 'libx264' && config.cbr) args.push('-x264-params', 'nal-hrd=cbr');
+    return args;
+}
+
+const TS_PACKET_BYTES = 188;
+const TS_CLOCK_WRAP = 2 ** 33;
+const TS_VIDEO_PID = 0x100;
+const TS_PMT_PID = 0x1000;
+
+function makeProgramTable(pid, sectionBytes) {
+    const packet = Buffer.alloc(TS_PACKET_BYTES, 0xff);
+    packet.set([0x47, 0x40 | (pid >> 8), pid & 0xff, 0x10, 0], 0);
+    packet.set(sectionBytes, 5);
+    // PSI sections use the MPEG-2 CRC, which is written after the section.
+    let crc = 0xffffffff;
+    for (const byte of sectionBytes) {
+        crc ^= byte << 24;
+        for (let bit = 0; bit < 8; bit++) {
+            crc = (crc << 1) ^ ((crc & 0x80000000) ? 0x04c11db7 : 0);
+        }
+    }
+    packet.writeUInt32BE(crc >>> 0, 5 + sectionBytes.length);
+    return packet;
+}
+
+// Program 1 carries H.264 on PID 0x100. Audio uses its own PCM pipe.
+const TS_PAT = makeProgramTable(0, [
+    0x00, 0xb0, 0x0d, 0, 1, 0xc1, 0, 0, 0, 1, 0xf0, 0
+]);
+const TS_PMT = makeProgramTable(TS_PMT_PID, [
+    0x02, 0xb0, 0x12, 0, 1, 0xc1, 0, 0,
+    0xe1, 0, 0xf0, 0, 0x1b, 0xe1, 0, 0xf0, 0
+]);
+
+function createVideoTransportStream() {
+    let firstPtsUs = null;
+    let lastPts90k = 0;
+    let continuity = 0;
+    return (payload, ptsUs) => {
+        const first = firstPtsUs === null;
+        if (first) firstPtsUs = ptsUs;
+        // Leave 100 ms between PCR and PTS. Keep the 33-bit clock unwrapped
+        // internally so long sessions wrap only in the transport headers.
+        const pts90k = Math.max(lastPts90k + 1, 9000 + Math.round((ptsUs - firstPtsUs) * 0.09));
+        lastPts90k = pts90k;
+        const pts = pts90k % TS_CLOCK_WRAP;
+        const pcr = (pts90k - 9000) % TS_CLOCK_WRAP;
+        const pes = Buffer.alloc(14);
+        pes.set([0, 0, 1, 0xe0, 0, 0, 0x80, 0x80, 5]);
+        // A zero PES length is valid for a large video access unit.
+        if (payload.length + 8 <= 0xffff) pes.writeUInt16BE(payload.length + 8, 4);
+        pes[9] = 0x21 | ((Math.floor(pts / 2 ** 30) & 7) << 1);
+        pes[10] = pts >>> 22;
+        pes[11] = 1 | ((pts >>> 14) & 0xfe);
+        pes[12] = pts >>> 7;
+        pes[13] = 1 | ((pts << 1) & 0xfe);
+
+        const firstCapacity = 176 - pes.length; // TS header, adaptation length and PCR
+        const packetCount = 1 + Math.ceil(Math.max(0, payload.length - firstCapacity) / 184);
+        const tableBytes = first ? 2 * TS_PACKET_BYTES : 0;
+        const output = Buffer.allocUnsafe(tableBytes + packetCount * TS_PACKET_BYTES);
+        if (first) {
+            TS_PAT.copy(output);
+            TS_PMT.copy(output, TS_PACKET_BYTES);
+        }
+        let written = 0;
+        for (let i = 0; i < packetCount; i++) {
+            const start = tableBytes + i * TS_PACKET_BYTES;
+            const count = Math.min(payload.length - written, i === 0 ? firstCapacity : 184);
+            const dataBytes = count + (i === 0 ? pes.length : 0);
+            const adaptationBytes = 184 - dataBytes;
+            output[start] = 0x47;
+            output[start + 1] = (TS_VIDEO_PID >> 8) | (i === 0 ? 0x40 : 0);
+            output[start + 2] = TS_VIDEO_PID & 0xff;
+            output[start + 3] = (adaptationBytes ? 0x30 : 0x10) | continuity;
+            continuity = (continuity + 1) & 15;
+            let data = start + 4;
+            if (adaptationBytes) {
+                output[data++] = adaptationBytes - 1;
+                if (adaptationBytes > 1) {
+                    output[data++] = i === 0 ? 0x10 : 0;
+                    if (i === 0) {
+                        output.writeUInt32BE(Math.floor(pcr / 2), data);
+                        output[data + 4] = 0x7e | ((pcr & 1) << 7);
+                        output[data + 5] = 0;
+                        data += 6;
+                    }
+                    output.fill(0xff, data, start + 4 + adaptationBytes);
+                }
+                data = start + 4 + adaptationBytes;
+            }
+            if (i === 0) {
+                pes.copy(output, data);
+                data += pes.length;
+            }
+            payload.copy(output, data, written, written + count);
+            written += count;
+        }
+        return output;
+    };
 }
 
 // True when an Annex B access unit contains an IDR slice. The relay uses this
@@ -421,6 +520,7 @@ function createStudioIngest(options = {}) {
                 fps: session.config.fps,
                 bitrate: session.config.bitrate
             },
+            cbr: session.config.cbr,
             startedAt: session.startedAt,
             uptimeMs: session.startedAt ? Date.now() - session.startedAt : 0,
             videoBytes: session.videoBytes,
@@ -614,11 +714,8 @@ function createStudioIngest(options = {}) {
         if (session.videoTimer.unref) session.videoTimer.unref();
     }
 
-    // Each frame carries a release time fixed at ARRIVAL by the adaptive
-    // playout clock (see advancePlayoutClock). ffmpeg stamps the raw H.264
-    // input with its wall clock at read time, so writing frames evenly is what
-    // gives the RTSP/WHEP path evenly spaced timestamps. A burst written in one
-    // tick produces a burst of identical timestamps at the receiver.
+    // The due time paces delivery. The transport stream carries the original
+    // presentation timestamp even when a late timer releases several frames.
     function pumpVideo(session) {
         if (session.videoTimer) return;
         const socket = session.videoSocket;
@@ -662,9 +759,8 @@ function createStudioIngest(options = {}) {
             const nowUs = monotonicUs();
             const decision = pacingDecision(nowUs, item.dueUs, session.lateDropUs);
             if (decision === 'drop') {
-                // This frame sat in the queue past the late window because the
-                // pipe was blocked. Sending it now would put several frames on
-                // one wall-clock instant; drop it and ask for an IDR.
+                // The pipe stalled long enough that this frame has missed
+                // its live playout window. Request a fresh reference frame.
                 session.videoQueue.shift();
                 session.videoQueueBytes -= item.payload.length;
                 session.droppedVideo += 1;
@@ -676,9 +772,7 @@ function createStudioIngest(options = {}) {
                 return;
             }
             if (writes >= MAX_WRITES_PER_TURN) {
-                // More due frames than one turn should emit. Spread them over
-                // the next turn instead of stamping them all with one clock
-                // tick; three frames per turn still sustains >150fps.
+                // Yield between batches of due frames so other requests can run.
                 scheduleVideoPump(session, VIDEO_MIN_WRITE_GAP_MS);
                 return;
             }
@@ -688,7 +782,7 @@ function createStudioIngest(options = {}) {
             // Clearing on an IDR is what stops the client being asked for a
             // keyframe on every status poll after a single drop.
             if (session.needKeyframe && containsIdr(item.payload)) session.needKeyframe = false;
-            socket.write(item.payload);
+            socket.write(session.muxVideo(item.payload, item.ptsUs));
             writes += 1;
 
             // Keep writing while the next frame is already due. A coarse
@@ -744,9 +838,8 @@ function createStudioIngest(options = {}) {
             session.maxJitterUs, PLAYOUT_DECAY_RATE);
         const dueUs = playoutDueUs(pts, session.playoutClock, session.playoutMarginUs);
 
-        // Guard against a client whose PTS jumps backwards (clock reseed,
-        // source restart). A release time before the previous frame's would
-        // make the pump write two frames on one wall-clock instant.
+        // Keep delivery ordered when the jitter offset changes or an older
+        // publisher sends irregular media timestamps.
         const releaseUs = Math.max(dueUs, session.lastReleaseUs + step);
         session.lastReleaseUs = releaseUs;
 
@@ -966,6 +1059,7 @@ function createStudioIngest(options = {}) {
             resyncs: 0,
             needKeyframe: false,
             videoQueue: [],
+            muxVideo: createVideoTransportStream(),
             videoQueueBytes: 0,
             videoTimer: null,
             lastPtsUs: 0,
@@ -1038,11 +1132,7 @@ function createStudioIngest(options = {}) {
 
         const args = [
             '-hide_banner', '-loglevel', 'warning', '-nostdin',
-            // The raw H.264 demuxer has no timestamps of its own. Assigning
-            // each access unit the wall clock at read time is what keeps the
-            // RTSP muxer's DTS monotonic while preserving real-time pacing.
-            '-use_wallclock_as_timestamps', '1',
-            '-f', 'h264', '-i', videoPath
+            '-f', 'mpegts', '-i', videoPath
         ];
         if (config.audio) {
             // Deliberately NOT wallclock-stamped: PCM timestamps come from the
@@ -1086,12 +1176,11 @@ function createStudioIngest(options = {}) {
             args.push(
                 '-c:v', videoEncoder.name,
                 ...videoEncoder.args,
-                '-b:v', String(config.bitrate),
-                '-maxrate', String(config.bitrate),
-                '-bufsize', String(config.bitrate * 2),
+                ...relayRateControl(videoEncoder.name, config),
                 '-sc_threshold', '0',
                 '-pix_fmt', 'yuv420p',
                 '-g', String(Math.max(1, Math.round(config.fps))),
+                '-enc_time_base', '1:90000',
                 '-fps_mode', 'passthrough'
             );
         } else {
@@ -1228,6 +1317,7 @@ function createStudioIngest(options = {}) {
                         stopUrl: `/stream-api/studio/session/${session.id}`,
                         audio: session.config.audio,
                         audioBitrate: session.config.audioBitrate,
+                        cbr: session.config.cbr,
                         videoEncoder: session.videoEncoder || 'copy',
                         video: {
                             width: session.config.width,
@@ -1327,6 +1417,8 @@ function createStudioIngest(options = {}) {
 module.exports = {
     createStudioIngest,
     normaliseConfig,
+    createVideoTransportStream,
+    relayRateControl,
     containsIdr,
     pacingDecision,
     videoNeedsResync,

@@ -177,7 +177,7 @@ document.addEventListener('DOMContentLoaded', () => {
     let masterGainNode = null;
     let meterSink = null;
     let outgoingAnalyser = null;
-    let levelRafId = null;
+    let levelTimer = null;
     let levelData = null;
 
     let publisher = null;
@@ -618,6 +618,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // Drives the outgoing level bar from the mixed graph.
     function startLevelMeter() {
         stopLevelMeter();
+        let lastPercent = -1;
         const tick = () => {
             if (!outgoingAnalyser || !levelData) return;
             outgoingAnalyser.getByteTimeDomainData(levelData);
@@ -626,18 +627,19 @@ document.addEventListener('DOMContentLoaded', () => {
                 const amplitude = Math.abs(levelData[i] - 128) / 128;
                 if (amplitude > peak) peak = amplitude;
             }
-            if (outgoingLevel) {
-                outgoingLevel.style.width = `${Math.min(100, peak * 100)}%`;
+            const percent = Math.round(peak * 100);
+            if (outgoingLevel && percent !== lastPercent) {
+                outgoingLevel.style.width = `${percent}%`;
+                lastPercent = percent;
             }
-            levelRafId = requestAnimationFrame(tick);
         };
-        levelRafId = requestAnimationFrame(tick);
+        levelTimer = setInterval(tick, 80);
     }
 
     function stopLevelMeter() {
-        if (levelRafId) {
-            cancelAnimationFrame(levelRafId);
-            levelRafId = null;
+        if (levelTimer !== null) {
+            clearInterval(levelTimer);
+            levelTimer = null;
         }
         if (outgoingLevel) outgoingLevel.style.width = '0%';
     }
@@ -751,6 +753,9 @@ document.addEventListener('DOMContentLoaded', () => {
         // back on.
         stream.getAudioTracks().forEach((track) => {
             if ('contentHint' in track) track.contentHint = 'music';
+            track.addEventListener('ended', () => {
+                if (displayStream === stream) syncAudioAvailability();
+            }, { once: true });
         });
 
         // The user can end the share from the browser's own bar without ever
@@ -902,6 +907,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const mic = Boolean(micCheckbox && micCheckbox.checked);
         if (hasDisplayAudio) {
             const source = selectedMode === 'browser' ? 'Tab audio' : 'System audio';
+            if (systemAudioCheckbox && !systemAudioCheckbox.checked) return `${source} is muted.`;
             return mic
                 ? `${source} is being captured and mixed with the microphone.`
                 : `${source} is being captured. The microphone is off.`;
@@ -1455,14 +1461,15 @@ document.addEventListener('DOMContentLoaded', () => {
         const track = displayStream.getVideoTracks()[0];
         if (!track) return;
         const entry = RESOLUTION_MAP[resolutionSelect ? resolutionSelect.value : '1080'];
-        if (!entry) return; // "Match source" leaves the track alone.
-
         try {
             const fps = Number(framerateSelect ? framerateSelect.value : 24) || 24;
+            // Match source has no size constraints. Reapply the set to clear
+            // any cap left by the previous preset while keeping the FPS cap.
             await track.applyConstraints(captureConstraints(fps));
         } catch (err) {
             console.warn('[Studio] Could not apply the resolution constraint:', err);
-            showToast(`This source could not be forced to ${entry.width}×${entry.height}; it stays at the size the system chose.`, 'warning');
+            const size = entry ? `${entry.width}×${entry.height}` : 'its native size';
+            showToast(`The browser could not change this source to ${size}.`, 'warning');
         }
     }
 
@@ -1492,10 +1499,8 @@ document.addEventListener('DOMContentLoaded', () => {
         if (systemAudioCheckbox) {
             systemAudioCheckbox.addEventListener('change', () => {
                 systemAudioUserMuted = !systemAudioCheckbox.checked;
-                if (isPublishing) {
-                    showToast('System audio changes apply on the next broadcast; the level is live.', 'info');
-                }
                 applyGainValues();
+                refreshAudioHint();
             });
         }
     }

@@ -12,7 +12,7 @@ studio broadcast, joins the real viewer, and verifies:
     starved 60 fps)
   * the relay drops no video and never re-synchronises
   * the studio's Dropped meter stays at zero (browser, encoder queue and relay)
-  * the viewer receives and decodes ~60 fps at the native 1080p size
+  * the viewer receives, decodes and presents ~60 fps at the native 1080p size
   * the player boots in the Smooth (350ms) default and the measured playout
     stays near 350ms — a regression back to a 1s default fails here
   * switching to Cinema raises the measured playout by >=300ms while still
@@ -34,6 +34,7 @@ files are redirected into the temp directory, and mediamtx.yml itself is
 unchanged (ports are overridden through MTX_* environment variables).
 """
 import json
+import math
 import os
 import shutil
 import socket
@@ -638,6 +639,91 @@ VIEWER_PIXEL_JS = """(() => {
     }
 })()"""
 
+VIEWER_CADENCE_JS = """(() => {
+    const video = document.getElementById('stream-player');
+    if (!video || !video.requestVideoFrameCallback) return false;
+    if (window.__cadence) {
+        video.cancelVideoFrameCallback(window.__cadence.handle);
+    }
+    const trace = {frames: [], handle: null};
+    const record = (now, frame) => {
+        trace.frames.push([
+            frame.expectedDisplayTime, frame.presentedFrames,
+            frame.rtpTimestamp, frame.processingDuration
+        ]);
+        trace.handle = video.requestVideoFrameCallback(record);
+    };
+    window.__cadence = trace;
+    trace.handle = video.requestVideoFrameCallback(record);
+    return true;
+})()"""
+
+
+def summarize_cadence(frames, fps):
+    period = 1000 / fps
+
+    def percentile(values, pct):
+        ordered = sorted(values)
+        return round(ordered[math.ceil(len(ordered) * pct) - 1], 2) if ordered else None
+
+    display_gaps = []
+    rtp_steps = []
+    processing_ms = []
+    missed_callbacks = 0
+    for previous, current in zip(frames, frames[1:]):
+        count = current[1] - previous[1]
+        if count < 1:
+            continue
+        missed_callbacks += count - 1
+        if count == 1:
+            gap = current[0] - previous[0]
+            if gap > 0:
+                display_gaps.append(gap)
+            if current[2] is not None and previous[2] is not None:
+                rtp_steps.append(((current[2] - previous[2]) & 0xFFFFFFFF) / 90)
+        if current[3] is not None:
+            processing_ms.append(current[3] * 1000)
+    span = frames[-1][0] - frames[0][0] if len(frames) > 1 else 0
+    return {
+        "fps": round(1000 * (frames[-1][1] - frames[0][1]) / span, 2) if span > 0 else 0,
+        "sampled_gaps": len(display_gaps),
+        "missed_callbacks": missed_callbacks,
+        "display_p50_ms": percentile(display_gaps, .5),
+        "display_p95_ms": percentile(display_gaps, .95),
+        "display_p99_ms": percentile(display_gaps, .99),
+        "display_max_ms": round(max(display_gaps), 2) if display_gaps else None,
+        "display_over_1_8_frames": sum(gap > period * 1.8 for gap in display_gaps),
+        "display_over_3_frames": sum(gap > period * 3 for gap in display_gaps),
+        "rtp_p01_ms": percentile(rtp_steps, .01),
+        "rtp_p99_ms": percentile(rtp_steps, .99),
+        "decode_p99_ms": percentile(processing_ms, .99),
+    }
+
+
+def report_cadence(viewer, phase, fps):
+    frames = viewer.evaluate("""(() => {
+        const trace = window.__cadence;
+        if (!trace) return [];
+        document.getElementById('stream-player').cancelVideoFrameCallback(trace.handle);
+        window.__cadence = null;
+        return trace.frames;
+    })()""")
+    result = summarize_cadence(frames, fps)
+    print(f"[e2e] {phase} presentation: {json.dumps(result)}")
+    return result
+
+
+def cadence_problems(phase, result, fps):
+    problems = []
+    if result["fps"] < fps * 0.95:
+        problems.append(f"{phase} presented only {result['fps']} of {fps} fps")
+    if result["sampled_gaps"] < fps * 5:
+        problems.append(f"{phase} collected too few consecutive presentation samples")
+    if (result["display_p99_ms"] is not None
+            and result["display_p99_ms"] >= 2000 / fps):
+        problems.append(f"{phase} p99 presentation gap was {result['display_p99_ms']} ms")
+    return problems
+
 # A visible window that keeps the whole captured desktop changing while the
 # studio window is minimized. Desktop Duplication emits no frames for a static
 # desktop, so without this the hidden phase would prove only that the encoder
@@ -1214,6 +1300,7 @@ def main():
         })
         sampler.set_phase("steady", started)
         sampler.start()
+        viewer.evaluate(VIEWER_CADENCE_JS)
         # 18s of samples after the join transient has cleared.
         while time.time() - started < 18:
             relay = relay_status()
@@ -1304,6 +1391,7 @@ def main():
                   f"{row['viewer'].get('width')}x{row['viewer'].get('height')}")
             time.sleep(1)
 
+        default_cadence = report_cadence(viewer, "default", requested_fps)
         steady = [row for row in rows
                   if row["at"] >= 6 and "decFps" in row and not row.get("reconnected")]
         if len(steady) < 8:
@@ -1344,7 +1432,7 @@ def main():
               f"max={max(playouts) if playouts else None} "
               f"target avg={avg_target}")
 
-        problems = []
+        problems = cadence_problems("default", default_cadence, requested_fps)
         if dropped != 0:
             problems.append(f"the relay dropped {dropped} video frames")
         if resyncs != 0:
@@ -1632,6 +1720,7 @@ def main():
             cinema_started = time.time()
             if sampler:
                 sampler.set_phase("cinema", cinema_started)
+            viewer.evaluate(VIEWER_CADENCE_JS)
             while time.time() - cinema_started < 16:
                 relay = relay_status()
                 sample = viewer_sample()
@@ -1690,6 +1779,8 @@ def main():
                       f"q={pub.get('queuedChunks')}/{pub.get('encoderQueue')}")
                 time.sleep(1)
 
+            cinema_cadence = report_cadence(viewer, "cinema", requested_fps)
+            problems.extend(cadence_problems("Cinema", cinema_cadence, requested_fps))
             cinema = [row for row in cinema_rows
                       if row["at"] >= 4
                       and row.get("decFrames") is not None

@@ -527,17 +527,15 @@
             this.running = false;
             this.stopping = false;
             this.startedAt = 0;
-            this.lastTickAt = 0;
             // Fractional frame credit. The heartbeat ticks faster than the
             // requested frame rate; encoding on every tick would push more
             // frames than the stream declares. This accumulator spends one
             // credit per encoded frame so the wire rate matches the rate.
-            this.frameBudget = 0;
+            this.lastVideoSlot = -1;
             this.lastKeyAt = 0;
             this.forceKeyframe = false;
             this.lastForcedKeyAt = -Infinity;
             this.frameIndex = 0;
-            this.lastTimestampUs = 0;
             this.keyframes = 0;
             this.videoChunks = 0;
             this.audioChunks = 0;
@@ -681,71 +679,29 @@
         _tick() {
             if (!this.running) return;
             const now = performance.now();
-            const interval = 1000 / this.fps;
-            const elapsed = now - this.lastTickAt;
-            // Credit every elapsed millisecond. The heartbeat runs at half a
-            // frame interval, so some turns arrive before a frame is due; those
-            // turns must still advance the clock, otherwise the time between
-            // them is discarded and the stream settles well below the requested
-            // rate.
-            this.lastTickAt = now;
-
-            // Credit is capped at two frames so a tab that was frozen for
-            // seconds resumes with a short catch-up, not a burst that blows
-            // through the bitrate for the next half second.
-            this.frameBudget = Math.min(2, this.frameBudget + (elapsed / interval));
-            if (this.frameBudget < 1) return;
+            const latestSlot = Math.floor(Math.max(0, now - this.startedAt) * this.fps / 1000);
+            const elapsedSlots = latestSlot - this.lastVideoSlot;
+            if (elapsedSlots < 1) return;
 
             const encoder = this.encoder;
             if (!encoder || encoder.state !== 'configured') return;
-            if (!this.encoderWarm && encoder.encodeQueueSize > 0) {
-                // The first keyframe is still encoding. Waiting for it keeps
-                // the queue empty at the start; the frames held back here are
-                // before the stream is live, so they are not counted as drops.
-                this.frameBudget = 0;
-                return;
-            }
-            if (encoder.encodeQueueSize > ENCODER_QUEUE_LIMIT) {
-                // The encoder is behind. Skipping a frame here does not break
-                // the bitstream (nothing was encoded), it just drops a slot.
-                // Do not preserve old frame credit: spending it later would
-                // emit a burst into the same queue that was already full.
-                // Count it: this is the drop a viewer sees when the encoder
-                // cannot keep up, and it is otherwise invisible to the studio.
-                this.encoderSkipped += 1;
-                this.frameBudget = 0;
-                return;
-            }
-            // Emit EVERY whole credit this tick earned. The heartbeat is a
-            // timer, and Windows rounds short intervals to ~15.6ms (longer in
-            // a background tab). Emitting exactly one frame per tick while the
-            // credit is capped at 2 permanently discarded the surplus: a 60fps
-            // stream collapsed to ~32-50fps whenever the timer slipped, with
-            // no way to catch up. Two frames per turn is the credit cap, so
-            // this can never burst more than one frame interval of catch-up.
-            const dueFrames = Math.min(2, Math.floor(this.frameBudget));
-            this.frameBudget -= dueFrames;
+            this.lastVideoSlot = latestSlot;
+            if (!this.encoderWarm && encoder.encodeQueueSize > 0) return;
 
-            const duration = Math.round(1000000 / this.fps);
-            // Wall-clock media time, not frameIndex * duration. If a slot is
-            // skipped because the encoder or the capture was behind, the next
-            // frame's timestamp must jump by the real elapsed time. Compressing
-            // it would make the relay's paced timeline run slower than the
-            // clock and accumulate latency until it starts dropping frames.
-            // Frames emitted together still get distinct, evenly spaced media
-            // times so the relay never writes two of them on one clock tick.
-            const wallUs = Math.round((now - this.startedAt) * 1000);
-            for (let i = 0; i < dueFrames; i++) {
+            const dueFrames = this.frameIndex === 0 ? 1 : Math.min(2, elapsedSlots);
+            if (this.encoderWarm) this.encoderSkipped += elapsedSlots - dueFrames;
+            const frameUs = 1000000 / this.fps;
+            // Late ticks can catch up one frame. Older missed slots remain
+            // gaps in the media timeline instead of shifting every later frame.
+            for (let slot = latestSlot - dueFrames + 1; slot <= latestSlot; slot++) {
                 if (!this.running) return;
-                // A late timer can push the encoder queue over its limit
-                // halfway through the catch-up. Stop rather than deepen it.
                 if (encoder.encodeQueueSize > ENCODER_QUEUE_LIMIT) {
-                    this.encoderSkipped += Math.max(0, dueFrames - i);
+                    this.encoderSkipped += latestSlot - slot + 1;
                     break;
                 }
-                const slotUs = wallUs - (dueFrames - 1 - i) * duration;
-                const timestamp = Math.max(this.lastTimestampUs + 1, slotUs + 1);
-                this.lastTimestampUs = timestamp;
+                const slotUs = Math.round(slot * frameUs);
+                const timestamp = slotUs + 1;
+                const duration = Math.round((slot + 1) * frameUs) - slotUs;
                 const frame = this._frameForEncode(timestamp, duration);
                 if (!frame) continue;
                 const keyFrame = this.forceKeyframe
@@ -1281,6 +1237,7 @@
                         height: this.height,
                         fps: this.fps,
                         bitrate: this.bitrate,
+                        cbr: this.cbr,
                         audio: this.audioEnabled,
                         audioBitrate: this.audioBitrate,
                         remote: this.remote
@@ -1312,10 +1269,7 @@
             this.relayLive = false;
             this.encoderWarm = false;
             const interval = 1000 / this.fps;
-            // Seed the tick clock one interval in the past so the immediate
-            // _tick() below emits the first frame instead of waiting 16 ms.
-            this.lastTickAt = this.startedAt - interval;
-            this.frameBudget = 1;
+            this.lastVideoSlot = -1;
             this.lastKeyAt = 0;
             this.frameIndex = 0;
 

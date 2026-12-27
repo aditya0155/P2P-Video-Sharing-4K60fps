@@ -161,6 +161,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // would keep presenting dead video while the new session decodes in the
     // background — reported as framesDecoded climbing with RESOLUTION "--".
     let currentSessionId = 0;            // Bumped every time a peer connection is created
+    let connectionAttemptId = 0;         // Invalidates work awaiting ICE config before a pc exists
     let elementStreamSessionId = -1;     // Which session built the stream currently on the element
     let viewerPausedByChoice = false;    // True when the viewer (not a controller) paused playback
     let activeStreamPath = 'live';       // Path chosen for this session: live, live-av1 or live-h264
@@ -2960,6 +2961,10 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         
         isConnecting = true;
+        const attemptId = ++connectionAttemptId;
+        let pc = null;
+        const superseded = () => connectionAttemptId !== attemptId
+            || (pc !== null && peerConnection !== pc);
         // Each connection gets one fresh STUN/TURN failure notice (see the
         // onicecandidateerror handler below).
         iceErrorNoticed = false;
@@ -2990,11 +2995,13 @@ document.addEventListener('DOMContentLoaded', () => {
         
         try {
             const iceServers = await fetchIceServers();
+            if (superseded()) return;
             console.log("[WebRTC] Creating RTCPeerConnection (iceServers:", iceServers.length, ")...");
-            peerConnection = new RTCPeerConnection({
+            pc = new RTCPeerConnection({
                 iceServers: iceServers,
                 bundlePolicy: 'max-bundle'
             });
+            peerConnection = pc;
             // Every peer connection is a new SESSION. The media element's
             // MediaStream is tagged with the session that built it, because a
             // <video> renders its FIRST video track — so if a new session's
@@ -3024,9 +3031,6 @@ document.addEventListener('DOMContentLoaded', () => {
             // the orphaned one could never be DELETEd. Binding the pc locally and
             // re-checking identity after every await makes a superseded attempt
             // a no-op instead of a saboteur.
-            const pc = peerConnection;
-            const superseded = () => peerConnection !== pc;
-
             console.log("[WebRTC] ICE config ready (iceServers:", peerConnection.getConfiguration().iceServers.length, "- host candidates, TURN relay when remote).");
 
             // Add receive-only transceivers
@@ -3101,6 +3105,15 @@ document.addEventListener('DOMContentLoaded', () => {
                         }
                         if (isConnected) triggerFreezeRecovery('track_ended');
                     };
+                }
+
+                // An audio track often arrives first. Keep the old video frame
+                // attached until the replacement video track is ready; swapping
+                // in an audio-only stream here makes every switch flash black.
+                if (switchSeamPending && event.track.kind === 'audio'
+                    && player.srcObject instanceof MediaStream
+                    && player.srcObject.getVideoTracks().length > 0) {
+                    return;
                 }
 
                 // ABR seam: this track belongs to a REPLACEMENT session, and
@@ -3179,18 +3192,20 @@ document.addEventListener('DOMContentLoaded', () => {
                     return;
                 }
                 player.play().then(() => {
+                    if (superseded()) return;
                     console.log(`[WebRTC] Video playback running after adding ${event.track.kind} track.`);
                     initAudioContext();
                     connectPlayerToAudioNodes();
                 }).catch(err => {
-                    if (superseded()) {
-                        console.warn("[WebRTC] play() rejected on a superseded session; not touching current state.", err);
+                    if (superseded() || viewerPausedByChoice) {
+                        console.warn("[WebRTC] play() rejected after session or pause state changed; leaving playback alone.", err);
                         return;
                     }
                     console.warn("[WebRTC] Playback play() promise blocked / pending user interaction:", err);
                     player.muted = true;
                     updateUIState(isConnected ? 'live' : 'connecting');
                     player.play().then(() => {
+                        if (superseded() || viewerPausedByChoice) return;
                         console.log("[WebRTC] Autoplay resolved in muted mode.");
                         if (unmuteOverlay) unmuteOverlay.style.display = 'flex';
                     }).catch(e => {
@@ -3509,6 +3524,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
             // Set remote SDP answer from MediaMTX
             const answerSdp = await response.text();
+            if (superseded()) return;
             console.log("[WebRTC] Received SDP answer from MediaMTX.");
 
             console.log("[WebRTC] Setting remote description...");
@@ -3516,6 +3532,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 type: 'answer',
                 sdp: answerSdp
             }));
+            if (superseded()) return;
             console.log("[WebRTC] Set remote description successfully! Waiting for media packets...");
 
             // Re-arm the connect watchdog to cover ICE ONLY, from the moment the
@@ -3613,6 +3630,10 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         isConnected = true;
         isConnecting = false;
+        if (switchSeamPending) {
+            if (switchSeamTimer) clearTimeout(switchSeamTimer);
+            switchSeamTimer = setTimeout(expireRenditionSeam, 5000);
+        }
         connectionStartTime = performance.now();
         healthyPlaybackSeconds = 0;
         reconnectAttempts = 0; // Connected cleanly: the next drop restarts the 1s → 2s → 4s → 5s probe ladder
@@ -3625,15 +3646,19 @@ document.addEventListener('DOMContentLoaded', () => {
         // switchRendition, which snapshots player.paused before the rebuild.
         if (player.srcObject && !viewerPausedByChoice) {
             console.log("[WebRTC] Connection established. Force playing video element...");
+            const connectedPc = peerConnection;
             player.play().then(() => {
+                if (peerConnection !== connectedPc || viewerPausedByChoice) return;
                 console.log("[WebRTC] Force play resolved successfully.");
                 initAudioContext();
                 connectPlayerToAudioNodes();
             }).catch(err => {
+                if (peerConnection !== connectedPc || viewerPausedByChoice) return;
                 console.warn("[WebRTC] Force play failed / blocked:", err);
                 player.muted = true;
                 updateUIState('live');
                 player.play().then(() => {
+                    if (peerConnection !== connectedPc || viewerPausedByChoice) return;
                     console.log("[WebRTC] Force play resolved in muted fallback.");
                     if (unmuteOverlay) unmuteOverlay.style.display = 'flex';
                 }).catch(e => {
@@ -3677,23 +3702,32 @@ document.addEventListener('DOMContentLoaded', () => {
         schedulePoll();
     }
 
-    // The rendition seam is open from the moment switchRendition tears the old
-    // session down until the element is actually showing the replacement. Any
-    // ontrack that hands the element a stream belonging to the CURRENT session
-    // closes it — not just the video track of the seam branch below. A WHEP
-    // answer routinely delivers AUDIO first, and that first track is exactly
-    // the one that rebuilds srcObject; the branch it takes sets
-    // elementStreamSessionId without touching the flag, so the 12s watchdog
-    // stayed armed and fired on a session that was already healthy — pausing
-    // the element, nulling srcObject and calling connectStream() while
-    // isConnected was still true, which refuses to start. That is the exact
-    // failure the watchdog exists to prevent, caused by the watchdog.
+    // Close the seam once the replacement owns the element. If the previous
+    // stream had video, an audio-first track leaves its last frame attached.
     function closeRenditionSeam() {
         switchSeamPending = false;
         if (switchSeamTimer) {
             clearTimeout(switchSeamTimer);
             switchSeamTimer = null;
         }
+    }
+
+    function expireRenditionSeam() {
+        switchSeamTimer = null;
+        if (!switchSeamPending) return;
+        // ICE configuration, gathering and signaling can legitimately take
+        // longer than 12 seconds. The connect watchdog owns that phase.
+        if (isConnecting && !isConnected) {
+            switchSeamTimer = setTimeout(expireRenditionSeam, 12000);
+            return;
+        }
+        switchSeamPending = false;
+        console.warn('[ABR] Replacement rendition produced no video track; reconnecting.');
+        if (player.srcObject) { player.pause(); player.srcObject = null; }
+        isConnected = false;
+        isConnecting = false;
+        cleanupConnection();
+        connectStream();
     }
 
     // Gracefully clean up connection and send WHEP DELETE to server.
@@ -3709,6 +3743,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // alternates stressed/calm — i.e. every hotspot and every tailnet.
     function cleanupConnection(keepPicture = false) {
         console.log("[WebRTC] Cleaning up PeerConnection...");
+        connectionAttemptId += 1;
         if (connectTimeout) {
             clearTimeout(connectTimeout);
             connectTimeout = null;
@@ -3893,63 +3928,13 @@ document.addEventListener('DOMContentLoaded', () => {
         // "stressed" forever), but a rebuild must not override their choice.
         const wasPaused = player.paused;
         viewerPausedByChoice = wasPaused;
-        // ORDER MATTERS. cleanupConnection() now clears the seam state
-        // unconditionally (it must, or a hard teardown leaves a 12s orphan that
-        // blacks the picture and reconnects behind the viewer's back), so the
-        // flag has to be armed AFTER it, not before.
-        //
-        // It used to be set immediately above this call, which meant the very
-        // next line cleared it again in the same synchronous block. Nothing
-        // could observe it in between, so `switchSeamPending` was always false
-        // by the time ontrack fired: the seam branch was skipped, control fell
-        // through to the generic session-id branch, and — because that branch
-        // does not cancel the safety net — the 12s timer armed below stayed
-        // live and fired on EVERY successful switch, nulling srcObject and
-        // forcing a reconnect. It "worked" only because the fallthrough branch
-        // happens to rebuild the stream too.
+        // Teardown clears seam state, so arm it after releasing the old peer.
         cleanupConnection(true);
         switchSeamPending = true;
-        // Safety net for the seam: if the replacement handshake never yields a
-        // track, the stale (now-ended) stream would otherwise stay on screen
-        // indefinitely. 12s is far beyond the 10s WHEP cap, so this only fires
-        // on a genuine failure, and it fails LOUDLY to a real reconnect.
-        // Cancel any previous seam timer before arming a new one. Without this a
-        // superseded 12s net stays live and fires against the *new* session,
-        // blanking a perfectly healthy picture.
+        // The connection watchdog owns the handshake. Once ICE connects, the
+        // seam has five seconds to receive video before it renews the session.
         if (switchSeamTimer) clearTimeout(switchSeamTimer);
-        switchSeamTimer = setTimeout(() => {
-            switchSeamTimer = null;
-            switchSeamPending = false;
-            console.warn("[ABR] Replacement rendition produced no track in 12s; forcing a hard reconnect.");
-            if (player.srcObject) { player.pause(); player.srcObject = null; }
-            // The connection flags MUST be cleared here. cleanupConnection only
-            // releases resources; it never touches isConnected/isConnecting, and
-            // handleConnected() set isConnected = true for the replacement
-            // session. Leaving them set made the connectStream() below hit its
-            // own duplicate guard and return without doing anything, so the net
-            // did the exact opposite of recovering: it blanked the element,
-            // nulled the peer connection, and left the page with no session, no
-            // watchdog (its tick needs peerConnection AND !player.paused) and no
-            // poll (which skips while isConnected) — a permanent black screen
-            // that only a manual reload could clear. Clearing the flags first is
-            // what makes this a reconnect instead of a self-wound-down session.
-            isConnected = false;
-            isConnecting = false;
-            cleanupConnection();
-            viewerPausedByChoice = false;
-            // closeRenditionSeam() normally fires from ontrack the moment the
-            // replacement track lands, so reaching this callback means the
-            // handshake genuinely never produced one. It must still reset the
-            // connection flags before reconnecting: connectStream() returns
-            // immediately when isConnecting || isConnected, and a partially
-            // completed attempt leaves isConnecting true — so the "recovery"
-            // silently did nothing and the viewer was left on a torn-down
-            // session with a null srcObject and no attempt in flight, which is
-            // the permanent wedge this watchdog is supposed to prevent.
-            isConnected = false;
-            isConnecting = false;
-            connectStream();
-        }, 12000);
+        switchSeamTimer = setTimeout(expireRenditionSeam, 12000);
         isConnected = false;
         // Claim the connecting slot across the 200ms settle window. With both
         // flags false, a pollStreamStatus() timer landing here saw "idle",
@@ -4185,38 +4170,49 @@ document.addEventListener('DOMContentLoaded', () => {
     // the capability-list-only behavior.
     let av1DecodeSmooth = null;
     let av1DecodeProbed = false;
+    let av1DecodeProbePromise = null;
     async function probeAv1DecodeSmooth() {
         if (av1DecodeProbed) return av1DecodeSmooth;
-        av1DecodeProbed = true;
-        try {
-            if (!navigator.mediaCapabilities || !navigator.mediaCapabilities.decodingInfo) return null;
-            const result = await navigator.mediaCapabilities.decodingInfo({
-                type: 'webrtc',
-                video: {
-                    // A bare, valid MIME type. The old value
-                    // 'video/AV1; profile="0"; level=13; tier=0;' is not a
-                    // MediaCapabilities contentType: Chrome throws on it, the
-                    // catch below turned that into `null`, and the AV1 decode
-                    // quality gate was silently disabled on every browser. The
-                    // width/height/framerate fields below are what the decoder
-                    // smoothness decision actually uses; codec parameters
-                    // belong in a `codecs="av01..."` parameter, not raw
-                    // profile/level keys.
-                    contentType: 'video/AV1',
-                    width: 1920,
-                    height: 1080,
-                    bitrate: 20000000,
-                    framerate: 60
+        if (av1DecodeProbePromise) return av1DecodeProbePromise;
+        av1DecodeProbePromise = (async () => {
+            let probeTimeout = null;
+            try {
+                if (!navigator.mediaCapabilities || !navigator.mediaCapabilities.decodingInfo) return null;
+                const decodeInfo = navigator.mediaCapabilities.decodingInfo({
+                    type: 'webrtc',
+                    video: {
+                        // Probe at the highest common stream size before any
+                        // video has arrived from the publisher.
+                        contentType: 'video/AV1',
+                        width: 1920,
+                        height: 1080,
+                        bitrate: 20000000,
+                        framerate: 60
+                    }
+                });
+                const result = await Promise.race([
+                    decodeInfo,
+                    new Promise((resolve) => {
+                        probeTimeout = setTimeout(() => resolve(null), 2000);
+                    })
+                ]);
+                if (!result) {
+                    console.warn('[WebRTC] AV1 decode probe timed out; using codec capability only.');
+                    return null;
                 }
-            });
-            av1DecodeSmooth = Boolean(result.supported && result.smooth);
-            console.log(`[WebRTC] AV1 decode probe: supported=${result.supported} `
-                + `smooth=${result.smooth} powerEfficient=${result.powerEfficient}`);
-        } catch (err) {
-            console.warn('[WebRTC] AV1 decode probe unavailable; relying on capability list.', err);
-            av1DecodeSmooth = null;
-        }
-        return av1DecodeSmooth;
+                av1DecodeSmooth = Boolean(result.supported && result.smooth);
+                console.log(`[WebRTC] AV1 decode probe: supported=${result.supported} `
+                    + `smooth=${result.smooth} powerEfficient=${result.powerEfficient}`);
+            } catch (err) {
+                console.warn('[WebRTC] AV1 decode probe unavailable; relying on capability list.', err);
+                av1DecodeSmooth = null;
+            } finally {
+                if (probeTimeout !== null) clearTimeout(probeTimeout);
+                av1DecodeProbed = true;
+            }
+            return av1DecodeSmooth;
+        })();
+        return av1DecodeProbePromise;
     }
 
     // Record a decode-rescue verdict for THIS session only. A source-change
@@ -4370,6 +4366,7 @@ document.addEventListener('DOMContentLoaded', () => {
             console.log("[Polling] Skip poll: connection in progress or active.");
             return;
         }
+        const attemptAtStart = connectionAttemptId;
 
         // Probe the MediaMTX control API for the real publisher state of path "live".
         // An OPTIONS probe on the WHEP endpoint cannot detect offline status: MediaMTX
@@ -4396,7 +4393,7 @@ document.addEventListener('DOMContentLoaded', () => {
             // answer would paint OFFLINE over a live session and, because the
             // connection owns the polling schedule from here, could leave the
             // header stuck until the next real disconnect.
-            if (isConnected || isConnecting) {
+            if (isConnected || isConnecting || connectionAttemptId !== attemptAtStart) {
                 console.log("[Polling] Stale probe arrived after a connection started. Discarding it.");
                 return;
             }
@@ -4407,10 +4404,12 @@ document.addEventListener('DOMContentLoaded', () => {
             const isLive = Boolean(livePath && (livePath.ready === true || livePath.online === true));
 
             if (isLive) {
+                const smoothAv1 = await probeAv1DecodeSmooth();
+                if (isConnected || isConnecting || connectionAttemptId !== attemptAtStart) return;
                 const chosenPath = chooseStreamPath(
                     data.items,
                     browserSupportsAv1(),
-                    await probeAv1DecodeSmooth(),
+                    smoothAv1,
                     'auto',
                     browserSupportsH265()
                 );
@@ -4448,7 +4447,7 @@ document.addEventListener('DOMContentLoaded', () => {
             // Same stale-probe guard as the success path: an active connection
             // must never be overwritten with an offline paint, and it already
             // owns the poll schedule (the reconnect loop restarts on disconnect).
-            if (isConnected || isConnecting) return;
+            if (isConnected || isConnecting || connectionAttemptId !== attemptAtStart) return;
             updateUIState('offline');
             schedulePoll();
         }

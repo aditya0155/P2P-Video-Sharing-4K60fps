@@ -2951,8 +2951,7 @@ class StudioPageChecks(_SiteUnderTest):
     def test_studio_relay_reencodes_video_at_the_selected_bitrate(self):
         for marker in ("'-f', 'rtsp'",
                        "'-rtsp_transport', 'tcp'",
-                       "'-use_wallclock_as_timestamps', '1'",
-                       "'-f', 'h264'",
+                       "'-f', 'mpegts'",
                        "'-f', 's16le', '-ar', '48000', '-ac', '2'",
                        "'-application', 'lowdelay'",
                        "'-map', '0:v:0'",
@@ -2961,17 +2960,13 @@ class StudioPageChecks(_SiteUnderTest):
                        "name: 'libx264'",
                        "'-preset', 'veryfast', '-tune', 'zerolatency'",
                        "'-c:v', videoEncoder.name",
-                       "'-b:v', String(config.bitrate)",
-                       "'-maxrate', String(config.bitrate)",
+                       "...relayRateControl(videoEncoder.name, config)",
                        "'-bufsize', String(config.bitrate * 2)",
                        "'-sc_threshold', '0'",
                        "'-fps_mode', 'passthrough'",
                        "videoEncoder: session.videoEncoder || 'copy'"):
             with self.subTest(marker=marker):
                 self.assertIn(marker, self.ingest_js)
-        # Wallclock stamping is for the raw H.264 input only; applying it to PCM
-        # produced non-monotonic DTS in testing.
-        self.assertEqual(self.ingest_js.count("'-use_wallclock_as_timestamps', '1'"), 1)
         # Copy is the last-resort fallback when no encoder can open, not the
         # normal path: the selected bitrate must reach the RTSP output.
         self.assertIn("args.push('-c:v', 'copy');", self.ingest_js)
@@ -3105,9 +3100,12 @@ class StudioPageChecks(_SiteUnderTest):
         versions = set(re.findall(
             r"/streaming/(?:studio\.css|studio\.js|studio_ingest_client\.js)\?v=([^\"']+)",
             self.studio_html))
-        self.assertEqual(versions, {"3.0.6"},
+        self.assertEqual(versions, {"3.0.7"},
                          "studio assets must share one cache version, got {}".format(versions))
-        self.assertIn('href="/streaming/studio?v=3.0.6"', self.html)
+        self.assertIn('href="/streaming/studio?v=3.0.7"', self.html)
+
+    def test_studio_match_source_clears_the_existing_resolution_cap(self):
+        run_js_check(self, "studio-match-source-clears-the-existing-resolution-cap")
         self.assertIn("addModule(`${WORKLET_URL}?v=3`)", self.client_js)
 
     def test_studio_does_not_change_the_obs_pipeline(self):
@@ -3669,8 +3667,7 @@ class StudioRelayChecks(unittest.TestCase):
 
     def test_playout_clock_spreads_a_batch_at_the_media_rate(self):
         """Six 18-frame bursts arriving every 300ms must be released as 108
-        evenly spaced frames, never 18 frames on one wall-clock tick (which
-        -use_wallclock_as_timestamps would stamp identically)."""
+        evenly spaced frames."""
         self._run(
             "const step = 1000000 / 60;"
             "let clock = null;"
@@ -3738,14 +3735,58 @@ class StudioRelayChecks(unittest.TestCase):
             "assert.strictEqual(d.audio, false);"
         )
 
-    def test_video_is_copied_and_only_the_video_input_is_wallclock_stamped(self):
-        self.assertEqual(self.source.count("'-use_wallclock_as_timestamps', '1'"), 1)
-        self.assertIn("'-f', 'h264'", self.source)
+    def test_video_timestamps_reach_ffmpeg_and_copy_remains_available(self):
+        self.assertNotIn("'-use_wallclock_as_timestamps'", self.source)
+        self.assertIn("'-f', 'mpegts'", self.source)
         self.assertIn("'-f', 's16le'", self.source)
         self.assertIn("'-c:v', 'copy'", self.source)
         self.assertIn("'-c:a', 'libopus'", self.source)
         self.assertIn("'-f', 'rtsp'", self.source)
         self.assertIn("'-rtsp_transport', 'tcp'", self.source)
+
+    def test_cbr_toggle_changes_relay_encoder_rate_control(self):
+        self._run(
+            "const cbr = m.normaliseConfig({bitrate: 1000000});"
+            "const vbr = m.normaliseConfig({bitrate: 1000000, cbr: false});"
+            "assert(m.relayRateControl('libx264', cbr).includes('nal-hrd=cbr'));"
+            "const args = m.relayRateControl('libx264', vbr);"
+            "assert(!args.includes('-minrate'));"
+            "assert.strictEqual(args[args.indexOf('-maxrate') + 1], '1500000');"
+        )
+
+    def test_timestamped_pipe_keeps_capture_cadence_and_missing_slots(self):
+        ffprobe = BUNDLED_FFMPEG.with_name("ffprobe.exe")
+        if not BUNDLED_FFMPEG.is_file() or not ffprobe.is_file():
+            self.skipTest("bundled ffmpeg and ffprobe required")
+        raw = subprocess.run(
+            [str(BUNDLED_FFMPEG), "-v", "error", "-f", "lavfi", "-i",
+             "testsrc2=size=128x96:rate=60", "-frames:v", "4",
+             "-c:v", "libx264", "-tune", "zerolatency", "-x264-params", "aud=1",
+             "-f", "h264", "pipe:1"],
+            capture_output=True, check=True, timeout=15,
+        ).stdout
+        delimiters = [match.start() for match in re.finditer(b"\x00\x00\x00\x01\x09", raw)]
+        self.assertEqual(len(delimiters), 4)
+        self.assertEqual(delimiters[0], 0)
+        delimiters.append(len(raw))
+        script = (
+            "const mux = require('./studio_ingest').createVideoTransportStream();"
+            "const h264 = require('fs').readFileSync(0);"
+            "const boundaries = JSON.parse(process.argv[1]);"
+            "[1,16668,33334,66668].forEach((pts, i) => process.stdout.write("
+            "mux(h264.subarray(boundaries[i], boundaries[i + 1]), pts)));"
+        )
+        transport = subprocess.run(
+            [self.node, "-e", script, json.dumps(delimiters)], cwd=ROOT, input=raw,
+            capture_output=True, check=True, timeout=15,
+        ).stdout
+        result = subprocess.run(
+            [str(ffprobe), "-v", "error", "-f", "mpegts", "-select_streams", "v:0",
+             "-show_entries", "packet=pts", "-of", "json", "pipe:0"],
+            input=transport, capture_output=True, check=True, timeout=15,
+        )
+        self.assertEqual([packet["pts"] for packet in json.loads(result.stdout)["packets"]],
+                         [9000, 10500, 12000, 15000])
 
     def test_the_relay_has_one_active_session_and_a_finalize_backstop(self):
         self.assertIn("let activeId = null;", self.source)
@@ -6869,14 +6910,11 @@ class ViewerSmoothnessRegressionChecks(unittest.TestCase):
         — so the "recovery" silently did nothing and the viewer was left on a
         torn-down session with a null srcObject and no attempt in flight."""
         code = self._strip_comments(self.app, "js")
-        body = self._js_function_body(code, "switchRendition")
-        self.assertIsNotNone(body, "switchRendition not found")
-        arm = body.find("switchSeamTimer = setTimeout(")
-        self.assertGreater(arm, 0, "the seam safety net is missing")
-        window = body[arm: arm + 1600]
-        reconnect = window.find("connectStream()")
+        body = self._js_function_body(code, "expireRenditionSeam")
+        self.assertIsNotNone(body, "seam safety net not found")
+        reconnect = body.find("connectStream()")
         self.assertGreater(reconnect, 0, "the safety net does not reconnect")
-        before = window[:reconnect]
+        before = body[:reconnect]
         self.assertIn("isConnected = false", before,
                       "the safety net must clear isConnected before reconnecting")
         self.assertIn("isConnecting = false", before,
@@ -6979,11 +7017,9 @@ class ViewerSmoothnessRegressionChecks(unittest.TestCase):
         The fix is to clear the flags before reconnecting, so the net
         genuinely reconnects instead of winding the session down."""
         code = self._strip_comments(self.app, "js")
-        body = self._js_function_body(code, "switchRendition")
-        self.assertIsNotNone(body, "switchRendition not found")
-        net = body.find("switchSeamTimer = setTimeout(")
-        self.assertGreater(net, 0, "the seam safety net is not armed")
-        window = body[net:net + 900]
+        body = self._js_function_body(code, "expireRenditionSeam")
+        self.assertIsNotNone(body, "the seam safety net is not present")
+        window = body
         self.assertIn("connectStream()", window, "the net must attempt a reconnect")
         clear_connected = window.find("isConnected = false;")
         clear_connecting = window.find("isConnecting = false;")
@@ -8500,6 +8536,30 @@ class CriticalFixRegressionChecks(unittest.TestCase):
         self.assertGreater(idx, 0)
         self.assertIn("encodeQueueSize > 0) return false", self.client[idx:idx + 1000],
                       "configure() on a busy encoder cancels every queued encode job")
+
+    def test_teardown_during_ice_config_cannot_create_a_peer(self):
+        run_js_check(self, "teardown-during-ice-config-cannot-create-a-peer")
+
+    def test_status_probe_cannot_overwrite_a_newer_connection(self):
+        run_js_check(self, "status-probe-cannot-overwrite-a-newer-connection")
+
+    def test_av1_decode_probe_shares_its_pending_result(self):
+        run_js_check(self, "av1-decode-probe-shares-its-pending-result")
+
+    def test_av1_decode_probe_cannot_hang_the_status_poll(self):
+        run_js_check(self, "av1-decode-probe-cannot-hang-the-status-poll")
+
+    def test_audio_first_switch_keeps_the_old_picture(self):
+        run_js_check(self, "audio-first-switch-keeps-the-old-picture")
+
+    def test_seam_timeout_waits_for_the_handshake(self):
+        run_js_check(self, "seam-timeout-waits-for-the-handshake")
+
+    def test_stale_play_rejection_cannot_mute_a_new_session(self):
+        run_js_check(self, "stale-play-rejection-cannot-mute-a-new-session")
+
+    def test_pause_during_play_cannot_trigger_autoplay_fallback(self):
+        run_js_check(self, "pause-during-play-cannot-trigger-autoplay-fallback")
 
 
 if __name__ == "__main__":
