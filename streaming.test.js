@@ -618,10 +618,11 @@ test('a stale Studio process cannot reclaim an active foreign path', () => {
     const live = type => ({online:true,source:{type}});
     assert.equal(check(live('rtspSession'),true),false);
     assert.equal(check(live('rtspSession'),false),true);
-    for (const type of ['rtmpConn','srtConn','webRTCSession',undefined]) {
+    for (const type of ['rtmpConn','srtConn','webRTCSession']) {
         assert.equal(check(live(type),true),true);
     }
-    assert.equal(check({ready:true},true),true);
+    assert.equal(check({ready:true},true),false);
+    assert.equal(check({ready:true},false),true);
     assert.equal(check({ready:false},true),false);
     assert.equal(check(null,false),false);
 });

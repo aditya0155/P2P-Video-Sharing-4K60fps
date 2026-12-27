@@ -1343,7 +1343,10 @@ function studioRequestAllowed(req) {
 // must not lock the operator out of broadcasting.
 function isForeignPublisher(live, activeStudio) {
     if (!live || !(live.ready === true || live.online === true)) return false;
-    return !activeStudio || live.source?.type !== 'rtspSession';
+    // Older API responses may omit source. Keep replacing our own
+    // session in that case, but never treat a typed RTMP source as ours.
+    const type = live.source?.type;
+    return !activeStudio || Boolean(type && type !== 'rtspSession');
 }
 
 async function livePathHasForeignPublisher() {
