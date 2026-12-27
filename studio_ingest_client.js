@@ -56,6 +56,9 @@
     const AUDIO_CHANNELS = 2;
     const AUDIO_FRAME_SAMPLES = 480;       // 10 ms, the Opus frame size
     const AUDIO_FRAME_BYTES = AUDIO_FRAME_SAMPLES * AUDIO_CHANNELS * 2;
+    // The uplink carries stereo PCM plus framing. Opus compression happens
+    // on the host and cannot pay for these bytes on a remote connection.
+    const PCM_BYTES_PER_SEC = (AUDIO_FRAME_BYTES + HEADER_BYTES) * AUDIO_RATE / AUDIO_FRAME_SAMPLES;
 
     const KEYFRAME_INTERVAL_MS = 1000;
     // One queued chunk is already ~100 ms of latency at a keyframe. Dropping
@@ -268,9 +271,10 @@
         return uploadBytesPerSec * 8 * 0.75;
     }
 
-    function adaptiveEncoderBitrate(requestedBitrate, currentBitrate, uploadBytesPerSec) {
-        const cap = sustainableBitrate(uploadBytesPerSec);
-        if (cap <= 0) return currentBitrate;
+    function adaptiveEncoderBitrate(requestedBitrate, currentBitrate, uploadBytesPerSec, audio = false) {
+        const total = sustainableBitrate(uploadBytesPerSec);
+        if (total <= 0) return currentBitrate;
+        const cap = total - (audio ? PCM_BYTES_PER_SEC * 8 : 0);
         if (cap < currentBitrate) {
             // Never let a "lowering" RAISE the bitrate. The shared
             // MIN_ENCODER_BITRATE floor (500 kbps) is above a legitimately
@@ -458,7 +462,9 @@
             async takeBatch(maxBytes, delayMs, wait) {
                 const first = await this.shift();
                 if (!first) return null;
-                if (delayMs > 0) {
+                // Coalesce only an empty pipeline. Another frame already
+                // waiting means the last POST supplied the batching delay.
+                if (delayMs > 0 && !items.length && first.data.byteLength < maxBytes && !closed) {
                     if (typeof wait === 'function') {
                         await wait(delayMs);
                     } else {
@@ -964,11 +970,11 @@
             // available bandwidth. Require actual backlog before downshifting.
             if (now - this.lastAdaptAt < ADAPT_MIN_INTERVAL_MS) return;
             const next = adaptiveEncoderBitrate(
-                this.requestedBitrate, this.bitrate, this.uploadRate);
+                this.requestedBitrate, this.bitrate, this.uploadRate, this.audioEnabled);
             if (next === this.bitrate) return;
             const lowering = next < this.bitrate;
             if (lowering && this.queue.bytes < Math.min(this._videoQueueLimit() / 2,
-                    (this.bitrate / 8 + (this.audioEnabled ? 192000 : 0)) * 0.15)) return;
+                    (this.bitrate / 8 + (this.audioEnabled ? PCM_BYTES_PER_SEC : 0)) * 0.15)) return;
             // Lower quickly, raise slowly: a brief tunnel burst must not push
             // the encoder back over the link and start the queue growing again.
             if (!lowering && now - this.lastRaiseAt < ADAPT_RAISE_INTERVAL_MS) return;
@@ -1162,10 +1168,14 @@
             if (now - this.lastStatusAt < 500) return;
             this.lastStatusAt = now;
             this.statusPolling = true;
+            const session = this.session;
             try {
-                const response = await fetch(this.session.statusUrl, { cache: 'no-store' });
+                const response = await fetch(session.statusUrl, {
+                    cache: 'no-store', signal: AbortSignal.timeout(5000)
+                });
                 if (!response.ok) throw new Error(String(response.status));
                 const status = await response.json();
+                if (!this.running || session !== this.session) return;
                 this.statusFailures = 0;
                 this.lastStatus = status;
                 if (status.needKeyframe) this._requestKeyframe();
@@ -1180,6 +1190,7 @@
                     this._fail('The host relay closed the broadcast.');
                 }
             } catch (err) {
+                if (!this.running || session !== this.session) return;
                 this.statusFailures += 1;
                 if (this.statusFailures >= 3) {
                     this._fail('Lost contact with the host relay. Is start_host.bat still running?');
@@ -1205,7 +1216,8 @@
             if (session) {
                 fetch(`${session.stopUrl}?token=${encodeURIComponent(session.token)}`, {
                     method: 'DELETE',
-                    keepalive: true
+                    keepalive: true,
+                    signal: AbortSignal.timeout(STOP_TIMEOUT_MS)
                 }).catch(() => {});
             }
             // closeLocal is deferred: _fail can be reached from inside the
@@ -1239,7 +1251,17 @@
         }
 
         async start() {
-            if (this.running) return;
+            if (this.running || this.stopping) return;
+            if (this.startPromise) return this.startPromise;
+            this.startPromise = this._start();
+            try {
+                return await this.startPromise;
+            } finally {
+                this.startPromise = null;
+            }
+        }
+
+        async _start() {
             if (!global.VideoEncoder || !global.VideoFrame || !global.OffscreenCanvas) {
                 throw new Error('This browser cannot encode video with WebCodecs. Use Chrome or Edge on the host machine.');
             }
@@ -1252,6 +1274,7 @@
                 cbr: this.cbr,
                 contentHint: this.contentHint
             });
+            if (this.stopping) return;
             if (!config) {
                 throw new Error(`This machine cannot encode H.264 at ${this.width}×${this.height} and ${this.fps} fps. Try a lower resolution or frame rate.`);
             }
@@ -1293,6 +1316,10 @@
                 this.emit('audio-unavailable', { message: (err && err.message) || String(err) });
             }
 
+            if (this.stopping) {
+                this._closeLocal();
+                return;
+            }
             let response;
             try {
                 response = await fetch('/stream-api/studio/session', {
@@ -1321,7 +1348,20 @@
                 this._closeLocal();
                 throw new Error(describeStartFailure(response.status, detail));
             }
-            this.session = await response.json();
+            try {
+                this.session = await response.json();
+            } catch (err) {
+                this._closeLocal();
+                throw new Error(this._describeFetchFailure(err));
+            }
+            // Capture can end while the server probes FFmpeg. The earlier
+            // stop had no token to DELETE. Retire this late session exactly
+            // once and never restart the encoder or its heartbeat.
+            if (this.stopping) {
+                this._closeLocal();
+                await this._stopSession();
+                return;
+            }
 
             this.running = true;
             this.stopping = false;
@@ -1380,7 +1420,8 @@
             try {
                 await fetch(`${session.stopUrl}?token=${encodeURIComponent(session.token)}`, {
                     method: 'DELETE',
-                    keepalive: true
+                    keepalive: true,
+                    signal: AbortSignal.timeout(STOP_TIMEOUT_MS)
                 });
             } catch (err) {
                 // The session frees when the upload socket closes anyway.

@@ -144,3 +144,45 @@ test('resumed telemetry ignores obsolete requests and recovers when video report
     await sandbox.statsInterval();
     assert.equal(switches, 1);
 });
+
+test('a stop during session creation releases the late token without restarting', async () => {
+    let release;
+    const deletes = [];
+    const window = {
+        VideoEncoder: class {
+            static async isConfigSupported(config) { return {supported:true, config}; }
+            configure() {}
+            close() {}
+        },
+        VideoFrame: class {},
+        OffscreenCanvas: class {getContext() {return {fillRect() {}};}}
+    };
+    vm.runInNewContext(fs.readFileSync(__dirname + '/studio_ingest_client.js', 'utf8'), {
+        window, console, performance, setTimeout, clearTimeout, clearInterval, AbortSignal,
+        fetch(url, options) {
+            if (options.method === 'DELETE') {
+                deletes.push(url);
+                return Promise.resolve({});
+            }
+            return new Promise(r => {release = r;});
+        }
+    });
+    const pub = window.StudioIngest.createPublisher({});
+    const starting = pub.start();
+    await new Promise(resolve => setImmediate(resolve));
+    await pub.stop();
+    release({ok:true, json:async () => ({stopUrl:'/stop', token:'late'})});
+    await starting;
+    assert.equal(pub.running, false);
+    assert.equal(pub.session, null);
+    assert.deepEqual(deletes, ['/stop?token=late']);
+});
+
+test('PCM framing is reserved before assigning bandwidth to video', () => {
+    const window = {};
+    vm.runInNewContext(fs.readFileSync(__dirname + '/studio_ingest_client.js', 'utf8'), {window});
+    const adapt = window.StudioIngest._pure.adaptiveEncoderBitrate;
+    assert.equal(adapt(4000000, 4000000, 500000, false), 3000000);
+    assert.equal(adapt(4000000, 4000000, 500000, true), 1450000);
+    assert.equal(adapt(4000000, 4000000, 100000, true), 500000);
+});
