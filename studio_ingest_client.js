@@ -588,6 +588,7 @@
             this.uploadWindowMs = 0;
             this.uploadSamples = 0;
             this.uploadRetries = 0;
+            this.pendingRate = null;
             this.lastAdaptAt = 0;
             this.lastRaiseAt = 0;
             this.relayLive = false;
@@ -751,6 +752,7 @@
                 return;
             }
             this.encoderRestarts++;
+            this.pendingRate = null;
             const old = this.encoder;
             this.encoder = null;
             try { old.close(); } catch (_) { /* already closed */ }
@@ -779,6 +781,23 @@
             const encoder = this.encoder;
             if (!encoder || encoder.state !== 'configured') return;
             this.lastVideoSlot = latestSlot;
+            if (this.pendingRate) {
+                const {target, until} = this.pendingRate;
+                // Submission queue depth excludes work inside hardware.
+                // Allow a short drain for a congested uplink only. Never
+                // hold capture indefinitely waiting for a lost callback.
+                if (now > until) {
+                    this.pendingRate = null;
+                } else if (this.pendingTimestamps.length || encoder.encodeQueueSize) {
+                    if (target < this.bitrate) {
+                        this.encoderSkipped += elapsedSlots;
+                        return;
+                    }
+                } else {
+                    this.pendingRate = null;
+                    this._commitRate(target, now);
+                }
+            }
             // encodeQueueSize counts requests awaiting submission, excluding
             // the codec's internal pipeline. Bound the latter by output PTS.
             // A lost callback must not deadlock the gate: periodically allow
@@ -1021,6 +1040,7 @@
             if (now - this.lastAdaptAt < ADAPT_MIN_INTERVAL_MS) return;
             const next = adaptiveEncoderBitrate(
                 this.requestedBitrate, this.bitrate, this.uploadRate, this.audioEnabled);
+            this.pendingRate = null;
             if (next === this.bitrate) return;
             const lowering = next < this.bitrate;
             if (lowering && this.queue.bytes < Math.min(this._videoQueueLimit() / 2,
@@ -1028,6 +1048,14 @@
             // Lower quickly, raise slowly: a brief tunnel burst must not push
             // the encoder back over the link and start the queue growing again.
             if (!lowering && now - this.lastRaiseAt < ADAPT_RAISE_INTERVAL_MS) return;
+            if (this.pendingTimestamps.length || this.encoder?.encodeQueueSize) {
+                this.pendingRate = {target: next, until: now + (lowering ? 100 : 500)};
+                return;
+            }
+            this._commitRate(next, now);
+        }
+
+        _commitRate(next, now) {
             if (!this._setEncoderBitrate(next)) return;
             this.lastAdaptAt = now;
             // A raise is paced from the last change, so a brief high sample
@@ -1047,7 +1075,7 @@
             // link the adaptation was meant to help. Wait for an idle encoder;
             // _noteUpload leaves lastAdaptAt alone when this returns false, so
             // the very next sample retries instead of latching a stale target.
-            if (encoder.encodeQueueSize > 0) return false;
+            if (this.pendingTimestamps.length || encoder.encodeQueueSize > 0) return false;
             try {
                 encoder.configure(Object.assign({}, this.encoderConfig, { bitrate }));
             } catch (err) {
@@ -1463,6 +1491,7 @@
             this.uploadWindowBytes = 0;
             this.uploadWindowMs = 0;
             this.uploadSamples = 0;
+            this.pendingRate = null;
             this.lastAdaptAt = 0;
             this.lastRaiseAt = 0;
             this.relayLive = false;

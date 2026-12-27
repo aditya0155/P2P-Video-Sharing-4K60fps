@@ -407,3 +407,41 @@ test('healthy upload traffic cannot mask a blocked video or audio pipe', () => {
     session.config.audio = true;
     assert.equal(relay.stalledPipe(session, now + 1), 'video');
 });
+
+test('rate control drains internal work before a downshift and forces an IDR', () => {
+    const pub = publisher();
+    const calls = [];
+    pub.bitrate = pub.requestedBitrate = 4000000;
+    pub.encoderConfig = {bitrate:pub.bitrate};
+    pub.encoder = {state:'configured', encodeQueueSize:0,
+        configure(config) {calls.push(config.bitrate);},
+        encode(frame, opts) {calls.push(opts.keyFrame);}};
+    pub.pendingTimestamps.push(4800000);
+    pub.queue.push({data:new Uint8Array(150000)});
+    pub._noteUpload(300000, 2000);
+    assert.equal(pub.pendingRate.target,900000);
+    assert.equal(pub._setEncoderBitrate(900000),false);
+    pub._frameForEncode = assert.fail;
+    pub._tick();
+    assert.deepEqual(calls,[]);
+    assert.equal(pub.lastAdaptAt,0);
+    pub._onChunk({type:'key',timestamp:4800000,byteLength:1,copyTo() {}});
+    pub.lastVideoSlot--;
+    pub.forceKeyframe = false;
+    pub.lastKeyAt = 4999;
+    pub._frameForEncode = () => ({close() {}});
+    pub._tick();
+    assert.deepEqual(calls,[900000,true]);
+    assert.equal(pub.lastAdaptAt,5000);
+    assert.equal(pub.pendingRate,null);
+});
+
+test('an expired drain request cannot freeze capture or apply stale bitrate', () => {
+    const pub = publisher();
+    pub.pendingRate = {target:500000,until:4999};
+    pub.encoder = {state:'configured', encodeQueueSize:0, configure:assert.fail, encode() {}};
+    pub._frameForEncode = () => ({close() {}});
+    pub._tick();
+    assert.equal(pub.pendingRate,null);
+    assert.equal(pub.frameIndex,1);
+});
