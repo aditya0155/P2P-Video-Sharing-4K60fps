@@ -1341,6 +1341,11 @@ function studioRequestAllowed(req) {
 // Best effort: an unreachable control API returns null and the start proceeds.
 // The relay's own start will report the real failure; a transient API hiccup
 // must not lock the operator out of broadcasting.
+function isForeignPublisher(live, activeStudio) {
+    if (!live || !(live.ready === true || live.online === true)) return false;
+    return !activeStudio || live.source?.type !== 'rtspSession';
+}
+
 async function livePathHasForeignPublisher() {
     try {
         const response = await fetch(
@@ -1351,7 +1356,7 @@ async function livePathHasForeignPublisher() {
         const data = await response.json();
         const items = Array.isArray(data && data.items) ? data.items : [];
         const live = items.find((item) => item && item.name === 'live');
-        return Boolean(live && (live.ready === true || live.online === true));
+        return isForeignPublisher(live, studioIngest.hasActiveSession());
     } catch (_) {
         return null;
     }
@@ -1524,7 +1529,7 @@ const server = http.createServer((req, res) => {
             if (requestUrl.pathname === '/stream-api/studio/session'
                 && req.method === 'POST') {
                 livePathHasForeignPublisher().then((publishing) => {
-                    if (publishing === true && !studioIngest.hasActiveSession()) {
+                    if (publishing === true) {
                         const body = JSON.stringify({
                             error: 'Another publisher is live on the stream path. '
                                 + 'Stop OBS (or whatever is publishing), then start again.'

@@ -610,3 +610,18 @@ test('an isolated later stall is recoverable only after sustained output', () =>
     deliver();
     assert.equal(pub.restartLocked,false);
 });
+
+test('a stale Studio process cannot reclaim an active foreign path', () => {
+    const source = fs.readFileSync(__dirname + '/server.js','utf8');
+    const check = vm.runInNewContext('(' + source.slice(source.indexOf('function isForeignPublisher('),
+        source.indexOf('async function livePathHasForeignPublisher(')) + ')');
+    const live = type => ({online:true,source:{type}});
+    assert.equal(check(live('rtspSession'),true),false);
+    assert.equal(check(live('rtspSession'),false),true);
+    for (const type of ['rtmpConn','srtConn','webRTCSession',undefined]) {
+        assert.equal(check(live(type),true),true);
+    }
+    assert.equal(check({ready:true},true),true);
+    assert.equal(check({ready:false},true),false);
+    assert.equal(check(null,false),false);
+});
