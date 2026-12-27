@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import shutil
 import socket
+import statistics
 import tempfile
 import time
 from urllib.error import HTTPError
@@ -26,7 +27,7 @@ from playwright.async_api import async_playwright
 
 ROOT = Path(__file__).resolve().parent
 
-SOURCE = """height => {
+SOURCE = """([height, sync]) => {
     const canvas = document.createElement('canvas');
     canvas.height = height;
     canvas.width = height * 16 / 9;
@@ -36,6 +37,16 @@ SOURCE = """height => {
         ctx.fillRect(0, 0, canvas.width, height);
         ctx.fillStyle = 'yellow';
         ctx.fillRect(performance.now() % canvas.width, 0, 100, height);
+        if (sync && window.synthetic) {
+            // One visual level and tone per second. Encode the marker ID
+            // on both tracks so a missed frame cannot shift later matches.
+            const id = window.synthetic.marker;
+            for (let k = 0; k < 2; k++) {
+                const y = 20 + 30 * ((id >> (3*k)) & 7);
+                ctx.fillStyle = 'rgb(' + y + ',' + y + ',' + y + ')';
+                ctx.fillRect(128*k, 0, 128, 128);
+            }
+        }
         requestAnimationFrame(draw);
     }
     draw();
@@ -47,7 +58,14 @@ SOURCE = """height => {
         osc.connect(out);
         osc.start();
         stream.addTrack(out.stream.getAudioTracks()[0]);
-        window.synthetic = {audio, osc, stream};
+        window.synthetic = {audio, osc, stream, marker:0};
+        if (sync) {
+            osc.frequency.value = 300;
+            window.beginMarkers = () => setInterval(() => {
+                const id = ++window.synthetic.marker;
+                osc.frequency.value = 300 + 150 * id;
+            }, 1000);
+        }
         return stream;
     };
     navigator.mediaDevices.getUserMedia = async () => {throw Error('no devices')};
@@ -84,7 +102,43 @@ def intervals(times_ms):
     return result
 
 
-async def measure(track, seconds):
+def marker_id(frame, kind):
+    # Read two luma samples, avoiding a full RGB conversion at 4K. Opus
+    # decodes to stereo packed signed 16-bit samples in aiortc.
+    if kind == 'video':
+        plane = frame.planes[0]
+        value = 0
+        for k in range(2):
+            level = memoryview(plane)[64 * plane.line_size + 64 + 128*k]
+            intensity = level if frame.color_range == 2 else (level - 16) * 255 / 219
+            digit = round((intensity - 20) / 30)
+            if not 0 <= digit <= 7:
+                return None
+            value += digit << (3*k)
+        return value
+    assert frame.format.name == 's16' and len(frame.layout.channels) == 2
+    channel = memoryview(frame.planes[0]).cast('h')[:frame.samples*2:2]
+    if max(channel) < 200:
+        return None
+    crossings = sum(a <= 0 < b for a, b in zip(channel, channel[1:]))
+    return round((crossings * frame.sample_rate / frame.samples - 300) / 150)
+
+
+def marker_skew(samples):
+    video, audio = (samples[k]['markers'] for k in ('video', 'audio'))
+    delays = [round(video[i] - audio[i], 1) for i in sorted(video.keys() & audio.keys())]
+    # Receiver callback timing includes decode and browser/source scheduling.
+    # This does not measure the physical display or speaker.
+    return dict(video_minus_audio_ms=delays, matched=len(delays),
+                median_ms=statistics.median(delays) if delays else None,
+                span_ms=round(max(delays)-min(delays), 1) if delays else None,
+                max_abs_ms=max(map(abs, delays), default=None))
+
+
+async def measure(track, seconds, sync=False):
+    markers = {}
+    previous = None
+    consecutive = 0
     times = []
     pts = []
     start = time.monotonic()
@@ -95,10 +149,24 @@ async def measure(track, seconds):
             return track.kind, dict(count=len(times), timeout=True)
         times.append(time.monotonic())
         pts.append(frame.time)
+        if sync:
+            current = marker_id(frame, track.kind)
+            consecutive = consecutive + 1 if current == previous else 1
+            previous = current
+            # A codec transient may mimic a higher frequency for a packet.
+            # Require stable evidence and reject IDs before the source could
+            # have emitted them. Leave 100 ms for the browser-to-Python call.
+            required = 5 if track.kind == 'audio' else 2
+            if current is not None and current > 0 and consecutive == required:
+                onset = times[-required] - start
+                if onset >= current - 0.1 and current > max(markers, default=0):
+                    markers[current] = round(onset * 1000, 1)
     result = dict(count=len(times), first_ms=round((times[0] - start) * 1000),
                   delivery=intervals([t * 1000 for t in times]),
                   pts=intervals([p * 1000 for p in pts]),
                   media_seconds=round(pts[-1] - pts[0], 3))
+    if sync:
+        result['markers'] = markers
     if track.kind == 'video':
         result.update(height=frame.height, fps=round((len(times)-1) / (times[-1] - times[0]), 2))
     return track.kind, result
@@ -204,7 +272,7 @@ async def replay(port, height, seconds, batch_frames):
         connection.close()
 
 
-async def exercise(origin, height, seconds, faults):
+async def exercise(origin, height, seconds, faults, sync):
     async with async_playwright() as pw:
         browser = await pw.chromium.launch(
             executable_path=os.getenv('TEST_CHROME') or shutil.which('chromium'),
@@ -233,7 +301,7 @@ async def exercise(origin, height, seconds, faults):
         page.on('pageerror', lambda err: print('page error', err))
         page.on('console', lambda msg: print(msg.text, flush=True) if '[Studio]' in msg.text else None)
         await page.goto(origin + '/streaming/studio')
-        await page.evaluate(SOURCE, height)
+        await page.evaluate(SOURCE, [height, sync])
         if await page.is_checked('#chk-mic'):
             await page.click('label[for=chk-mic]')
         await page.select_option('#sel-resolution', str(height))
@@ -247,7 +315,12 @@ async def exercise(origin, height, seconds, faults):
         try:
             await connect_receiver(origin, pc)
             whep_ms = round((time.monotonic() - start) * 1000)
-            samples = dict(await asyncio.gather(*(measure(r.track, seconds) for r in pc.getReceivers())))
+            if sync:
+                await page.evaluate('beginMarkers()')
+            samples = dict(await asyncio.gather(*(measure(r.track, seconds, sync) for r in pc.getReceivers())))
+            if sync:
+                samples['skew'] = marker_skew(samples)
+                assert samples['skew']['matched'] >= 3, samples
             samples['start_to_whep_ms'] = whep_ms
             # The UI consumes getStats() deltas itself. Use cumulative totals.
             sender = await page.evaluate('publisher.getStats()')
@@ -257,6 +330,7 @@ async def exercise(origin, height, seconds, faults):
                 publisher.audioContext.currentTime * 1000 - publisher.audioOriginUs / 1000,
                 publisher.audioContext.baseLatency * 1000
             ]''')
+            sender['audioClockLagMs'] = round(sender['uptimeMs'] - sender['audioClockMs'], 2)
             sender['fps'] = round(sender['videoChunks'] * 1000 / sender['uptimeMs'], 2)
             wall, media = await page.evaluate('[encodeTimes, encodePts]')
             sender.update(delivery=intervals(wall), pts=intervals(media))
@@ -286,7 +360,10 @@ async def main():
     parser.add_argument('--replay', type=int, choices=[1, 2, 6, 12, 18],
                         help='Upload generated frames in batches of this size instead of running Studio')
     parser.add_argument('--faults', action='store_true', help='Lose a request and a completed ACK')
+    parser.add_argument('--sync', action='store_true', help='Measure decoded tone and luma marker arrival skew')
     args = parser.parse_args()
+    if args.sync and (args.replay or not 6 <= args.seconds <= 30):
+        parser.error('--sync requires live Studio and 6 to 30 seconds')
     if args.faults and args.replay:
         parser.error('--faults requires browser Studio')
     api, rtsp, whep, port = [free_port() for _ in range(4)]
@@ -316,7 +393,7 @@ paths:
                             ['node', str(ROOT / 'server.js')]):
                 procs.append(await asyncio.create_subprocess_exec(*command, cwd=temp, env=env))
             task = (replay(port, args.height, args.seconds, args.replay) if args.replay else
-                    exercise(f'http://127.0.0.1:{port}', args.height, args.seconds, args.faults))
+                    exercise(f'http://127.0.0.1:{port}', args.height, args.seconds, args.faults, args.sync))
             await asyncio.wait_for(task, timeout=args.seconds + 100)
         finally:
             for proc in reversed(procs):
