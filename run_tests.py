@@ -33,7 +33,7 @@ CONFIG_PATH = ROOT / "mediamtx.yml"
 JS_CHECKS_PATH = ROOT / "js_checks.js"
 BRIDGE_PATH = ROOT / "codec_bridge.js"
 LAUNCHER_PATH = ROOT / "start_host.ps1"
-MEDIAMTX_PATH = ROOT / "mediamtx_win" / "mediamtx.exe"
+MEDIAMTX_PATH = Path(os.environ.get("TEST_MEDIAMTX", ROOT / "mediamtx_win" / "mediamtx.exe"))
 BUNDLED_FFMPEG = (ROOT / "ffmpeg_win" / "ffmpeg-n8.1-latest-win64-gpl-shared-8.1"
                   / "bin" / "ffmpeg.exe")
 # The browser broadcaster ("Rydius Studio"). Separate files from the player so
