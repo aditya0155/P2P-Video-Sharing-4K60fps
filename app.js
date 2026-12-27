@@ -4756,6 +4756,42 @@ document.addEventListener('DOMContentLoaded', () => {
         // from a hidden tab must neither block nor unlock the next loop.
         let statsTickInFlight = false;
         let missingVideoSince = null;
+        function maybeRejoin(videoStats, viewerActiveNow, telemetryAvailable) {
+            // An ICE connection can have NO inbound video report at
+            // all. Require sustained absence after a working stream, so
+            // one incomplete stats sample cannot cause a teardown.
+            const decoded = videoStats && videoStats.framesDecoded;
+            const canObserve = typeof player?.requestVideoFrameCallback === 'function';
+            const presenting = canObserve && lastPresentedFrames > 0 && performance.now() - lastFrameTime < 3000;
+            // A missing stats report does not imply missing media.
+            // A failed stats API is weaker evidence still: require an
+            // independent presentation clock before acting on it.
+            if (presenting || viewerPausedByChoice || !viewerActiveNow ||
+                    (!telemetryAvailable && !canObserve)) {
+                missingVideoSince = null;
+                if (presenting && lastFrameTime > connectionStartTime) noMediaRejoinCount = 0;
+                return false;
+            }
+            if (videoStats) missingVideoSince = null;
+            else if (missingVideoSince === null) missingVideoSince = performance.now();
+            const absent = missingVideoSince !== null && performance.now() - missingVideoSince >= 10000;
+            const black = decoded === 0 && performance.now() - connectionStartTime > 10000;
+            if (absent || black) {
+                if (noMediaRejoinCount < 4) {
+                    noMediaRejoinCount += 1;
+                    if (noMediaRejoinCount <= 3) {
+                        switchRendition(activeStreamPath,
+                            'No video arrived on this session — rejoining at the live edge…');
+                        return true;
+                    }
+                    addSystemMessage('⚠️ Still no video after several rejoin attempts — this broadcast may be '
+                        + 'incompatible with this browser. Try reloading the page or another browser.');
+                }
+            } else if (decoded > 0) {
+                noMediaRejoinCount = 0;
+            }
+            return false;
+        }
         const loop = setInterval(async () => {
             // Capture the connection this tick is FOR. The interval callback is
             // async and setInterval does not wait for it, so a teardown can land
@@ -4800,17 +4836,21 @@ document.addEventListener('DOMContentLoaded', () => {
             try {
                 let deadline;
                 const stats = await Promise.race([
-                    pc.getStats(),
+                    pc.getStats().catch(() => null),
                     new Promise(resolve => {
                         deadline = setTimeout(() => resolve(null), 5000);
                     })
                 ]).finally(() => clearTimeout(deadline));
-                if (statsInterval !== loop || !stats) return;
+                if (statsInterval !== loop) return;
                 // The world may have moved on across that await. Bail rather than
                 // publish a dead session's counters into a live one's state.
                 if (pc !== peerConnection || pc.connectionState !== 'connected'
                     || !isConnected) {
                     statsTickInFlight = false;
+                    return;
+                }
+                if (!stats) {
+                    maybeRejoin(null, viewerIsActive(), false);
                     return;
                 }
                 let videoStats = null;
@@ -4884,28 +4924,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     if (hudResolution) hudResolution.innerText = player.videoWidth > 0 ? `${player.videoWidth}x${player.videoHeight}` : "--";
                 }
 
-                // An ICE connection can have NO inbound video report at
-                // all. Require sustained absence after a working stream, so
-                // one incomplete stats sample cannot cause a teardown.
-                const decoded = videoStats && videoStats.framesDecoded;
-                if (!viewerActiveNow || videoStats) missingVideoSince = null;
-                else if (missingVideoSince === null) missingVideoSince = performance.now();
-                const absent = missingVideoSince !== null && performance.now() - missingVideoSince >= 10000;
-                const black = decoded === 0 && performance.now() - connectionStartTime > 10000;
-                if (viewerActiveNow && !viewerPausedByChoice && (absent || black)) {
-                    if (noMediaRejoinCount < 4) {
-                        noMediaRejoinCount += 1;
-                        if (noMediaRejoinCount <= 3) {
-                            switchRendition(activeStreamPath,
-                                'No video arrived on this session — rejoining at the live edge…');
-                            return;
-                        }
-                        addSystemMessage('⚠️ Still no video after several rejoin attempts — this broadcast may be '
-                            + 'incompatible with this browser. Try reloading the page or another browser.');
-                    }
-                } else if (decoded > 0) {
-                    noMediaRejoinCount = 0;
-                }
+                if (maybeRejoin(videoStats, viewerActiveNow, true)) return;
 
                 if (videoStats) {
                     if (videoStats.codecId) {

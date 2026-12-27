@@ -494,3 +494,39 @@ test('quota-limited x264 relays bound decoder and encoder pools independently', 
         assert.deepEqual(relay.relayThreadBudget(...args),{input:[],output:[]});
     }
 });
+
+test('failed stats require independent presentation failure, and fresh frames protect the peer', async () => {
+    const source = fs.readFileSync(__dirname + '/app.js','utf8');
+    const body = source.slice(source.indexOf('    function beginStatsLoop()'),
+        source.indexOf('    function stopTelemetry()'));
+    let now = 0, switches = 0;
+    const env = {
+        setInterval:fn => fn, clearInterval() {}, setTimeout:fn => {fn();}, clearTimeout,
+        statsInterval:null, performance:{now:() => now}, console:{error:assert.fail},
+        peerConnection:{connectionState:'connected',getStats:() => new Promise(() => {})},
+        isConnected:true, viewerPausedByChoice:false, viewerIsActive:() => true,
+        activeStreamPath:'live', noMediaRejoinCount:2, connectionStartTime:0,
+        player:{requestVideoFrameCallback() {}}, lastPresentedFrames:0, lastFrameTime:100,
+        switchRendition:() => switches++
+    };
+    vm.runInNewContext(body,env);
+    env.beginStatsLoop();
+    await env.statsInterval();
+    assert.equal(env.noMediaRejoinCount,2); // watchdog initialization isn't a frame
+    for (now of [5000,11000,18000]) {
+        env.lastPresentedFrames++;
+        env.lastFrameTime = now - 10;
+        await env.statsInterval();
+    }
+    assert.equal(switches,0);
+    assert.equal(env.noMediaRejoinCount,0);
+    now = 24000;
+    await env.statsInterval();
+    now = 35000;
+    await env.statsInterval();
+    assert.equal(switches,1);
+    env.player = {};
+    now = 50000;
+    await env.statsInterval();
+    assert.equal(switches,1);
+});
