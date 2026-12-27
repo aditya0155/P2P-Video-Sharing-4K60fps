@@ -1079,8 +1079,9 @@ function createStudioIngest(options = {}) {
         sessions.set(id, session);
         activeId = id;
 
-        const videoPath = pipeName(id, 'v');
-        const audioPath = pipeName(id, 'a');
+        const inherited = process.platform !== 'win32';
+        const videoPath = inherited ? 'pipe:3' : pipeName(id, 'v');
+        const audioPath = inherited ? 'pipe:4' : pipeName(id, 'a');
 
         function attachPipeServer(sessionKey, onSocket) {
             const server = net.createServer((socket) => {
@@ -1109,7 +1110,7 @@ function createStudioIngest(options = {}) {
             return server;
         }
 
-        session.videoServer = attachPipeServer('video', () => {
+        if (!inherited) session.videoServer = attachPipeServer('video', () => {
             // ffmpeg can take a moment to open its inputs. Frames queued while
             // it was starting must not be judged stale by the late-drop path:
             // shift the whole queue's release times forward by the startup
@@ -1124,7 +1125,7 @@ function createStudioIngest(options = {}) {
             }
             pumpVideo(session);
         });
-        if (config.audio) {
+        if (!inherited && config.audio) {
             session.audioServer = attachPipeServer('audio', () => {
                 flushAudioQueue(session);
             });
@@ -1194,7 +1195,19 @@ function createStudioIngest(options = {}) {
 
         let ffmpeg;
         try {
-            ffmpeg = spawn(ffmpegPath, args, { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
+            const stdio = ['ignore', 'ignore', 'pipe'];
+            if (inherited) stdio.push('pipe', config.audio ? 'pipe' : 'ignore');
+            ffmpeg = spawn(ffmpegPath, args, { stdio, windowsHide: true });
+            // POSIX descriptors avoid public listeners and filesystem socket cleanup.
+            if (inherited) {
+                session.videoSocket = ffmpeg.stdio[3];
+                if (config.audio) session.audioSocket = ffmpeg.stdio[4];
+                for (const pipe of ffmpeg.stdio.slice(3)) {
+                    if (pipe) pipe.on('error', err => {
+                        if (!session.stopping && !session.finalized) failSession(session, err.message);
+                    });
+                }
+            }
         } catch (err) {
             failSession(session, `Could not start ffmpeg: ${err.message}`);
             return Promise.resolve(session);
