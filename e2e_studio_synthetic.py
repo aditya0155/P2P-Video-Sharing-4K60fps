@@ -5,6 +5,10 @@ TEST_MEDIAMTX=/path/to/mediamtx python e2e_studio_synthetic.py --height 2160
 Does not request real devices. The receiver is independent of the browser.
 """
 import argparse
+import http.client
+import re
+import struct
+import subprocess
 import asyncio
 import json
 import math
@@ -100,6 +104,106 @@ async def measure(track, seconds):
     return track.kind, result
 
 
+async def connect_receiver(origin, pc):
+    for kind in ('audio', 'video'):
+        pc.addTransceiver(kind, direction='recvonly')
+    await pc.setLocalDescription(await pc.createOffer())
+    offer = Request(origin + '/stream-api/live/whep', data=pc.localDescription.sdp.encode(),
+                    headers={'Content-Type': 'application/sdp'})
+    # Keep sending media during signaling, including on a cold RTSP start.
+    def post():
+        with urlopen(offer, timeout=8) as response:
+            return response.read().decode()
+
+    for attempt in range(80):
+        try:
+            answer = await asyncio.to_thread(post)
+            break
+        except HTTPError as err:
+            if err.code != 404 or attempt == 79:
+                raise
+            await asyncio.sleep(.25)
+    await pc.setRemoteDescription(RTCSessionDescription(answer, 'answer'))
+
+
+def make_gop(height):
+    """One second of self-contained 60 Hz H.264 with AUD boundaries."""
+    raw = subprocess.check_output([
+        os.getenv('TEST_FFMPEG', 'ffmpeg'), '-loglevel', 'error', '-f', 'lavfi', '-i',
+        f'testsrc2=size={height*16//9}x{height}:rate=60', '-frames:v', '60',
+        '-c:v', 'libx264', '-tune', 'zerolatency', '-preset', 'ultrafast',
+        '-pix_fmt', 'yuv420p', '-b:v', '12M', '-maxrate', '15M', '-bufsize', '15M',
+        '-x264-params', 'aud=1:scenecut=0:keyint=60', '-f', 'h264', 'pipe:1'
+    ], timeout=60)
+    indices = [m.start() for m in re.finditer(b'\x00\x00\x00\x01\x09', raw)]
+    assert len(indices) == 60 and indices[0] == 0
+    indices.append(len(raw))
+    return [raw[a:b] for a, b in zip(indices, indices[1:])]
+
+
+async def replay(port, height, seconds, batch_frames):
+    gop = await asyncio.to_thread(make_gop, height)
+    origin = f'http://127.0.0.1:{port}'
+    connection = http.client.HTTPConnection('127.0.0.1', port, timeout=6)
+
+    def request(method, url, data=None):
+        connection.request(method, url, data, {'Content-Type': 'application/octet-stream'})
+        response = connection.getresponse()
+        result = json.loads(response.read())
+        if response.status >= 400:
+            raise RuntimeError(result.get('error', response.status))
+        return result
+
+    config = dict(width=height*16//9, height=height, fps=60, bitrate=12000000,
+                  remote=batch_frames > 2, audio=True)
+    session = await asyncio.to_thread(request, 'POST', '/stream-api/studio/session',
+                                      json.dumps(config).encode())
+    pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+    receiver = asyncio.create_task(connect_receiver(origin, pc))
+    start = time.monotonic()
+    reads = None
+    pcm = b''.join(struct.pack('<hh', *([round(4000*math.sin(2*math.pi*i/48))]*2))
+                   for i in range(800))
+    times = []
+    index = 0
+    try:
+        while time.monotonic() - start < seconds + 25:
+            if receiver.done() and reads is None:
+                await receiver
+                reads = asyncio.gather(*(measure(r.track, seconds) for r in pc.getReceivers()))
+            if reads is not None and reads.done():
+                break
+            data = bytearray()
+            for _ in range(batch_frames):
+                stamp = round(index * 1e6 / 60) + 1
+                for kind, payload in ((1, gop[index % 60]), (2, pcm)):
+                    data.extend(struct.pack('>BIQ', kind, len(payload), stamp))
+                    data.extend(payload)
+                index += 1
+            await asyncio.sleep(max(0, start + index / 60 - time.monotonic()))
+            times.append(time.monotonic() * 1000)
+            await asyncio.to_thread(request, 'POST', session['ingestUrl'], data)
+        assert reads is not None and reads.done(), "receiver did not finish"
+        result = dict(await reads)
+        status = await asyncio.to_thread(request, 'GET', session['statusUrl'])
+        result['relay'] = {key:status[key] for key in ('videoEncoder', 'receivedVideo', 'queuedVideo',
+                            'droppedVideo', 'droppedAudio', 'resyncs', 'jitterUs')}
+        result.update(input_mbps=round(sum(map(len, gop))*8/1e6, 2),
+                      batch_frames=batch_frames, batch_intervals=intervals(times))
+        result['rtp'] = {r.kind:dict(received=r.packetsReceived, lost=r.packetsLost)
+                         for r in (await pc.getStats()).values() if r.type == 'inbound-rtp'}
+        print(json.dumps(result, indent=2))
+        assert result['video'].get('height') == height and not result['audio'].get('timeout')
+    finally:
+        if not receiver.done():
+            receiver.cancel()
+        if reads is not None and not reads.done():
+            reads.cancel()
+        await pc.close()
+        await asyncio.to_thread(request, 'DELETE', session['stopUrl']+'?token='+session['token'])
+        connection.close()
+
+
 async def exercise(origin, height, seconds):
     async with async_playwright() as pw:
         browser = await pw.chromium.launch(
@@ -123,23 +227,8 @@ async def exercise(origin, height, seconds):
         await page.wait_for_selector('#studio-status[data-state=live]', timeout=20000)
         pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
         try:
-            for kind in ('audio', 'video'):
-                pc.addTransceiver(kind, direction='recvonly')
-            await pc.setLocalDescription(await pc.createOffer())
-            offer = Request(origin + '/stream-api/live/whep', data=pc.localDescription.sdp.encode(),
-                            headers={'Content-Type': 'application/sdp'})
-            # Relay acknowledgement precedes FFmpeg publishing to RTSP.
-            for attempt in range(80):
-                try:
-                    with urlopen(offer, timeout=8) as response:
-                        answer = response.read().decode()
-                    break
-                except HTTPError as err:
-                    if err.code != 404 or attempt == 79:
-                        raise
-                    await asyncio.sleep(0.25)
+            await connect_receiver(origin, pc)
             whep_ms = round((time.monotonic() - start) * 1000)
-            await pc.setRemoteDescription(RTCSessionDescription(answer, 'answer'))
             samples = dict(await asyncio.gather(*(measure(r.track, seconds) for r in pc.getReceivers())))
             samples['start_to_whep_ms'] = whep_ms
             # The UI consumes getStats() deltas itself. Use cumulative totals.
@@ -165,6 +254,8 @@ async def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--height', type=int, default=720, choices=[720, 1080, 1440, 2160])
     parser.add_argument('--seconds', type=int, default=8)
+    parser.add_argument('--replay', type=int, choices=[1, 2, 6, 12, 18],
+                        help='Upload generated frames in batches of this size instead of running Studio')
     args = parser.parse_args()
     api, rtsp, whep, port = [free_port() for _ in range(4)]
     ice = free_port(socket.SOCK_DGRAM)
@@ -192,8 +283,9 @@ paths:
             for command in ([os.getenv('TEST_MEDIAMTX', 'mediamtx'), str(config)],
                             ['node', str(ROOT / 'server.js')]):
                 procs.append(await asyncio.create_subprocess_exec(*command, cwd=temp, env=env))
-            await asyncio.wait_for(exercise(f'http://127.0.0.1:{port}', args.height, args.seconds),
-                                   timeout=args.seconds + 70)
+            task = (replay(port, args.height, args.seconds, args.replay) if args.replay else
+                    exercise(f'http://127.0.0.1:{port}', args.height, args.seconds))
+            await asyncio.wait_for(task, timeout=args.seconds + 100)
         finally:
             for proc in reversed(procs):
                 if proc.returncode is None:
