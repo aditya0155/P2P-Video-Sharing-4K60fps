@@ -58,7 +58,7 @@ SOURCE = """([height, sync]) => {
         osc.connect(out);
         osc.start();
         stream.addTrack(out.stream.getAudioTracks()[0]);
-        window.synthetic = {audio, osc, stream, marker:0};
+        window.synthetic = {audio, osc, stream, canvas, marker:0};
         if (sync) {
             osc.frequency.value = 300;
             window.beginMarkers = () => setInterval(() => {
@@ -272,7 +272,7 @@ async def replay(port, height, seconds, batch_frames):
         connection.close()
 
 
-async def exercise(origin, height, seconds, faults, sync):
+async def exercise(origin, height, seconds, faults, sync, disrupt):
     async with async_playwright() as pw:
         browser = await pw.chromium.launch(
             executable_path=os.getenv('TEST_CHROME') or shutil.which('chromium'),
@@ -315,6 +315,32 @@ async def exercise(origin, height, seconds, faults, sync):
         try:
             await connect_receiver(origin, pc)
             whep_ms = round((time.monotonic() - start) * 1000)
+            if disrupt:
+                # Exercise the actual capture path at a different aspect
+                # ratio, then restore native frames and silence only the
+                # original codec's output callbacks.
+                await page.evaluate("""() => {
+                    const {canvas} = synthetic;
+                    const width = canvas.width;
+                    const pub = publisher;
+                    window.recovery = {initialCanvas: !!pub.canvas};
+                    setTimeout(() => { canvas.width = width / 2; }, 1000);
+                    setTimeout(() => {
+                        recovery.scaled = !!pub.canvas;
+                        recovery.directBefore = pub.directFrames;
+                        canvas.width = width;
+                    }, 2500);
+                    setTimeout(() => {
+                        recovery.directAfter = pub.directFrames;
+                        const original = pub.encoder;
+                        const output = pub._onChunk.bind(pub);
+                        pub._onChunk = chunk => {
+                            if (pub.encoder === original) return;
+                            if (!recovery.first) recovery.first = chunk.type;
+                            output(chunk);
+                        };
+                    }, 4000);
+                }""")
             if sync:
                 await page.evaluate('beginMarkers()')
             samples = dict(await asyncio.gather(*(measure(r.track, seconds, sync) for r in pc.getReceivers())))
@@ -339,6 +365,12 @@ async def exercise(origin, height, seconds, faults, sync):
                 assert sender['recoveredAcks'] == 1
                 counters = await page.evaluate('publisher.lastStatus')
                 assert counters and counters['timestampRepairs'] == 0 and counters['uploadAck']['batch'] > 20
+            if disrupt:
+                recovery = samples['recovery'] = await page.evaluate('recovery')
+                assert not recovery['initialCanvas'] and recovery['scaled'], recovery
+                assert recovery['directAfter'] > recovery['directBefore'], recovery
+                assert sender['encoderRestarts'] == 1 and recovery.get('first') == 'key', recovery
+                assert samples['video'].get('media_seconds', 0) > seconds - 3, samples['video']
             samples['sender'] = sender
             samples['rtp'] = {stat.kind: dict(received=stat.packetsReceived, lost=stat.packetsLost)
                               for stat in (await pc.getStats()).values() if stat.type == 'inbound-rtp'}
@@ -361,7 +393,10 @@ async def main():
                         help='Upload generated frames in batches of this size instead of running Studio')
     parser.add_argument('--faults', action='store_true', help='Lose a request and a completed ACK')
     parser.add_argument('--sync', action='store_true', help='Measure decoded tone and luma marker arrival skew')
+    parser.add_argument('--disrupt', action='store_true', help='Resize capture, then silence one encoder')
     args = parser.parse_args()
+    if args.disrupt and (args.replay or args.seconds < 11):
+        parser.error('--disrupt requires live Studio for at least 11 seconds')
     if args.sync and (args.replay or not 6 <= args.seconds <= 30):
         parser.error('--sync requires live Studio and 6 to 30 seconds')
     if args.faults and args.replay:
@@ -393,7 +428,7 @@ paths:
                             ['node', str(ROOT / 'server.js')]):
                 procs.append(await asyncio.create_subprocess_exec(*command, cwd=temp, env=env))
             task = (replay(port, args.height, args.seconds, args.replay) if args.replay else
-                    exercise(f'http://127.0.0.1:{port}', args.height, args.seconds, args.faults, args.sync))
+                    exercise(f'http://127.0.0.1:{port}', args.height, args.seconds, args.faults, args.sync, args.disrupt))
             await asyncio.wait_for(task, timeout=args.seconds + 100)
         finally:
             for proc in reversed(procs):

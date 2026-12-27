@@ -165,6 +165,40 @@ The **studio relay is deliberately open to remote browsers**, but only to the st
 
 ## Local checks
 
+Run `node --test streaming.test.js` for the queue, clock, transport and
+recovery regressions. For loopback measurements, use Chromium, Python with
+Playwright and aiortc, FFmpeg and MediaMTX 1.21.1 on PATH. Set
+`TEST_MEDIAMTX`, `TEST_FFMPEG` or `TEST_CHROME` to select local binaries.
+The bridge check defaults to the bundled Windows binaries, so set both
+media paths on other platforms. The following commands use a POSIX shell
+and create only synthetic media and temporary loopback services.
+
+```sh
+TEST_FFMPEG="$(command -v ffmpeg)" TEST_MEDIAMTX="$(command -v mediamtx)" python e2e_bridge_check.py
+python e2e_studio_synthetic.py --height 720 --seconds 15 --sync
+python e2e_studio_synthetic.py --height 2160 --seconds 15 --sync
+python e2e_studio_synthetic.py --height 720 --seconds 12 --faults
+python e2e_studio_synthetic.py --height 720 --seconds 14 --disrupt
+STUDIO_VIDEO_MODE=copy python e2e_studio_synthetic.py --height 2160 --seconds 20 --replay 18
+```
+
+Compare runs sequentially with the same host, settings and source.
+The live test drives Studio controls and counts WebCodecs callbacks and
+independently decoded WHEP frames. Receiver arrival times include jitter
+buffering and decode. A positive marker delta means the visual marker
+arrived after its tone. Check the number of matches before interpreting
+the span. These checks cannot establish physical speaker or display sync.
+Replay sends a repeated pre-encoded GOP in bursts and bypasses capture.
+The fault check loses a request, resets a completed POST and holds another
+response open. The disruption check resizes the source and suppresses
+encoder callbacks to exercise recovery.
+
+Studio requests a 50 ms audio render buffer to protect PCM timing during
+video load. The browser chooses the actual latency. The local audio graph
+is muted and still sends 10 ms PCM packets. On hosts reporting one or two
+available CPUs, the x264 path limits parallel decoding and filtering to
+one thread each to avoid extra frame buffering.
+
 Run `python run_tests.py` from this folder (Node.js must be on PATH). The suite covers:
 
 - **Page integrity** — unique element IDs, every `querySelector` target in `app.js` exists in `index.html`, every `/streaming/...` asset is in the `server.js` allowlist and shares one cache version.
