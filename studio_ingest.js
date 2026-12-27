@@ -1213,7 +1213,11 @@ function createStudioIngest(options = {}) {
             return Promise.resolve(session);
         }
 
-        const videoEncoder = await getVideoEncoder(ffmpegPath);
+        // Host-only choice. Re-encoding enforces the configured rate on
+        // browsers that ignore bitrate. A known-good encoder can instead
+        // retain its bitstream and avoid the second decode/encode entirely.
+        const videoEncoder = process.env.STUDIO_VIDEO_MODE === 'copy'
+            ? null : await getVideoEncoder(ffmpegPath);
         // The probe is asynchronous, so a second broadcast can start while it
         // runs. createSession() deliberately finishes the old session before
         // building the new one; without this check the superseded attempt

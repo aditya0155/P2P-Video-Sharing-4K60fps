@@ -34,11 +34,20 @@ the same page through the tunnel: the browser encodes locally and posts the
 frames to the relay on the host, so a remote operator uploads the encoded stream
 instead of raw screen frames.
 
-The studio captures a screen, window or tab, encodes H.264 on the GPU with
-WebCodecs, and posts the encoded frames to the relay on the machine serving the
-page. The relay hands them to a bundled ffmpeg, which copies the video (no
-second encode), encodes the mixed system + microphone audio to Opus, and
-publishes RTSP to the same `live` path OBS uses. Defaults match the OBS profile:
+Studio captures a screen, window or tab and sends H.264 frames and 48 kHz
+stereo PCM to the host. FFmpeg converts the mixed audio to Opus and publishes
+to the same `live` path OBS uses. By default the relay encodes video again to
+enforce the selected bitrate when the browser ignores it.
+
+On a CPU-limited host with a reliable browser encoder, set
+`$env:STUDIO_VIDEO_MODE = "copy"` in PowerShell before running
+`.\start_host.ps1` to pass H.264 through unchanged. This saves one decode and
+encode but leaves bitrate control to the browser. Check the receiver bitrate
+and available uplink before using it. Remove the variable and restart the
+host to restore rate enforcement. This setting only affects browser Studio.
+Raw audio alone needs about 1.55 Mbps of upload bandwidth from remote Studio.
+
+Defaults match the OBS profile at
 1920x1080, 24 fps, CBR 4 Mbps, 1 s keyframes. The local preview is the raw capture, so watch the FPS and
 dropped-frame meters, not the preview. Encoding keeps running when you switch
 away from the studio tab. The ingest client drives its encoder from a tiny
