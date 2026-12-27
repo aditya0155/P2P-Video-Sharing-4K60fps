@@ -32,3 +32,84 @@ test('truncated and oversized inputs cannot emit a frame', () => {
     assert.ok(reader.partial);
     assert.throws(() => reader.push(bad.subarray(12)), /exceeds/);
 });
+
+test('60fps release clock sheds transient delay without burst writes', () => {
+    const step = 1e6 / 60;
+    let last = 0, clock;
+    for (let i = 0; i <= 420; ++i) {
+        const pts = Math.round(i * step);
+        const arrival = 1e6 + Math.max(pts, i >= 60 ? 1250000 : 0);
+        clock = relay.advancePlayoutClock(clock, arrival, pts, 1e6, relay.PLAYOUT_DECAY_RATE);
+        const due = relay.playoutDueUs(pts, clock, relay.PLAYOUT_MARGIN_US);
+        const next = relay.releaseTime(due, last, step);
+        assert.ok(next - last >= step * 0.95 - 0.01);
+        last = next;
+    }
+    assert.ok(Math.abs(last - 8020000) < 2);
+});
+
+test('queue loss discards dependants up to a buffered IDR or requests one', () => {
+    const delta = Buffer.from([0, 0, 1, 0x41]);
+    const key = Buffer.from([0, 0, 0, 1, 0x67, 0, 0, 1, 0x65]);
+    for (const tail of [[], [key, delta]]) {
+        const videoQueue = [delta, delta, ...tail].map(payload => ({payload}));
+        const session = { videoQueue, droppedVideo: 0,
+            videoQueueBytes: videoQueue.reduce((n, item) => n + item.payload.length, 0) };
+        relay.repairVideoQueue(session);
+        assert.equal(session.needKeyframe, !tail.length);
+        assert.deepEqual(videoQueue.map(v => v.payload), tail);
+        assert.equal(session.droppedVideo, 2);
+        assert.equal(session.videoQueueBytes, Buffer.concat(tail).length);
+    }
+});
+
+const fs = require('node:fs');
+const vm = require('node:vm');
+function publisher() {
+    const window = {};
+    vm.runInNewContext(fs.readFileSync(__dirname + '/studio_ingest_client.js', 'utf8'),
+        {window, performance: {now: () => 5000}, console});
+    const pub = window.StudioIngest.createPublisher({fps: 60});
+    pub.running = true;
+    return pub;
+}
+
+test('sender waits for a successfully queued key before opening audio or sending deltas', () => {
+    const pub = publisher();
+    pub.queue.push({data: new Uint8Array(3 * 1024 * 1024)});
+    const key = {type:'key', timestamp:5000000, byteLength:1, copyTo() {}};
+    pub._onChunk(key);
+    pub.queue.clear();
+    pub._onChunk({...key, type:'delta', copyTo:assert.fail});
+    assert.equal(pub.queue.length, 0);
+    assert.equal(pub.audioOpen, false);
+    pub._onChunk(key);
+    assert.equal(pub.audioOpen, true);
+    assert.equal(pub.queue.length, 1);
+    assert.equal(pub.droppedVideo, 2);
+});
+
+test('sustained encoder delay sheds stale inputs and recovers after drain', () => {
+    const pub = publisher();
+    const chunk = {type:'key', timestamp:4500000, byteLength:1, copyTo() {}};
+    for (let i=0; i<5; ++i) pub._onChunk(chunk);
+    assert.ok(pub.overloaded);
+    pub.encoder = {state:'configured', encodeQueueSize:2};
+    pub._frameForEncode = assert.fail;
+    pub._tick();
+    assert.ok(pub.encoderSkipped > 0);
+    for (let i=0; i<12; ++i) pub._onChunk({...chunk, timestamp:5000000});
+    assert.equal(pub.overloaded, false);
+});
+
+test('codec-internal work stays bounded even when encodeQueueSize is zero', () => {
+    const pub = publisher();
+    pub.encoderWarm = pub.overloaded = true;
+    pub.encoder = {state:'configured', encodeQueueSize:0, encode:assert.fail};
+    pub.pendingTimestamps = [4700000, 4800000];
+    pub.lastOutputAt = 4900;
+    pub._tick();
+    assert.equal(pub.pendingTimestamps.length, 2);
+    pub._onChunk({type:'key', timestamp:4800000, byteLength:1, copyTo() {}});
+    assert.equal(pub.pendingTimestamps.length, 0);
+});

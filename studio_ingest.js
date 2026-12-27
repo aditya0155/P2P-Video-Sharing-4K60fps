@@ -57,7 +57,6 @@ const MAX_FRAME_BYTES = 8 * 1024 * 1024;
 // is behind, and a frame is not worth an ever-growing latency: drop it and let
 // the client's next keyframe repair the reference chain.
 const VIDEO_HIGH_WATER = 4 * 1024 * 1024;
-const AUDIO_HIGH_WATER = 1024 * 1024;
 const MAX_PENDING_AUDIO = 2 * 1024 * 1024;
 // Frames held waiting for their media time. A backlog this deep means the pipe
 // is stalled; keeping it would only add latency once it recovers.
@@ -407,8 +406,7 @@ function createVideoTransportStream() {
 }
 
 // True when an Annex B access unit contains an IDR slice. The relay uses this
-// only to clear the "ask the client for a keyframe" flag; getting it wrong
-// costs an extra IDR, never correctness.
+// to resume decoding only at a valid reference after a queue discontinuity.
 function containsIdr(payload) {
     for (let i = 0; i + 3 < payload.length; i += 1) {
         if (payload[i] !== 0 || payload[i + 1] !== 0) continue;
@@ -529,6 +527,28 @@ function createFrameReader(onFrame) {
             }
         }
     };
+}
+
+// Preserve media spacing while letting an elevated offset actually decay.
+// A full-frame minimum gap would permanently latch the largest jitter spike.
+function releaseTime(dueUs, previousUs, stepUs) {
+    return Math.max(dueUs, previousUs + stepUs * (1 - PLAYOUT_DECAY_RATE));
+}
+
+// Called only after removing a reference. A queued IDR is already a repair,
+// so the publisher should not produce another expensive keyframe in that case.
+function repairVideoQueue(session) {
+    session.needKeyframe = true;
+    while (session.videoQueue.length) {
+        const item = session.videoQueue[0];
+        if (containsIdr(item.payload)) {
+            session.needKeyframe = false;
+            return;
+        }
+        session.videoQueue.shift();
+        session.videoQueueBytes -= item.payload.length;
+        session.droppedVideo++;
+    }
 }
 
 function createStudioIngest(options = {}) {
@@ -704,16 +724,19 @@ function createStudioIngest(options = {}) {
 
     function flushAudioQueue(session) {
         const socket = session.audioSocket;
-        if (!socket || socket.destroyed) return;
-        while (session.pendingAudio.length && socket.writableLength < AUDIO_HIGH_WATER) {
+        if (!socket || socket.destroyed || session.stopping || session.audioBlocked) return;
+        while (session.pendingAudio.length) {
             const payload = session.pendingAudio.shift();
-            // This counter is the OVERFLOW BUDGET, not a record of bytes ever
-            // queued. Leaving it charged for frames that have already been
-            // written made every later queue take the `while` overflow branch
-            // in writeAudio immediately and drop all audio until the relay
-            // restarted — permanent silence after one pipe reconnect.
             session.pendingAudioBytes = Math.max(0, session.pendingAudioBytes - payload.length);
-            socket.write(payload);
+            if (!socket.write(payload)) {
+                session.audioBlocked = true;
+                socket.once('drain', () => {
+                    if (session.audioSocket !== socket) return;
+                    session.audioBlocked = false;
+                    flushAudioQueue(session);
+                });
+                return;
+            }
         }
     }
 
@@ -722,26 +745,16 @@ function createStudioIngest(options = {}) {
         session.audioBytes += payload.length;
         session.audioFrames += 1;
         session.lastAudioAt = Date.now();
-        const socket = session.audioSocket;
-        if (!socket || socket.destroyed) {
-            session.pendingAudio.push(payload);
-            session.pendingAudioBytes += payload.length;
-            while (session.pendingAudioBytes > MAX_PENDING_AUDIO && session.pendingAudio.length) {
-                const dropped = session.pendingAudio.shift();
-                session.pendingAudioBytes -= dropped.length;
-                session.droppedAudio += 1;
-            }
-            return;
-        }
-        if (socket.writableLength > AUDIO_HIGH_WATER) {
-            // Audio is tiny next to video, so a backlog here means the relay is
-            // badly behind. Dropping whole 20 ms frames keeps the timeline
-            // monotonic; queuing them would only add latency.
-            session.droppedAudio += 1;
-            return;
-        }
-        socket.write(payload);
+        // Keep a single FIFO across startup and drain events. A fresh sample
+        // must never jump ahead of PCM left over from a blocked write.
+        session.pendingAudio.push(payload);
+        session.pendingAudioBytes += payload.length;
         flushAudioQueue(session);
+        while (session.pendingAudioBytes > MAX_PENDING_AUDIO && session.pendingAudio.length) {
+            const dropped = session.pendingAudio.shift();
+            session.pendingAudioBytes -= dropped.length;
+            session.droppedAudio++;
+        }
     }
 
     function scheduleVideoPump(session, delayMs) {
@@ -775,7 +788,7 @@ function createStudioIngest(options = {}) {
                     session.videoQueueBytes -= stale.payload.length;
                 }
                 session.droppedVideo += staleCount;
-                session.needKeyframe = true;
+                repairVideoQueue(session);
                 session.resyncs += 1;
                 log(`[StudioIngest] The video pipe was wedged for `
                     + `${Math.round((resyncNowUs - tail.dueUs) / 1000)}ms; `
@@ -802,7 +815,7 @@ function createStudioIngest(options = {}) {
                 session.videoQueue.shift();
                 session.videoQueueBytes -= item.payload.length;
                 session.droppedVideo += 1;
-                session.needKeyframe = true;
+                repairVideoQueue(session);
                 continue;
             }
             if (decision === 'wait') {
@@ -865,7 +878,13 @@ function createStudioIngest(options = {}) {
         // only when the IDR is eventually written: otherwise every batch
         // response in between re-arms forceKeyframe and the encoder emits a
         // run of IDRs (a bitrate spike and a visible stutter).
-        if (session.needKeyframe && containsIdr(payload)) session.needKeyframe = false;
+        if (session.needKeyframe) {
+            if (!containsIdr(payload)) {
+                session.droppedVideo++;
+                return;
+            }
+            session.needKeyframe = false;
+        }
 
         // Fix this frame's release time NOW. It must not be recomputed later:
         // a rising jitter estimate would otherwise retroactively postpone
@@ -878,7 +897,7 @@ function createStudioIngest(options = {}) {
 
         // Keep delivery ordered when the jitter offset changes or an older
         // publisher sends irregular media timestamps.
-        const releaseUs = Math.max(dueUs, session.lastReleaseUs + step);
+        const releaseUs = releaseTime(dueUs, session.lastReleaseUs, step);
         session.lastReleaseUs = releaseUs;
 
         session.videoQueue.push({ payload, ptsUs: pts, dueUs: releaseUs });
@@ -906,6 +925,7 @@ function createStudioIngest(options = {}) {
             session.droppedVideo += 1;
             session.needKeyframe = true;
         }
+        if (session.needKeyframe) repairVideoQueue(session);
         pumpVideo(session);
     }
 
@@ -1156,19 +1176,23 @@ function createStudioIngest(options = {}) {
         });
         if (!inherited && config.audio) {
             session.audioServer = attachPipeServer('audio', () => {
+                session.audioBlocked = false;
                 flushAudioQueue(session);
             });
         }
 
         const args = [
             '-hide_banner', '-loglevel', 'warning', '-nostdin',
+            // PAT/PMT and SPS/PPS arrive at startup. Bound probing so
+            // ffmpeg opens the audio input before seconds of PCM pile up.
+            '-analyzeduration', '250000', '-probesize', '1048576',
             '-f', 'mpegts', '-i', videoPath
         ];
         if (config.audio) {
             // Deliberately NOT wallclock-stamped: PCM timestamps come from the
             // sample count. Adding wallclock here produced non-monotonic DTS
             // and "Queue input is backward in time" from the RTSP muxer.
-            args.push('-f', 's16le', '-ar', '48000', '-ac', '2', '-i', audioPath);
+            args.push('-analyzeduration', '100000', '-f', 's16le', '-ar', '48000', '-ac', '2', '-i', audioPath);
         }
         args.push('-map', '0:v:0');
         if (config.audio) {
@@ -1210,6 +1234,9 @@ function createStudioIngest(options = {}) {
                 '-sc_threshold', '0',
                 '-pix_fmt', 'yuv420p',
                 '-g', String(Math.max(1, Math.round(config.fps))),
+                // GOP length alone is a frame count. At 8 actual fps a
+                // nominal 60-frame GOP makes a new viewer wait 7.5 seconds.
+                '-force_key_frames', 'expr:if(isnan(prev_forced_t),1,gte(t,prev_forced_t+1))',
                 '-enc_time_base', '1:90000',
                 '-fps_mode', 'passthrough'
             );
@@ -1219,6 +1246,7 @@ function createStudioIngest(options = {}) {
         args.push(
             '-f', 'rtsp',
             '-rtsp_transport', 'tcp',
+            '-pkt_size', '1400', // avoid MediaMTX re-packetizing oversized RTP
             rtspUrl
         );
 
@@ -1459,6 +1487,8 @@ function createStudioIngest(options = {}) {
 module.exports = {
     createStudioIngest,
     createFrameReader,
+    repairVideoQueue,
+    releaseTime,
     normaliseConfig,
     createVideoTransportStream,
     relayRateControl,

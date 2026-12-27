@@ -552,6 +552,12 @@
             // tick free-run during that encode fills the queue with frames
             // that are then skipped before the stream has even started.
             this.encoderWarm = false;
+            this.awaitingKey = false;
+            this.encodeDelayMs = 0;
+            this.overloaded = false;
+            this.directFrames = 0;
+            this.pendingTimestamps = [];
+            this.lastOutputAt = 0;
             this.serverDropped = 0;
             this.audioOpen = false;
             this.lastStatus = null;
@@ -617,14 +623,31 @@
         }
 
         _onChunk(chunk) {
-            const { framed, isKey } = videoFrameMessage(chunk);
-            const length = chunk.byteLength;
-
+            if (!this.running) return;
+            this.lastOutputAt = performance.now();
+            while (this.pendingTimestamps.length && this.pendingTimestamps[0] <= chunk.timestamp) {
+                this.pendingTimestamps.shift();
+            }
+            const isKey = chunk.type === 'key';
+            const age = Math.max(0, performance.now() - this.startedAt - chunk.timestamp / 1000);
+            // A keyframe spike can fill a healthy GPU queue briefly. Only
+            // shrink the queue when output actually trails the media clock.
+            this.encodeDelayMs += (age - this.encodeDelayMs) * 0.2;
+            if (this.encodeDelayMs > 180) this.overloaded = true;
+            if (this.encodeDelayMs < 70) this.overloaded = false;
             this.encoderWarm = true;
             this.videoChunks += 1;
-            this.videoBytes += length;
+            this.videoBytes += chunk.byteLength;
             if (isKey) this.keyframes += 1;
-            this._enqueue(framed, 'video');
+            if (this.awaitingKey && !isKey) {
+                this.droppedVideo += 1;
+                return;
+            }
+            if (!this._enqueue(videoFrameMessage(chunk).framed, 'video')) {
+                this.awaitingKey = true;
+                return;
+            }
+            this.awaitingKey = false;
 
             // Audio is deliberately held until the first video frame exists on
             // the wire. ffmpeg normalises each input's first timestamp to zero,
@@ -649,6 +672,24 @@
             const sourceWidth = video ? video.videoWidth : 0;
             const sourceHeight = video ? video.videoHeight : 0;
             if (!sourceWidth || !sourceHeight) return null;
+
+            // When capture and output match, retain the browser's native
+            // video surface. Avoid an extra YUV -> RGB -> YUV round trip.
+            if (sourceWidth === this.width && sourceHeight === this.height && !this.canvasOnly) {
+                try {
+                    const native = new global.VideoFrame(video, { timestamp, duration });
+                    if (native.timestamp === timestamp && native.displayWidth === this.width
+                            && native.displayHeight === this.height && !native.rotation) {
+                        this.directFrames++;
+                        return native;
+                    }
+                    native.close();
+                    this.canvasOnly = true;
+                } catch (_) {
+                    // Some browsers only support canvas-backed input.
+                    this.canvasOnly = true;
+                }
+            }
 
             // Letterbox into the fixed output canvas. Sharing a window with a
             // different aspect ratio must not stretch it, and the black bars
@@ -686,16 +727,36 @@
             const encoder = this.encoder;
             if (!encoder || encoder.state !== 'configured') return;
             this.lastVideoSlot = latestSlot;
-            if (!this.encoderWarm && encoder.encodeQueueSize > 0) return;
+            // encodeQueueSize counts requests awaiting submission, excluding
+            // the codec's internal pipeline. Bound the latter by output PTS.
+            // A lost callback must not deadlock the gate: periodically allow
+            // one recovery key and retire unacknowledged timestamps.
+            const pendingLimit = !this.encoderWarm ? 1 : (this.overloaded ? 2 : ENCODER_QUEUE_LIMIT + 2);
+            if (this.pendingTimestamps.length >= pendingLimit) {
+                if (now - this.lastOutputAt < 750) {
+                    this.encoderSkipped += elapsedSlots;
+                    return;
+                }
+                this.forceKeyframe = true;
+                this.pendingTimestamps.length = 0;
+            }
 
-            const dueFrames = this.frameIndex === 0 ? 1 : Math.min(2, elapsedSlots);
+            // Shed work BEFORE encoding. Skipping an input preserves the
+            // reference chain, dropping an encoded delta does not.
+            if (this.queue.bytes > this._videoQueueLimit()) {
+                this.encoderSkipped += elapsedSlots;
+                return;
+            }
+            if (this.awaitingKey && now - this.lastKeyAt >= 200) this._requestKeyframe();
+            const dueFrames = this.frameIndex === 0 || this.overloaded ? 1 : Math.min(2, elapsedSlots);
             if (this.encoderWarm) this.encoderSkipped += elapsedSlots - dueFrames;
             const frameUs = 1000000 / this.fps;
             // Late ticks can catch up one frame. Older missed slots remain
             // gaps in the media timeline instead of shifting every later frame.
             for (let slot = latestSlot - dueFrames + 1; slot <= latestSlot; slot++) {
                 if (!this.running) return;
-                if (encoder.encodeQueueSize > ENCODER_QUEUE_LIMIT) {
+                if (this.pendingTimestamps.length >= pendingLimit
+                        || encoder.encodeQueueSize >= (this.overloaded ? 2 : ENCODER_QUEUE_LIMIT)) {
                     this.encoderSkipped += latestSlot - slot + 1;
                     break;
                 }
@@ -712,6 +773,8 @@
                     this.lastKeyAt = now;
                 }
                 try {
+                    if (!this.pendingTimestamps.length) this.lastOutputAt = now;
+                    this.pendingTimestamps.push(timestamp);
                     encoder.encode(frame, { keyFrame });
                 } catch (err) {
                     this._fail(`Could not encode a frame: ${(err && err.message) || err}`);
@@ -897,11 +960,15 @@
             this.uploadWindowMs = 0;
             this.batchBytes = adaptiveBatchBytes(this.uploadRate);
 
+            // A small, uncongested POST measures round-trip overhead, not
+            // available bandwidth. Require actual backlog before downshifting.
             if (now - this.lastAdaptAt < ADAPT_MIN_INTERVAL_MS) return;
             const next = adaptiveEncoderBitrate(
                 this.requestedBitrate, this.bitrate, this.uploadRate);
             if (next === this.bitrate) return;
             const lowering = next < this.bitrate;
+            if (lowering && this.queue.bytes < Math.min(this._videoQueueLimit() / 2,
+                    (this.bitrate / 8 + (this.audioEnabled ? 192000 : 0)) * 0.15)) return;
             // Lower quickly, raise slowly: a brief tunnel burst must not push
             // the encoder back over the link and start the queue growing again.
             if (!lowering && now - this.lastRaiseAt < ADAPT_RAISE_INTERVAL_MS) return;
@@ -948,7 +1015,7 @@
             while (this.running && this.session) {
                 const batch = await this.queue.takeBatch(
                     this.batchBytes, BATCH_DELAY_MS, () => this._waitForBatchDelay(BATCH_DELAY_MS));
-                if (!batch) return;
+                if (!batch || !this.running || !this.session) return;
 
                 const blob = new global.Blob(batch.map((item) => item.data));
                 const abort = new AbortController();
@@ -961,6 +1028,7 @@
                 }, BATCH_TIMEOUT_MS);
 
                 let response;
+                let text;
                 try {
                     response = await fetch(this.session.ingestUrl, {
                         method: 'POST',
@@ -969,6 +1037,8 @@
                         cache: 'no-store',
                         signal: abort.signal
                     });
+                    text = await response.text();
+                    if (!this.running || this.stopping) return;
                 } catch (err) {
                     if (!this.running || this.stopping) return;
                     this._fail(timedOut
@@ -981,8 +1051,6 @@
                     if (this.pumpAbort === abort) this.pumpAbort = null;
                 }
 
-                let text = '';
-                try { text = await response.text(); } catch (err) { /* connection died */ }
                 if (!response.ok) {
                     let detail = text;
                     try { detail = JSON.parse(text).error || text; } catch (err) { /* plain text */ }
@@ -1385,6 +1453,10 @@
                 droppedVideo: this.droppedVideo,
                 droppedAudio: this.droppedAudio,
                 encoderSkipped: this.encoderSkipped,
+                directFrames: this.directFrames,
+                inFlight: this.pendingTimestamps.length,
+                encodeDelayMs: Math.round(this.encodeDelayMs),
+                overloaded: this.overloaded,
                 serverDropped: this.serverDropped,
                 queuedBytes: this.queue.bytes,
                 queuedChunks: this.queue.length,
