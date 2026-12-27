@@ -7,6 +7,7 @@ Does not request real devices. The receiver is independent of the browser.
 import argparse
 import asyncio
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -47,7 +48,18 @@ SOURCE = """height => {
     };
     navigator.mediaDevices.getUserMedia = async () => {throw Error('no devices')};
     const create = StudioIngest.createPublisher;
-    StudioIngest.createPublisher = opts => window.publisher = create(opts);
+    StudioIngest.createPublisher = opts => {
+        const pub = window.publisher = create(opts);
+        const output = pub._onChunk.bind(pub);
+        window.encodeTimes = [];
+        window.encodePts = [];
+        pub._onChunk = chunk => {
+            encodeTimes.push(performance.now());
+            encodePts.push(chunk.timestamp / 1000);
+            output(chunk);
+        };
+        return pub;
+    };
 }"""
 
 
@@ -57,20 +69,34 @@ def free_port(kind=socket.SOCK_STREAM):
         return sock.getsockname()[1]
 
 
+def intervals(times_ms):
+    gaps = sorted(b - a for a, b in zip(times_ms, times_ms[1:]))
+    if not gaps:
+        return {}
+    result = {f"p{p}_ms": round(gaps[math.ceil(len(gaps) * p / 100) - 1], 2)
+              for p in (50, 95, 99)}
+    result.update(max_ms=round(gaps[-1], 2), over_50=sum(g > 50 for g in gaps),
+                  over_100=sum(g > 100 for g in gaps), over_250=sum(g > 250 for g in gaps))
+    return result
+
+
 async def measure(track, seconds):
     times = []
     pts = []
     start = time.monotonic()
     while time.monotonic() - start < seconds or len(times) < 2:
-        frame = await asyncio.wait_for(track.recv(), 6)
+        try:
+            frame = await asyncio.wait_for(track.recv(), 6)
+        except asyncio.TimeoutError:
+            return track.kind, dict(count=len(times), timeout=True)
         times.append(time.monotonic())
         pts.append(frame.time)
-    gaps = sorted((b - a) * 1000 for a, b in zip(times, times[1:]))
     result = dict(count=len(times), first_ms=round((times[0] - start) * 1000),
-                  p95_ms=round(gaps[int(len(gaps) * .95)], 2),
-                  max_ms=round(gaps[-1], 2), media_seconds=round(pts[-1] - pts[0], 3))
+                  delivery=intervals([t * 1000 for t in times]),
+                  pts=intervals([p * 1000 for p in pts]),
+                  media_seconds=round(pts[-1] - pts[0], 3))
     if track.kind == 'video':
-        result.update(height=frame.height, fps=round(len(gaps) / (times[-1] - times[0]), 2))
+        result.update(height=frame.height, fps=round((len(times)-1) / (times[-1] - times[0]), 2))
     return track.kind, result
 
 
@@ -119,9 +145,14 @@ async def exercise(origin, height, seconds):
             # The UI consumes getStats() deltas itself. Use cumulative totals.
             sender = await page.evaluate('publisher.getStats()')
             sender['fps'] = round(sender['videoChunks'] * 1000 / sender['uptimeMs'], 2)
+            wall, media = await page.evaluate('[encodeTimes, encodePts]')
+            sender.update(delivery=intervals(wall), pts=intervals(media))
             samples['sender'] = sender
+            samples['rtp'] = {stat.kind: dict(received=stat.packetsReceived, lost=stat.packetsLost)
+                              for stat in (await pc.getStats()).values() if stat.type == 'inbound-rtp'}
             print(json.dumps(samples, indent=2))
-            assert samples['video']['height'] == height and samples['audio']['count'] > 1
+            assert samples['video'].get('height') == height and samples['audio']['count'] > 1
+            assert not samples['audio'].get('timeout')
         finally:
             await pc.close()
             await page.click('#btn-stop', timeout=5000)
