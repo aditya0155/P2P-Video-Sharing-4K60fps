@@ -204,7 +204,7 @@ async def replay(port, height, seconds, batch_frames):
         connection.close()
 
 
-async def exercise(origin, height, seconds):
+async def exercise(origin, height, seconds, faults):
     async with async_playwright() as pw:
         browser = await pw.chromium.launch(
             executable_path=os.getenv('TEST_CHROME') or shutil.which('chromium'),
@@ -212,6 +212,20 @@ async def exercise(origin, height, seconds):
         page = await browser.new_page()
         await page.route('**/*', lambda r: r.continue_() if r.request.url.startswith(origin + '/')
                          else r.abort())
+        injected = set()
+        if faults:
+            async def interrupt(route):
+                sequence = route.request.url.partition('&batch=')[-1]
+                if sequence not in ('4','12') or sequence in injected:
+                    await route.continue_()
+                    return
+                injected.add(sequence)
+                if sequence == '12':
+                    # The server has already consumed the body. Lose only the ACK.
+                    response = await route.fetch()
+                    assert response.ok
+                await route.abort('connectionreset')
+            await page.route(origin + '/stream-api/studio/ingest/**', interrupt)
         page.on('pageerror', lambda err: print('page error', err))
         page.on('console', lambda msg: print(msg.text, flush=True) if '[Studio]' in msg.text else None)
         await page.goto(origin + '/streaming/studio')
@@ -236,6 +250,10 @@ async def exercise(origin, height, seconds):
             sender['fps'] = round(sender['videoChunks'] * 1000 / sender['uptimeMs'], 2)
             wall, media = await page.evaluate('[encodeTimes, encodePts]')
             sender.update(delivery=intervals(wall), pts=intervals(media))
+            if faults:
+                assert injected == {'4','12'} and sender['uploadRetries'] == 2
+                counters = await page.evaluate('publisher.lastStatus')
+                assert counters and counters['timestampRepairs'] == 0
             samples['sender'] = sender
             samples['rtp'] = {stat.kind: dict(received=stat.packetsReceived, lost=stat.packetsLost)
                               for stat in (await pc.getStats()).values() if stat.type == 'inbound-rtp'}
@@ -256,7 +274,10 @@ async def main():
     parser.add_argument('--seconds', type=int, default=8)
     parser.add_argument('--replay', type=int, choices=[1, 2, 6, 12, 18],
                         help='Upload generated frames in batches of this size instead of running Studio')
+    parser.add_argument('--faults', action='store_true', help='Lose a request and a completed ACK')
     args = parser.parse_args()
+    if args.faults and args.replay:
+        parser.error('--faults requires browser Studio')
     api, rtsp, whep, port = [free_port() for _ in range(4)]
     ice = free_port(socket.SOCK_DGRAM)
     with tempfile.TemporaryDirectory() as temp:
@@ -284,7 +305,7 @@ paths:
                             ['node', str(ROOT / 'server.js')]):
                 procs.append(await asyncio.create_subprocess_exec(*command, cwd=temp, env=env))
             task = (replay(port, args.height, args.seconds, args.replay) if args.replay else
-                    exercise(f'http://127.0.0.1:{port}', args.height, args.seconds))
+                    exercise(f'http://127.0.0.1:{port}', args.height, args.seconds, args.faults))
             await asyncio.wait_for(task, timeout=args.seconds + 100)
         finally:
             for proc in reversed(procs):

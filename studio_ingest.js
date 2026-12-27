@@ -1012,7 +1012,7 @@ function createStudioIngest(options = {}) {
     // ReadableStream request body over HTTP/1.1, so the browser sends a batch
     // and waits for this response before composing the next one. That wait is
     // the transport's backpressure signal.
-    function handleBatch(req, res, session, token) {
+    function handleBatch(req, res, session, token, sequence) {
         if (!tokenMatches(session.token, token)) {
             writeJson(res, 403, { error: 'Invalid or missing session token.' });
             return;
@@ -1026,15 +1026,31 @@ function createStudioIngest(options = {}) {
         }
         session.lastActivityUs = monotonicUs();
 
-        if (session.uploading) {
-            writeJson(res, 409, { error: 'Another batch is still uploading.' });
+        const cursor = session.batchCursor;
+        const batchId = cursor && sequence !== null && /^(0|[1-9][0-9]*)$/.test(sequence)
+            ? Number(sequence) : null;
+        if (cursor && (!Number.isSafeInteger(batchId) || batchId > cursor.next || batchId < cursor.next - 1)) {
+            writeJson(res, 409, {error: 'Unexpected upload sequence.'});
             req.resume();
             return;
         }
-        session.uploading = true;
-        const release = () => { session.uploading = false; };
+        if (session.uploading) {
+            writeJson(res, cursor ? 425 : 409, { error: 'Another batch is still uploading.' });
+            req.resume();
+            return;
+        }
+        // A retry always contains the SAME immutable Blob. Remember only
+        // the number of complete frames dispatched before a broken upload.
+        // Never repeat PCM or send a duplicate H.264 reference to FFmpeg.
+        const duplicate = cursor && batchId === cursor.next - 1;
+        const skip = cursor ? (duplicate ? cursor.previous : cursor.committed) : 0;
+        session.uploading = req;
+        const release = () => {
+            if (session.uploading === req) session.uploading = null;
+        };
         req.once('end', release);
         req.once('aborted', release);
+        req.once('error', release);
         let responded = false;
         let frames = 0;
 
@@ -1048,8 +1064,14 @@ function createStudioIngest(options = {}) {
         }
 
         const reader = createFrameReader((type, payload, ptsUs) => {
-            dispatchFrame(session, type, payload, ptsUs);
             frames += 1;
+            if (frames <= skip) return true;
+            if (duplicate) {
+                reject(409, 'Batch replay changed length.');
+                return false;
+            }
+            dispatchFrame(session, type, payload, ptsUs);
+            if (cursor) cursor.committed = frames;
             if (session.state !== 'live') {
                 reject(409, session.error || `Session is ${session.state}.`);
                 return false;
@@ -1069,6 +1091,10 @@ function createStudioIngest(options = {}) {
 
         req.on('end', () => {
             if (responded) return;
+            if (cursor && (!frames || frames < skip)) {
+                reject(409, 'Batch replay is incomplete.');
+                return;
+            }
             if (reader.partial) {
                 reject(400, 'Protocol error: a batch ended in the middle of a frame.');
                 return;
@@ -1077,6 +1103,11 @@ function createStudioIngest(options = {}) {
                 reject(409, session.error || `Session is ${session.state}.`);
                 return;
             }
+            if (cursor && !duplicate) {
+                cursor.previous = frames;
+                cursor.committed = 0;
+                cursor.next++;
+            }
             responded = true;
             // The batch response is the fastest possible keyframe request: the
             // client sees it on the very next POST (~16ms) instead of waiting
@@ -1084,6 +1115,7 @@ function createStudioIngest(options = {}) {
             // H.264 reference chain before the viewer notices a freeze.
             writeJson(res, 200, {
                 ok: true,
+                batch: cursor ? batchId : undefined,
                 frames,
                 needKeyframe: Boolean(session.needKeyframe)
             });
@@ -1146,6 +1178,7 @@ function createStudioIngest(options = {}) {
             muxVideo: createVideoTransportStream(),
             videoQueueBytes: 0,
             videoTimer: null,
+            batchCursor: input && input.sequenced === true ? {next:0, committed:0, previous:0} : null,
             videoClock: {},
             pipeBackpressure: 0,
             videoBlocked: false,
@@ -1426,6 +1459,7 @@ function createStudioIngest(options = {}) {
                     writeJson(res, 201, {
                         id: session.id,
                         token: session.token,
+                        sequenced: Boolean(session.batchCursor),
                         ingestUrl: `/stream-api/studio/ingest/${session.id}?token=${session.token}`,
                         statusUrl: `/stream-api/studio/session/${session.id}`,
                         stopUrl: `/stream-api/studio/session/${session.id}`,
@@ -1462,7 +1496,7 @@ function createStudioIngest(options = {}) {
                 return true;
             }
             const token = requestUrl.searchParams.get('token') || '';
-            handleBatch(req, res, session, token);
+            handleBatch(req, res, session, token, requestUrl.searchParams.get('batch'));
             return true;
         }
 

@@ -329,3 +329,39 @@ test('pipe drain resumes FIFO audio and discards undecodable video after a stall
     assert.equal(session.videoQueueBytes,0);
     assert.equal(session.needKeyframe,false);
 });
+
+test('mid-body disconnect and lost ACK commit each PCM frame once in order', () => {
+    const {EventEmitter} = require('node:events');
+    const manager = relay.createStudioIngest();
+    const session = {state:'live',token:'test', config:{audio:true}, audioFrames:0, audioBytes:0,
+        pendingAudio:[], pendingAudioBytes:0, batchCursor:{next:0, committed:0, previous:0}};
+    manager._sessions.set('abc',session);
+    const upload = id => {
+        const req = Object.assign(new EventEmitter(),{method:'POST',resume() {}});
+        const res = {writeHead(status) {req.status = status;},end(data) {req.body = JSON.parse(data);}};
+        manager.handle(req,res,new URL('http://localhost/stream-api/studio/ingest/abc?token=test&batch='+id));
+        return req;
+    };
+    const data = Buffer.concat([0,1,2].map(n => packet(2,Buffer.alloc(4,n))));
+    const first = upload(0);
+    first.emit('data',data.subarray(0,25));
+    assert.equal(session.audioFrames,1);
+    assert.equal(upload(0).status,425);
+    first.emit('aborted');
+    for (let i=0;i<2;i++) {
+        const retry = upload(0);
+        retry.emit('data',data);
+        retry.emit('end');
+        assert.equal(retry.status,200);
+        assert.equal(retry.body.frames,3);
+        assert.equal(retry.body.batch,0);
+        assert.equal(session.audioFrames,3);
+    }
+    assert.equal(upload(2).status,409);
+    const next = upload(1);
+    next.emit('data',packet(2,Buffer.alloc(4,3)));
+    next.emit('end');
+    assert.equal(next.status,200);
+    assert.deepEqual(session.pendingAudio.map(item => item[0]),[0,1,2,3]);
+    assert.equal(upload(0).status,409);
+});

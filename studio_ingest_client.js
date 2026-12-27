@@ -585,6 +585,7 @@
             this.uploadWindowBytes = 0;
             this.uploadWindowMs = 0;
             this.uploadSamples = 0;
+            this.uploadRetries = 0;
             this.lastAdaptAt = 0;
             this.lastRaiseAt = 0;
             this.relayLive = false;
@@ -1024,6 +1025,8 @@
         // HTTP. Awaiting the response before composing the next batch is the
         // backpressure loop.
         async _pump() {
+            const sequenced = this.session.sequenced === true;
+            let batchId = 0;
             while (this.running && this.session) {
                 const batch = await this.queue.takeBatch(
                     this.batchBytes, BATCH_DELAY_MS, () => this._waitForBatchDelay(BATCH_DELAY_MS));
@@ -1041,16 +1044,43 @@
 
                 let response;
                 let text;
+                let accepted;
+                const suffix = sequenced ? `&batch=${batchId}` : '';
                 try {
-                    response = await fetch(this.session.ingestUrl, {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/octet-stream' },
-                        body: blob,
-                        cache: 'no-store',
-                        signal: abort.signal
-                    });
-                    text = await response.text();
-                    if (!this.running || this.stopping) return;
+                    // Legacy hosts cannot deduplicate a lost acknowledgement.
+                    // Retry only after explicit negotiation, within the same
+                    // deadline, and never advance the queue without an ACK.
+                    for (let attempt = 0; ; attempt++) {
+                        if (!this.running || abort.signal.aborted) return;
+                        try {
+                            response = await fetch(this.session.ingestUrl + suffix, {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/octet-stream' },
+                                body: blob,
+                                cache: 'no-store',
+                                signal: abort.signal
+                            });
+                            text = await response.text();
+                            if (!this.running || this.stopping) return;
+                            if ([408, 425, 502, 503, 504].includes(response.status)
+                                    && sequenced && attempt < 3) {
+                                throw new Error(`Temporary relay response ${response.status}`);
+                            }
+                            if (response.ok && sequenced) {
+                                accepted = JSON.parse(text);
+                                if (accepted.batch !== batchId || accepted.frames !== batch.length) {
+                                    throw new Error('Invalid upload acknowledgement.');
+                                }
+                            }
+                            break;
+                        } catch (err) {
+                            if (!sequenced || attempt >= 3 || abort.signal.aborted) throw err;
+                            if (!this.running || this.stopping) return;
+                            this.uploadRetries++;
+                            await new Promise(resolve => setTimeout(resolve, 100 * 2 ** attempt));
+                            if (timedOut) throw err;
+                        }
+                    }
                 } catch (err) {
                     if (!this.running || this.stopping) return;
                     this._fail(timedOut
@@ -1072,8 +1102,10 @@
                 }
 
                 this._noteUpload(blob.size, performance.now() - startedAt);
-                let accepted = null;
-                try { accepted = JSON.parse(text); } catch (err) { /* older relay */ }
+                if (sequenced) batchId++;
+                else {
+                    try { accepted = JSON.parse(text); } catch (err) { /* older relay */ }
+                }
                 if (accepted && Number(accepted.frames) > 0) this._markRelayLive();
                 // The relay reports a broken reference chain on the batch
                 // response itself. Waiting for the 900ms status poll used to
@@ -1354,6 +1386,7 @@
                         cbr: this.cbr,
                         audio: this.audioEnabled,
                         audioBitrate: this.audioBitrate,
+                        sequenced: true,
                         remote: this.remote
                     })
                 });
@@ -1502,6 +1535,7 @@
                 bitrate: (bytesDelta * 8) / seconds,
                 targetBitrate: this.bitrate,
                 uploadRate: this.uploadRate * 8,
+                uploadRetries: this.uploadRetries,
                 batchBytes: this.batchBytes,
                 relayLive: this.relayLive,
                 width: this.width,
