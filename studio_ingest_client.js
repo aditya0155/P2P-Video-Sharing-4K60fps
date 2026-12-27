@@ -588,6 +588,8 @@
             this.uploadWindowMs = 0;
             this.uploadSamples = 0;
             this.uploadRetries = 0;
+            this.recoveredAcks = 0;
+            this.pendingAck = null;
             this.pendingRate = null;
             this.lastAdaptAt = 0;
             this.lastRaiseAt = 0;
@@ -1116,13 +1118,17 @@
                 let response;
                 let text;
                 let accepted;
+                const pending = sequenced ? {batch:batchId, frames:batch.length, startedAt, abort} : null;
+                this.pendingAck = pending;
                 const suffix = sequenced ? `&batch=${batchId}` : '';
                 try {
                     // Legacy hosts cannot deduplicate a lost acknowledgement.
                     // Retry only after explicit negotiation, within the same
                     // deadline, and never advance the queue without an ACK.
                     for (let attempt = 0; ; attempt++) {
-                        if (!this.running || abort.signal.aborted) return;
+                        if (!this.running) return;
+                        if (pending?.confirmed) break;
+                        if (abort.signal.aborted) throw new Error('Upload aborted');
                         try {
                             response = await fetch(this.session.ingestUrl + suffix, {
                                 method: 'POST',
@@ -1145,6 +1151,7 @@
                             }
                             break;
                         } catch (err) {
+                            if (pending?.confirmed) break;
                             if (!sequenced || attempt >= 3 || abort.signal.aborted) throw err;
                             if (!this.running || this.stopping) return;
                             this.uploadRetries++;
@@ -1162,8 +1169,17 @@
                 } finally {
                     clearTimeout(timeout);
                     if (this.pumpAbort === abort) this.pumpAbort = null;
+                    if (this.pendingAck === pending) this.pendingAck = null;
                 }
 
+                if (pending?.confirmed) {
+                    // The server committed the exact batch, but the response
+                    // was stranded. Don't count the wait as link throughput.
+                    this.recoveredAcks++;
+                    batchId++;
+                    this._markRelayLive();
+                    continue;
+                }
                 if (!response.ok) {
                     let detail = text;
                     try { detail = JSON.parse(text).error || text; } catch (err) { /* plain text */ }
@@ -1283,6 +1299,19 @@
             this._enqueue(frameMessage(AUDIO, payload, message.timestamp), 'audio');
         }
 
+        _confirmUpload(status) {
+            const pending = this.pendingAck;
+            const ack = status.uploadAck;
+            // Normal responses win. An independent status poll may release
+            // the pump only for this session's exact completed sequence.
+            if (!pending || !ack || status.state !== 'live' || status.id !== this.session?.id
+                    || !status.id || pending.abort.signal.aborted
+                    || ack.batch !== pending.batch || ack.frames !== pending.frames
+                    || performance.now() - pending.startedAt < 400) return;
+            pending.confirmed = true;
+            pending.abort.abort();
+        }
+
         async _pollStatus() {
             if (!this.running || !this.session || this.statusPolling) return;
             const now = performance.now();
@@ -1299,6 +1328,7 @@
                 if (!this.running || session !== this.session) return;
                 this.statusFailures = 0;
                 this.lastStatus = status;
+                this._confirmUpload(status);
                 if (status.needKeyframe) this._requestKeyframe();
                 this.serverDropped = status.droppedVideo || 0;
                 if (Number(status.videoFrames) > 0 || Number(status.audioFrames) > 0) {
@@ -1604,6 +1634,7 @@
                 targetBitrate: this.bitrate,
                 uploadRate: this.uploadRate * 8,
                 uploadRetries: this.uploadRetries,
+                recoveredAcks: this.recoveredAcks,
                 batchBytes: this.batchBytes,
                 relayLive: this.relayLive,
                 width: this.width,

@@ -216,14 +216,18 @@ async def exercise(origin, height, seconds, faults):
         if faults:
             async def interrupt(route):
                 sequence = route.request.url.partition('&batch=')[-1]
-                if sequence not in ('4','12') or sequence in injected:
+                if sequence not in ('4','12','20') or sequence in injected:
                     await route.continue_()
                     return
                 injected.add(sequence)
-                if sequence == '12':
+                if sequence in ('12','20'):
                     # The server has already consumed the body. Lose only the ACK.
                     response = await route.fetch()
                     assert response.ok
+                    if sequence == '20':
+                        # Leave the response indefinitely pending. A separate
+                        # status poll must unblock the next batch.
+                        return
                 await route.abort('connectionreset')
             await page.route(origin + '/stream-api/studio/ingest/**', interrupt)
         page.on('pageerror', lambda err: print('page error', err))
@@ -257,9 +261,10 @@ async def exercise(origin, height, seconds, faults):
             wall, media = await page.evaluate('[encodeTimes, encodePts]')
             sender.update(delivery=intervals(wall), pts=intervals(media))
             if faults:
-                assert injected == {'4','12'} and sender['uploadRetries'] == 2
+                assert injected == {'4','12','20'} and sender['uploadRetries'] == 2
+                assert sender['recoveredAcks'] == 1
                 counters = await page.evaluate('publisher.lastStatus')
-                assert counters and counters['timestampRepairs'] == 0
+                assert counters and counters['timestampRepairs'] == 0 and counters['uploadAck']['batch'] > 20
             samples['sender'] = sender
             samples['rtp'] = {stat.kind: dict(received=stat.packetsReceived, lost=stat.packetsLost)
                               for stat in (await pc.getStats()).values() if stat.type == 'inbound-rtp'}

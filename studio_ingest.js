@@ -604,6 +604,11 @@ function createStudioIngest(options = {}) {
             id: session.id,
             state: session.state,
             error: session.error || null,
+            // Expose only fully committed batches. A partial POST can
+            // advance the parser without committing its sequence.
+            uploadAck: session.batchCursor && session.batchCursor.next > 0
+                ? {batch: session.batchCursor.next - 1, frames: session.batchCursor.previous}
+                : undefined,
             remote: session.config.remote,
             lateDropUs: session.lateDropUs,
             playoutDelayUs: session.playoutDelayUs,

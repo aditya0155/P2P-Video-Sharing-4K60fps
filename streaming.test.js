@@ -445,3 +445,21 @@ test('an expired drain request cannot freeze capture or apply stale bitrate', ()
     assert.equal(pub.pendingRate,null);
     assert.equal(pub.frameIndex,1);
 });
+
+test('a stranded ACK can only be confirmed by matching live session, sequence and count', () => {
+    const pub = publisher();
+    pub.session = {id:'current'};
+    const abort = new AbortController();
+    pub.pendingAck = {batch:12,frames:4,startedAt:4950,abort};
+    const status = {state:'live',id:'current',uploadAck:{batch:12,frames:4}};
+    pub._confirmUpload(status);
+    assert.equal(abort.signal.aborted,false);
+    pub.pendingAck.startedAt = 4000;
+    for (const change of [{id:'previous'}, {state:'failed'}, {uploadAck:null},
+            {uploadAck:{batch:11,frames:4}}, {uploadAck:{batch:12,frames:3}}]) {
+        pub._confirmUpload({...status,...change});
+        assert.equal(abort.signal.aborted,false);
+    }
+    pub._confirmUpload(status);
+    assert.ok(abort.signal.aborted && pub.pendingAck.confirmed);
+});
