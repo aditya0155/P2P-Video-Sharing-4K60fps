@@ -625,3 +625,21 @@ test('a stale Studio process cannot reclaim an active foreign path', () => {
     assert.equal(check({ready:false},true),false);
     assert.equal(check(null,false),false);
 });
+
+test('a failed RTSP muxer is reported before process exit, even across stderr chunks', () => {
+    const source = fs.readFileSync(__dirname + '/studio_ingest.js','utf8');
+    const body = source.slice(source.indexOf('    function noteStderr('),source.indexOf('    function clearTimers('));
+    const failures = [];
+    const env = {options:{},failSession(session,reason) {session.stopping = true; failures.push(reason);}};
+    vm.runInNewContext(body,env);
+    const send = (session,line) => env.noteStderr(session,Buffer.from(line));
+    const session = {stderrTail:''};
+    send(session,'[input] Broken pipe\n[rtsp] Failed reading RTSP data: End of file\n');
+    send(session,'[vost] Error submitting a packet to the muxer: Bro');
+    assert.deepEqual(failures,[]);
+    send(session,'ken pipe\n');
+    send(session,'Error submitting a packet to the muxer: Broken pipe\n');
+    send({stopping:true,stderrTail:''},'av_interleaved_write_frame(): Broken pipe');
+    assert.equal(failures.length,1);
+    assert.match(failures[0],/Broken pipe/);
+});

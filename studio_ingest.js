@@ -683,6 +683,14 @@ function createStudioIngest(options = {}) {
         const text = chunk.toString('utf8');
         session.stderrTail = (session.stderrTail + text).slice(-4096);
         if (options.echoStderr) process.stderr.write(text);
+        // FFmpeg 7 can terminate its muxer yet keep the overall process
+        // blocked on the next input read. A takeover may be the last input
+        // we ever get. Match the fatal output diagnostic across pipe chunks,
+        // never a generic warning, an input error or an intentional stop.
+        if (session.stopping || session.finalized) return;
+        const fatal = session.stderrTail.match(
+            /(?:Error submitting a packet to the muxer|av_interleaved_write_frame\(\)|Error writing trailer)[^\r\n]*(?:Broken pipe|Connection reset by peer|Connection refused)/i);
+        if (fatal) failSession(session, `FFmpeg output failed: ${fatal[0]}`);
     }
 
     function clearTimers(session) {
