@@ -260,3 +260,72 @@ test('cold encoder preserves captured PCM in order behind the first picture', as
         assert.equal(Number(Buffer.from(item.data).readBigUInt64BE(5)),4900000+i*10000);
     });
 });
+
+test('clock resets and implausible timestamps cannot wedge following frames', () => {
+    const clock = {};
+    const step = 1e6 / 60;
+    const points = [1, 16668, 33334, 66668, 0, 500, 17167, Number.MAX_SAFE_INTEGER, 9001, 25668];
+    const pts = points.map((stamp,i) => relay.videoTimestamp(clock, stamp,
+        1000000 + i * step, step, 1500000));
+    assert.deepEqual(pts.slice(0,4), [0,16667,33333,66667]);
+    for (let i = 4; i < pts.length; ++i) assert.ok(Math.abs(pts[i]-pts[i-1]-step) <= 1);
+    assert.equal(clock.repairs, 3);
+});
+
+test('queue byte limit leaves room for a high-rate remote playout buffer and one batch', () => {
+    assert.equal(relay.queueByteBudget({bitrate:4000000},100000), 4*1024*1024);
+    const high = relay.queueByteBudget({bitrate:50000000},720000);
+    assert.ok(high >= 50000000 / 8 * 1.02);
+    assert.ok(high < 8*1024*1024);
+});
+
+test('already coalesced batches skip the timer without splitting whole frames', async () => {
+    const pub = publisher();
+    const queue = pub.queue;
+    for (let i = 0; i < 4; ++i) queue.push({data:Buffer.alloc(100), i});
+    const items = await queue.takeBatch(200, 16, assert.fail);
+    assert.deepEqual(Array.from(items, item => item.i), [0,1]);
+    assert.equal(queue.bytes,200);
+});
+
+test('pipe drain resumes FIFO audio and discards undecodable video after a stall', () => {
+    const {EventEmitter} = require('node:events');
+    let now = 0;
+    const source = fs.readFileSync(__dirname + '/studio_ingest.js', 'utf8')
+        .replace('        _sessions: sessions,','        pumpVideo, writeAudio, _sessions: sessions,');
+    const context = {module:{}, require, Buffer, console, __dirname,
+        process:{env:{}, hrtime:{bigint:() => BigInt(now)*1000n}}};
+    vm.runInNewContext(source, context);
+    const manager = context.module.exports.createStudioIngest({log() {}});
+    function slowPipe() {
+        const stream = new EventEmitter();
+        stream.written = [];
+        stream.write = data => { stream.written.push(data); return stream.written.length !== 1; };
+        return stream;
+    }
+    const videoSocket = slowPipe(), audioSocket = slowPipe();
+    const session = {videoSocket, audioSocket, config:{audio:true}, pendingAudio:[],
+        pendingAudioBytes:0, audioFrames:0, audioBytes:0, videoQueue:[], videoQueueBytes:0,
+        droppedVideo:0, resyncs:0, lateDropUs:300000, pipeBackpressure:0, muxVideo:data=>data};
+    for (let i=0; i<3; i++) manager.writeAudio(session,Buffer.from([i]));
+    assert.equal(session.pendingAudioBytes, 2);
+    assert.equal(audioSocket.listenerCount('drain'),1);
+    audioSocket.emit('drain');
+    assert.deepEqual(audioSocket.written.map(buf => buf[0]),[0,1,2]);
+    assert.equal(session.pendingAudioBytes,0);
+
+    const key = Buffer.from([0,0,1,0x65]), delta = Buffer.from([0,0,1,0x41]);
+    for (const [payload,dueUs] of [[key,0],[delta,10000],[delta,380000],[key,400000]]) {
+        session.videoQueue.push({payload,dueUs});
+        session.videoQueueBytes += payload.length;
+        manager.pumpVideo(session);
+    }
+    assert.equal(videoSocket.listenerCount('drain'),1);
+    assert.equal(videoSocket.written.length,1);
+    now = 400000;
+    videoSocket.emit('drain');
+    assert.deepEqual(videoSocket.written,[key,key]);
+    assert.equal(session.droppedVideo,2);
+    assert.equal(session.videoQueueBytes,0);
+    assert.equal(session.needKeyframe,false);
+});

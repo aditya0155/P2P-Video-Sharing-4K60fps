@@ -53,10 +53,6 @@ const HEADER_BYTES = 13;
 // A single encoded access unit at 4K is well under 4 MB; this is a sanity
 // bound on a hostile length prefix, not a codec limit.
 const MAX_FRAME_BYTES = 8 * 1024 * 1024;
-// ffmpeg reads the video pipe continuously. If this much is queued, the relay
-// is behind, and a frame is not worth an ever-growing latency: drop it and let
-// the client's next keyframe repair the reference chain.
-const VIDEO_HIGH_WATER = 4 * 1024 * 1024;
 const MAX_PENDING_AUDIO = 2 * 1024 * 1024;
 // Frames held waiting for their media time. A backlog this deep means the pipe
 // is stalled; keeping it would only add latency once it recovers.
@@ -85,6 +81,10 @@ const REMOTE_VIDEO_LATE_DROP_US = 1500000;
 // chain and asked for an IDR each time. Measured end to end: 60fps in, ~27fps
 // decoded at the viewer, 22 resyncs and 407 dropped frames in 14 seconds.
 const PLAYOUT_MARGIN_US = 20000;
+// PCM must be available before video is due, including the input read
+// and Opus packet boundaries. Otherwise the RTSP muxer repeatedly stalls
+// on audio and releases several video frames together.
+const LOCAL_AUDIO_LEAD_US = 80000;
 // Jitter spikes raise the offset immediately; a quiet link lets it fall back
 // slowly (5% of elapsed time) so a single hiccup does not add latency forever.
 const PLAYOUT_DECAY_RATE = 0.05;
@@ -535,6 +535,37 @@ function releaseTime(dueUs, previousUs, stepUs) {
     return Math.max(dueUs, previousUs + stepUs * (1 - PLAYOUT_DECAY_RATE));
 }
 
+// Normalize a publisher clock once at ingress. Preserve real gaps and
+// rounded frame grids, but do not allow a reset or a bogus far-future PTS
+// to park the write timer for hours. Missing timestamps advance one slot.
+function videoTimestamp(clock, rawUs, arrivalUs, stepUs, maxLeadUs) {
+    const valid = Number.isSafeInteger(rawUs) && rawUs > 0;
+    if (clock.originUs === undefined) {
+        clock.originUs = arrivalUs;
+        clock.lastUs = 0;
+        clock.offsetUs = valid ? rawUs : null;
+        clock.repairs = 0;
+        return 0;
+    }
+    const fallback = clock.lastUs + stepUs;
+    if (valid && clock.offsetUs === null) clock.offsetUs = rawUs - fallback;
+    let next = valid ? rawUs - clock.offsetUs : fallback;
+    if (next <= clock.lastUs || next > arrivalUs - clock.originUs + maxLeadUs) {
+        next = fallback;
+        clock.offsetUs = valid ? rawUs - next : null;
+        clock.repairs++;
+    }
+    clock.lastUs = next;
+    return next;
+}
+
+// The remote playout buffer alone can exceed 4 MiB at 50 Mbps.
+// Provide room for a batch and an IDR, still bounded by time and count.
+function queueByteBudget(config, marginUs) {
+    return Math.max(VIDEO_QUEUE_LIMIT,
+        Math.ceil(config.bitrate / 8 * (marginUs / 1e6 + 0.5)));
+}
+
 // Called only after removing a reference. A queued IDR is already a repair,
 // so the publisher should not produce another expensive keyframe in that case.
 function repairVideoQueue(session) {
@@ -586,6 +617,10 @@ function createStudioIngest(options = {}) {
             videoFrames: session.videoFrames,
             receivedVideo: session.receivedVideo,
             queuedVideo: session.videoQueue.length,
+            queuedVideoBytes: session.videoQueueBytes,
+            queuedAudioBytes: session.pendingAudioBytes,
+            timestampRepairs: session.videoClock.repairs || 0,
+            pipeBackpressure: session.pipeBackpressure,
             audioFrames: session.audioFrames,
             droppedVideo: session.droppedVideo,
             droppedAudio: session.droppedAudio,
@@ -768,7 +803,7 @@ function createStudioIngest(options = {}) {
     // The due time paces delivery. The transport stream carries the original
     // presentation timestamp even when a late timer releases several frames.
     function pumpVideo(session) {
-        if (session.videoTimer) return;
+        if (session.videoTimer || session.videoBlocked || session.stopping) return;
         const socket = session.videoSocket;
         if (!socket || socket.destroyed) return;
 
@@ -798,14 +833,6 @@ function createStudioIngest(options = {}) {
 
         let writes = 0;
         while (session.videoQueue.length) {
-            if (socket.writableLength > VIDEO_HIGH_WATER) {
-                // The pipe is full. Retry rather than drop: the queue's
-                // release times make the delay visible, and the emergency
-                // check above stops it from becoming permanent latency.
-                scheduleVideoPump(session, 5);
-                return;
-            }
-
             const item = session.videoQueue[0];
             const nowUs = monotonicUs();
             const decision = pacingDecision(nowUs, item.dueUs, session.lateDropUs);
@@ -833,7 +860,19 @@ function createStudioIngest(options = {}) {
             // Clearing on an IDR is what stops the client being asked for a
             // keyframe on every status poll after a single drop.
             if (session.needKeyframe && containsIdr(item.payload)) session.needKeyframe = false;
-            socket.write(session.muxVideo(item.payload, item.ptsUs));
+            // A false write has already accepted THIS packet. Wait for
+            // drain before removing another one from the timed queue. That
+            // keeps late-drop and IDR repair in control of the backlog.
+            if (!socket.write(session.muxVideo(item.payload, item.ptsUs))) {
+                session.pipeBackpressure++;
+                session.videoBlocked = true;
+                socket.once('drain', () => {
+                    if (session.videoSocket !== socket) return;
+                    session.videoBlocked = false;
+                    pumpVideo(session);
+                });
+                return;
+            }
             writes += 1;
 
             // Keep writing while the next frame is already due. A coarse
@@ -863,16 +902,9 @@ function createStudioIngest(options = {}) {
         session.receivedVideo += 1;
         session.lastVideoAt = Date.now();
 
-        // A client that omits timestamps must not collapse the stream onto one
-        // instant. Falling back to the configured frame interval keeps the
-        // relay usable with an older page during a rolling reload.
         const step = 1000000 / session.config.fps;
-        const pts = Number.isFinite(ptsUs) && ptsUs > 0
-            ? ptsUs
-            : (session.lastPtsUs || 0) + step;
-        session.lastPtsUs = pts;
-
         const arrivalUs = monotonicUs();
+        const pts = videoTimestamp(session.videoClock, ptsUs, arrivalUs, step, session.maxQueueSpanUs);
 
         // The client answered the keyframe request. Clear it on RECEIPT, not
         // only when the IDR is eventually written: otherwise every batch
@@ -897,7 +929,8 @@ function createStudioIngest(options = {}) {
 
         // Keep delivery ordered when the jitter offset changes or an older
         // publisher sends irregular media timestamps.
-        const releaseUs = releaseTime(dueUs, session.lastReleaseUs, step);
+        const releaseUs = Math.min(arrivalUs + session.maxQueueSpanUs,
+            releaseTime(dueUs, session.lastReleaseUs, step));
         session.lastReleaseUs = releaseUs;
 
         session.videoQueue.push({ payload, ptsUs: pts, dueUs: releaseUs });
@@ -919,7 +952,8 @@ function createStudioIngest(options = {}) {
             }
             session.needKeyframe = true;
         }
-        while (session.videoQueueBytes > VIDEO_QUEUE_LIMIT && session.videoQueue.length > 1) {
+        while ((session.videoQueueBytes > session.queueByteLimit
+                || session.videoQueue.length > session.queueFrameLimit) && session.videoQueue.length > 1) {
             const dropped = session.videoQueue.shift();
             session.videoQueueBytes -= dropped.payload.length;
             session.droppedVideo += 1;
@@ -1078,14 +1112,15 @@ function createStudioIngest(options = {}) {
 
         const id = crypto.randomBytes(8).toString('hex');
         const token = crypto.randomBytes(24).toString('hex');
+        const playoutDelayUs = config.remote ? REMOTE_PLAYOUT_DELAY_US
+            : (config.audio ? LOCAL_AUDIO_LEAD_US : 0);
         const session = {
             id,
             token,
             config,
             lateDropUs: config.remote ? REMOTE_VIDEO_LATE_DROP_US : VIDEO_LATE_DROP_US,
-            playoutDelayUs: config.remote ? REMOTE_PLAYOUT_DELAY_US : 0,
-            playoutMarginUs: PLAYOUT_MARGIN_US
-                + (config.remote ? REMOTE_PLAYOUT_DELAY_US : 0),
+            playoutDelayUs,
+            playoutMarginUs: PLAYOUT_MARGIN_US + playoutDelayUs,
             maxJitterUs: config.remote ? MAX_JITTER_REMOTE_US : MAX_JITTER_LOCAL_US,
             maxQueueSpanUs: config.remote
                 ? MAX_QUEUE_SPAN_REMOTE_US : MAX_QUEUE_SPAN_LOCAL_US,
@@ -1111,7 +1146,9 @@ function createStudioIngest(options = {}) {
             muxVideo: createVideoTransportStream(),
             videoQueueBytes: 0,
             videoTimer: null,
-            lastPtsUs: 0,
+            videoClock: {},
+            pipeBackpressure: 0,
+            videoBlocked: false,
             pendingAudio: [],
             pendingAudioBytes: 0,
             stderrTail: '',
@@ -1129,6 +1166,8 @@ function createStudioIngest(options = {}) {
         activeId = id;
 
         const inherited = process.platform !== 'win32';
+        session.queueByteLimit = queueByteBudget(config, session.playoutMarginUs);
+        session.queueFrameLimit = Math.ceil(config.fps * session.maxQueueSpanUs / 1e6) + 1;
         const videoPath = inherited ? 'pipe:3' : pipeName(id, 'v');
         const audioPath = inherited ? 'pipe:4' : pipeName(id, 'a');
 
@@ -1160,6 +1199,7 @@ function createStudioIngest(options = {}) {
         }
 
         if (!inherited) session.videoServer = attachPipeServer('video', () => {
+            session.videoBlocked = false;
             // ffmpeg can take a moment to open its inputs. Frames queued while
             // it was starting must not be judged stale by the late-drop path:
             // shift the whole queue's release times forward by the startup
@@ -1492,6 +1532,8 @@ module.exports = {
     createStudioIngest,
     createFrameReader,
     repairVideoQueue,
+    videoTimestamp,
+    queueByteBudget,
     releaseTime,
     normaliseConfig,
     createVideoTransportStream,
