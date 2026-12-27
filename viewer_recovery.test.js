@@ -166,3 +166,45 @@ test('ignore unrelated WHEP teardown destinations while playing valid SDP', asyn
         assert.equal(ctx.calls.answered, 1);
     }
 });
+
+test('AAC rescue selects the rendition actually published by the bridge', () => {
+    const bridge = require('./codec_bridge');
+    const ctx = load('function pathTrackNames(', 'async function pollStreamStatus()', {});
+    for (const codec of ['H265', 'HEVC', 'VP8', 'VP9', 'H264']) {
+        const tracks = [codec, 'MPEG-4 Audio'];
+        const { target } = bridge.decideBridge(tracks);
+        const items = [{ name: 'live', ready: true, tracks }, { name: target, ready: true }];
+        assert.equal(ctx.chooseStreamPath(items, true, true), target, codec);
+        if (target === 'live-av1') {
+            assert.equal(ctx.chooseStreamPath(items, false), null);
+            assert.equal(ctx.chooseStreamPath(items, true, false), null);
+        }
+    }
+});
+
+test('concurrent capability checks share a bounded AV1 result', async () => {
+    let calls = 0;
+    let expire;
+    const ctx = load('let av1DecodeSmooth = null;', 'function rememberH264Rescue()', {
+        navigator: { mediaCapabilities: { decodingInfo() { calls++; return new Promise(() => {}); } } },
+        setTimeout(fn) { expire = fn; return fn; }, clearTimeout() {}
+    });
+    const results = [ctx.probeAv1DecodeSmooth(), ctx.probeAv1DecodeSmooth()];
+    assert.equal(calls, 1);
+    assert.equal(typeof expire, 'function');
+    expire();
+    assert.deepEqual(await Promise.all(results), [null, null]);
+});
+
+test('a pending decode check cannot override a connection started on resume', async () => {
+    const ctx = load('async function pollStreamStatus()', 'function schedulePoll()', {
+        isConnected: false, isConnecting: false, activeStreamPath: 'live',
+        fetch: async () => ({ ok: true, json: async () => ({ items: [{ name: 'live', ready: true }] }) }),
+        browserSupportsAv1: () => true, browserSupportsH265: () => true,
+        async probeAv1DecodeSmooth() { ctx.isConnected = true; return true; },
+        chooseStreamPath: () => 'live-av1', connectStream() { ctx.starts++; }, starts: 0
+    });
+    await ctx.pollStreamStatus();
+    assert.equal(ctx.activeStreamPath, 'live');
+    assert.equal(ctx.starts, 0);
+});

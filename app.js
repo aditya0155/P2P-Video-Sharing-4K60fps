@@ -3849,15 +3849,22 @@ document.addEventListener('DOMContentLoaded', () => {
         // block then used to green-light a switch to a rendition that is no
         // longer published. Bind every poll to the session that started it.
         const pollSessionId = currentSessionId;
+        let busy = false;
         const poll = async () => {
+            if (busy) return;
+            busy = true;
             try {
-                const response = await fetch(window.location.origin + '/stream-api/v3/paths/list', { cache: 'no-store' });
+                const response = await fetch(window.location.origin + '/stream-api/v3/paths/list', {
+                    cache: 'no-store', signal: globalThis.AbortSignal?.timeout?.(5000)
+                });
                 if (!response.ok) return;
                 const data = await response.json();
                 if (pollSessionId !== currentSessionId) return;
                 if (isConnected) renditionPathsItems = Array.isArray(data.items) ? data.items : null;
             } catch (err) {
                 /* ladder refresh failed; the previous snapshot stays */
+            } finally {
+                busy = false;
             }
         };
         renditionPollInterval = setInterval(poll, 5000);
@@ -4181,13 +4188,18 @@ document.addEventListener('DOMContentLoaded', () => {
     // connecting. Returns null when the API is unavailable so callers keep
     // the capability-list-only behavior.
     let av1DecodeSmooth = null;
-    let av1DecodeProbed = false;
+    let av1DecodeProbe = null;
     async function probeAv1DecodeSmooth() {
-        if (av1DecodeProbed) return av1DecodeSmooth;
-        av1DecodeProbed = true;
+        // Concurrent startup and resume polls must wait for the same verdict.
+        if (!av1DecodeProbe) av1DecodeProbe = checkAv1Decode();
+        return av1DecodeProbe;
+    }
+
+    async function checkAv1Decode() {
+        let timer;
         try {
             if (!navigator.mediaCapabilities || !navigator.mediaCapabilities.decodingInfo) return null;
-            const result = await navigator.mediaCapabilities.decodingInfo({
+            const query = navigator.mediaCapabilities.decodingInfo({
                 type: 'webrtc',
                 video: {
                     // A bare, valid MIME type. The old value
@@ -4206,12 +4218,20 @@ document.addEventListener('DOMContentLoaded', () => {
                     framerate: 60
                 }
             });
+            // A stalled GPU capability query must not block all playback.
+            const result = await Promise.race([
+                query,
+                new Promise((resolve) => { timer = setTimeout(() => resolve(null), 1500); })
+            ]);
+            if (!result) return null;
             av1DecodeSmooth = Boolean(result.supported && result.smooth);
             console.log(`[WebRTC] AV1 decode probe: supported=${result.supported} `
                 + `smooth=${result.smooth} powerEfficient=${result.powerEfficient}`);
         } catch (err) {
             console.warn('[WebRTC] AV1 decode probe unavailable; relying on capability list.', err);
             av1DecodeSmooth = null;
+        } finally {
+            clearTimeout(timer);
         }
         return av1DecodeSmooth;
     }
@@ -4350,7 +4370,10 @@ document.addEventListener('DOMContentLoaded', () => {
         // reports. live-h264 copies the source video untouched and only
         // converts the audio, so it is full quality with no extra video work.
         if (!hasOpusAudio && hasAudio && hasVideo) {
-            return ready('live-h264') ? 'live-h264' : null;
+            // Only H264 has the copy + Opus rescue. H265, VP8 and VP9
+            // sources publish their converted audio on live-av1 instead.
+            if (upperTracks.includes('H264')) return ready('live-h264') ? 'live-h264' : null;
+            return av1Capable && av1Smooth !== false && ready('live-av1') ? 'live-av1' : null;
         }
         // Opus (or audio-less) H264 source: the NATIVE path already carries the
         // source codec at the source bitrate AND sound reaches WebRTC readers.
@@ -4377,7 +4400,9 @@ document.addEventListener('DOMContentLoaded', () => {
         console.log("[Polling] Checking stream status via MediaMTX API:", checkUrl);
         
         try {
-            const response = await fetch(checkUrl, { cache: 'no-store' });
+            const response = await fetch(checkUrl, {
+                cache: 'no-store', signal: globalThis.AbortSignal?.timeout?.(5000)
+            });
             console.log("[Polling] Stream status response code:", response.status);
 
             if (!response.ok) {
@@ -4404,12 +4429,11 @@ document.addEventListener('DOMContentLoaded', () => {
             const isLive = Boolean(livePath && (livePath.ready === true || livePath.online === true));
 
             if (isLive) {
+                const av1Capable = browserSupportsAv1();
+                const smooth = av1Capable ? await probeAv1DecodeSmooth() : null;
+                if (isConnected || isConnecting) return;
                 const chosenPath = chooseStreamPath(
-                    data.items,
-                    browserSupportsAv1(),
-                    await probeAv1DecodeSmooth(),
-                    'auto',
-                    browserSupportsH265()
+                    data.items, av1Capable, smooth, 'auto', browserSupportsH265()
                 );
                 if (chosenPath) {
                     activeStreamPath = chosenPath;
@@ -4425,8 +4449,11 @@ document.addEventListener('DOMContentLoaded', () => {
                     renditionWaitPolls += 1;
                     if (renditionWaitPolls >= 8 && !renditionWaitWarned) {
                         renditionWaitWarned = true;
-                        console.warn('[Polling] No compatible rendition after sustained waiting — AV1-only broadcast?');
-                        addSystemMessage('This broadcast looks AV1-only and this browser cannot decode AV1. '
+                        console.warn('[Polling] No compatible rendition after sustained waiting.');
+                        const reason = !av1Capable && pathTrackNames(livePath).includes('AV1')
+                            ? 'This broadcast looks AV1-only and this browser cannot decode AV1. '
+                            : 'A compatible rendition is not ready yet. ';
+                        addSystemMessage(reason
                             + 'Ask the host to broadcast H.264 via WHIP so every browser gets a rendition.');
                     }
                     console.log("[Polling] Source is live, waiting for a compatible rendition from codec_bridge.js...");
