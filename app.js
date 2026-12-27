@@ -2857,7 +2857,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // card required) and, when configured server-side, short-lived Cloudflare
     // TURN relay credentials (the API token never leaves the server). Google
     // STUN is never included: it was historically unreachable from this
-    // network and would only stall ICE gathering. Cached for 10 minutes so
+    // network and would only stall ICE gathering. Cache for at most 10 minutes so
     // reconnects skip the round trip without ever outliving the credentials:
     // server.js renews mints at TTL/2 (>= 30 minutes of validity at the
     // default 1h TTL), and Cloudflare disconnects TURN allocations whose
@@ -2865,6 +2865,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // viewer dead credentials and drop the relay path entirely.
     let cachedIceServers = null;
     let cachedIceServersAt = 0;
+    let iceCacheMs = 0;
     let iceFetchInFlight = null;
 
     // Shared fetch path: the cache is filled by the startup prefetch (see
@@ -2872,7 +2873,10 @@ document.addEventListener('DOMContentLoaded', () => {
     // promise means a connect racing the prefetch reuses the same request
     // instead of double-fetching and discarding one result.
     async function fetchIceServers() {
-        if (cachedIceServers !== null && Date.now() - cachedIceServersAt <= 10 * 60 * 1000) {
+        // Use wall time so a sleeping laptop cannot pause the credential TTL.
+        const now = Date.now();
+        if (cachedIceServers !== null && now - cachedIceServersAt <= 10 * 60 * 1000
+            && now >= cachedIceServersAt && now - cachedIceServersAt < iceCacheMs) {
             return cachedIceServers;
         }
         if (!iceFetchInFlight) {
@@ -2909,8 +2913,13 @@ document.addEventListener('DOMContentLoaded', () => {
                     const config = await response.json();
                     const servers = allowedIceServers(config && config.iceServers);
                     console.log("[WebRTC] ICE config:", servers.length, "entries — Cloudflare STUN", servers.length > 1 ? "+ TURN relay." : "(TURN not configured).");
+                    // Start at request time to account for a slow response.
+                    // Old hosts have no hint. Retry them after 30s so a STUN-only
+                    // fallback cannot suppress TURN recovery for ten minutes.
+                    const hint = Number(response.headers.get('X-Rydius-Ice-Cache-Ms'));
+                    iceCacheMs = Number.isFinite(hint) && hint > 0 ? Math.min(hint, 600000) : 30000;
                     cachedIceServers = servers;
-                    cachedIceServersAt = Date.now();
+                    cachedIceServersAt = now;
                     return servers;
                 } catch (error) {
                     console.warn("[WebRTC] ICE config unavailable (" + error + "); falling back to host candidates.");
