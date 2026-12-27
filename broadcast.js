@@ -2103,48 +2103,55 @@ document.addEventListener('DOMContentLoaded', () => {
         state.whipAbortController = controller;
         const postTimeout = setTimeout(() => controller.abort(), WHIP_POST_TIMEOUT_MS);
 
-        let response;
+        let answerSdp;
         try {
-            response = await fetch(WHIP_PATH, {
+            const response = await fetch(WHIP_PATH, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/sdp' },
                 body: munged,
                 signal: controller.signal,
             });
+            // A stop can race a successful POST before its headers are processed.
+            // Release only the resource returned by this attempt.
+            const location = response.ok && response.headers.get('Location');
+            let resource;
+            if (location) {
+                try { resource = new URL(location, window.location.origin + WHIP_PATH); }
+                catch (_) { /* invalid teardown URL, still accept a valid SDP answer */ }
+            }
+            const sessionUrl = resource && resource.origin === window.location.origin
+                && resource.pathname.startsWith(WHIP_PATH + '/') ? resource.href : null;
+            if (token !== state.sessionToken) {
+                if (sessionUrl && state.whipSessionUrl !== sessionUrl) {
+                    fetch(sessionUrl, { method: 'DELETE', keepalive: true }).catch(() => {});
+                }
+                return;
+            }
+
+            if (!response.ok) {
+                let detail = 'HTTP ' + response.status;
+                try {
+                    const body = await response.json();
+                    if (body && body.error) detail = body.error;
+                } catch (err) { /* non-JSON error body */ }
+                throw new Error('MediaMTX rejected the WHIP offer (' + detail + ').');
+            }
+
+            // The Location header is the session resource; the DELETE at teardown
+            // frees the publisher immediately instead of waiting for readTimeout.
+            if (sessionUrl) {
+                state.whipSessionUrl = sessionUrl;
+            } else {
+                log('No valid local WHIP session URL. Early release is unavailable.', 'warn');
+            }
+
+            // Headers can arrive before a stalled SDP body. Keep the same
+            // deadline through both reads, with teardown owned by this attempt.
+            answerSdp = await response.text();
         } finally {
             clearTimeout(postTimeout);
+            if (state.whipAbortController === controller) state.whipAbortController = null;
         }
-        // A stop can race a successful POST before its headers are processed.
-        // Release only the resource returned by this attempt.
-        const location = response.ok && response.headers.get('Location');
-        const resource = location ? new URL(location, window.location.origin + WHIP_PATH) : null;
-        const sessionUrl = resource && resource.origin === window.location.origin
-            && resource.pathname.startsWith(WHIP_PATH + '/') ? resource.href : null;
-        if (token !== state.sessionToken) {
-            if (sessionUrl && state.whipSessionUrl !== sessionUrl) {
-                fetch(sessionUrl, { method: 'DELETE', keepalive: true }).catch(() => {});
-            }
-            return;
-        }
-
-        if (!response.ok) {
-            let detail = 'HTTP ' + response.status;
-            try {
-                const body = await response.json();
-                if (body && body.error) detail = body.error;
-            } catch (err) { /* non-JSON error body */ }
-            throw new Error('MediaMTX rejected the WHIP offer (' + detail + ').');
-        }
-
-        // The Location header is the session resource; the DELETE at teardown
-        // frees the publisher immediately instead of waiting for readTimeout.
-        if (sessionUrl) {
-            state.whipSessionUrl = sessionUrl;
-        } else {
-            log('No valid local WHIP session URL. Early release is unavailable.', 'warn');
-        }
-
-        const answerSdp = await response.text();
         // stopBroadcast owns the registered URL once headers have arrived.
         if (token !== state.sessionToken) return;
         await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });

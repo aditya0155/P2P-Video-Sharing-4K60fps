@@ -31,8 +31,13 @@ window.fetch = async (url, opts) => {
     if (opts?.method === 'DELETE') { deleted.push(url); return new Response(); }
     if (opts?.method !== 'POST') return nativeFetch(url, opts);
     const response = new Response('v=0\\r\\n', {
-        status: 201, headers: {Location: '/stream-api/live/whip/session-' + window.peer.id}
+        status: 201, headers: {Location: window.badLocation || '/stream-api/live/whip/session-' + window.peer.id}
     });
+    if (window.stallAnswer) {
+        response.text = () => new Promise((resolve, reject) => {
+            opts.signal.addEventListener('abort', () => reject(opts.signal.reason), {once: true});
+        });
+    }
     if (window.delayPost) await new Promise(resolve => window.finishPost = resolve);
     return response;
 };
@@ -56,7 +61,7 @@ window.RTCPeerConnection = class extends EventTarget {
     close() { this.closed = true; }
 };
 const timer = window.setTimeout;
-window.setTimeout = (fn, ms, ...args) => timer(fn, ms === 8000 ? 600 : ms, ...args);
+window.setTimeout = (fn, ms, ...args) => timer(fn, ms === 8000 || ms === 25000 ? 600 : ms, ...args);
 """
 
 
@@ -134,6 +139,21 @@ class Broadcast(unittest.TestCase):
         p.click('#btn-go-live')
         p.wait_for_timeout(300)
         self.assertEqual(p.inner_text('#studio-status-text'), 'IDLE')
+
+    def test_stalled_answer_releases_publisher_after_deadline(self):
+        p = self.page
+        p.evaluate('window.stallAnswer = true')
+        p.click('#btn-pick-screen')
+        p.click('#btn-go-live')
+        p.wait_for_function('deleted.length === 1', timeout=3000)
+        self.assertEqual(p.evaluate('deleted'), [self.origin + '/stream-api/live/whip/session-1'])
+        self.assertEqual(p.inner_text('#studio-status-text'), 'IDLE')
+
+    def test_malformed_location_does_not_break_valid_answer(self):
+        self.page.evaluate("window.badLocation = 'http://['")
+        self.start()
+        self.page.click('#btn-stop')
+        self.assertEqual(self.page.evaluate('deleted'), [])
 
     def test_stop_before_response_headers_releases_only_old_session(self):
         p = self.page
