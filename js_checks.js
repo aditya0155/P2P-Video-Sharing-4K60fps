@@ -6103,6 +6103,7 @@ Object.assign(cases, {
             player: { srcObject: null }, viewerPausedByChoice: true,
             console: quietConsole(),
             setTimeout(callback, ms) { timer = { callback, ms }; return timer; },
+            stopFreezeWatchdog() {}, stopTelemetry() {},
             cleanupConnection() { cleanup++; }, connectStream() { reconnect++; }
         });
         sandbox.expireRenditionSeam = fn;

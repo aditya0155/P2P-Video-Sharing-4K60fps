@@ -186,3 +186,59 @@ test('PCM framing is reserved before assigning bandwidth to video', () => {
     assert.equal(adapt(4000000, 4000000, 500000, true), 1450000);
     assert.equal(adapt(4000000, 4000000, 100000, true), 500000);
 });
+
+test('freeze recovery cannot replace tracks or resume playback after teardown or pause', async () => {
+    const source = fs.readFileSync(__dirname + '/app.js', 'utf8');
+    const body = source.slice(source.indexOf('    function stopFreezeWatchdog('),
+        source.indexOf('    /* ===', source.indexOf('    async function triggerFreezeRecovery(')));
+    for (const action of ['disconnect', 'pause']) {
+        let release;
+        const sandbox = {
+            console:{log() {}, warn() {}}, performance,
+            recoveryEpoch:0, recoveryCooldownTimer:null, isRecovering:false,
+            freezeWatchdogId:null, freezeCheckInterval:null, stallTimeout:null,
+            viewerPausedByChoice:false, isConnected:true, recoveryCount:0, MAX_RECOVERIES:5,
+            setTimeout(fn, delay) { if (delay < 1000) fn(); },
+            player: {play() {return new Promise(r => {release = r;});}},
+            stage2AttemptedThisSession:false, addSystemMessage:assert.fail,
+            peerConnection:{connectionState:'connected', getReceivers:assert.fail}
+        };
+        vm.runInNewContext(body, sandbox);
+        const pending = sandbox.triggerFreezeRecovery('decoder_stall');
+        assert.ok(sandbox.isRecovering);
+        if (action === 'disconnect') {
+            sandbox.stopFreezeWatchdog();
+            sandbox.isRecovering = true; // replacement owns its own guard
+        } else sandbox.viewerPausedByChoice = true;
+        release();
+        await pending;
+        assert.equal(sandbox.isRecovering, action === 'disconnect');
+        assert.equal(sandbox.stage2AttemptedThisSession, false);
+    }
+});
+
+test('watchdog uses each measured interval once and does not invent compositor stalls', () => {
+    const source = fs.readFileSync(__dirname + '/app.js', 'utf8');
+    const body = source.slice(source.indexOf('    function startFreezeWatchdog()'),
+        source.indexOf('    function stopFreezeWatchdog('));
+    const spans = [];
+    let now = 100;
+    const sandbox = {
+        console:{log() {}, warn() {}, error() {}}, performance:{now:() => now},
+        player:{paused:false, readyState:4}, HTMLVideoElement:class {},
+        isConnected:true, peerConnection:{}, document:{hidden:false}, isRecovering:false,
+        viewerIsActive:() => true, rearmVideoFrameCallback() {}, freezeCheckInterval:null,
+        setInterval:fn => fn, healthyPlaybackSeconds:0, FREEZE_THRESHOLD_MS:3000,
+        INBOUND_SNAPSHOT_MAX_AGE_MS:3000, FOCUSED_STALL_MS:2000, FOCUSED_STALL_CONFIRM_MS:1000,
+        isDecoderStalled(bytes, frames, fps, elapsed) { spans.push(elapsed); return false; },
+        triggerFreezeRecovery:assert.fail
+    };
+    vm.runInNewContext(body, sandbox);
+    sandbox.startFreezeWatchdog();
+    for (const at of [1100,1100,4100,5100,7100]) {
+        now += 1500;
+        sandbox.inboundSnapshot = {at, bytes:at*1000, decoded:at, fps:60};
+        sandbox.freezeCheckInterval();
+    }
+    assert.deepEqual(spans, [1,3,1,2]);
+});

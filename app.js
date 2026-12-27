@@ -466,6 +466,7 @@ document.addEventListener('DOMContentLoaded', () => {
     let focusedStallSince = 0;            // When a focused viewer stopped presenting (0 = healthy)
     const FOCUSED_STALL_MS = 2000;        // No presented frame for this long = suspicious
     const FOCUSED_STALL_CONFIRM_MS = 1500; // Persist across one more 1500ms watchdog poll
+    let recoveryEpoch = 0;
     let isRecovering = false;             // Guard to prevent recovery storms
     let recoveryCount = 0;                // How many auto-recoveries we've done this session
     let healthyPlaybackSeconds = 0;      // Consecutive healthy playback seconds (resets recovery counter)
@@ -3732,6 +3733,8 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         switchSeamPending = false;
         console.warn('[ABR] Replacement rendition produced no video track; reconnecting.');
+        stopFreezeWatchdog();
+        stopTelemetry();
         if (player.srcObject) { player.pause(); player.srcObject = null; }
         isConnected = false;
         isConnecting = false;
@@ -3961,7 +3964,9 @@ document.addEventListener('DOMContentLoaded', () => {
             clearTimeout(streamActiveCheckTimeout);
             streamActiveCheckTimeout = null;
         }
+        const settledAttempt = connectionAttemptId;
         await new Promise(r => setTimeout(r, 200));
+        if (settledAttempt !== connectionAttemptId || !isConnecting) return;
         isConnecting = false;
         await connectStream();
     }
@@ -5862,6 +5867,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if (!isConnected || isRecovering || !peerConnection || player.paused
                 || document.hidden || !viewerIsActive()) return;
 
+            const hasFrameCallback = 'requestVideoFrameCallback' in HTMLVideoElement.prototype;
             const now = performance.now();
             const frameStaleness = now - lastFrameTime;
 
@@ -5883,7 +5889,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 // freeze. After a few consecutive misses, fall back to a
                 // bytes-free staleness detector so a real freeze is still caught.
                 snapshotMisses += 1;
-                if (snapshotMisses >= 3) {
+                if (hasFrameCallback && snapshotMisses >= 3) {
                     const staleMs = now - lastFrameTime;
                     if (staleMs > FREEZE_THRESHOLD_MS * 2 && player.readyState >= 2) {
                         console.warn(`[FreezeGuard] No stats snapshot for ${snapshotMisses} polls and `
@@ -5898,6 +5904,9 @@ document.addEventListener('DOMContentLoaded', () => {
                 return;
             }
             snapshotMisses = 0;
+            // Slow stats can leave the same snapshot visible for two polls.
+            // Compare counters over the sampling span, never the poll period.
+            if (snapshot.at <= lastFreezeCheckAt) return;
             const currentDecoded = snapshot.decoded;
             const currentBytes = snapshot.bytes;
 
@@ -5911,8 +5920,8 @@ document.addEventListener('DOMContentLoaded', () => {
             // reading, so the real span is measured, not assumed. The rate test
             // needs it because `snapshot.fps` is a per-second rate while
             // `decodedDelta` is a count over this span — see isDecoderStalled.
-            const elapsedSec = (now - lastFreezeCheckAt) / 1000;
-            lastFreezeCheckAt = now;
+            const elapsedSec = (snapshot.at - lastFreezeCheckAt) / 1000;
+            lastFreezeCheckAt = snapshot.at;
 
             // Health counter recovery decay. BOTH consequences of a genuinely
             // healthy 15s window must happen on the SAME tick. The old code
@@ -5970,7 +5979,6 @@ document.addEventListener('DOMContentLoaded', () => {
             // at the session start and every threshold is crossed forever. That
             // is a false freeze on every single tick, so those browsers keep the
             // conservative bound and the decoder-rate test carries the decision.
-            const hasFrameCallback = 'requestVideoFrameCallback' in HTMLVideoElement.prototype;
             // `stallDetectMs` (peak-hold derived) rather than `specFreezeMs`
             // (live-rate derived). See the publish site: a bound computed from
             // the current rate inflates as the decoder slows and can never be
@@ -6018,7 +6026,7 @@ document.addEventListener('DOMContentLoaded', () => {
             // poll before spending the 2-4s recovery, then rebuild the
             // pipeline through the same bounded staged path.
             if (!isRecovering) {
-                const presentationStalled = viewerIsActive()
+                const presentationStalled = hasFrameCallback && viewerIsActive()
                     && player.readyState >= 2
                     && bytesDelta > 0
                     && frameStaleness > FOCUSED_STALL_MS;
@@ -6063,7 +6071,13 @@ document.addEventListener('DOMContentLoaded', () => {
         };
     }
 
-    function stopFreezeWatchdog() {
+    function stopFreezeWatchdog(preserveRecovery = false) {
+        // A teardown during an awaited play() invalidates the continuation.
+        // The old recovery must not rebind tracks from a replacement peer.
+        if (!preserveRecovery) {
+            recoveryEpoch++;
+            isRecovering = false;
+        }
         console.log("[FreezeGuard] Stopping freeze watchdog.");
         if (freezeWatchdogId && 'cancelVideoFrameCallback' in HTMLVideoElement.prototype) {
             player.cancelVideoFrameCallback(freezeWatchdogId);
@@ -6119,10 +6133,18 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // Staged 3-Tier Auto-Recovery
     async function triggerFreezeRecovery(reason) {
+        if (viewerPausedByChoice || !isConnected) return;
         if (isRecovering) {
             console.log("[FreezeGuard] Recovery already in progress. Skipping.");
             return;
         }
+        const epoch = ++recoveryEpoch;
+        const cancelled = () => {
+            if (epoch !== recoveryEpoch) return true;
+            if (!viewerPausedByChoice) return false;
+            isRecovering = false;
+            return true;
+        };
         // Any cooldown left by a previous recovery belongs to a session that is
         // no longer in flight. Clear it before arming this one, so it cannot
         // fire mid-recovery and unlatch the guard (and so stopFreezeWatchdog()
@@ -6173,7 +6195,7 @@ document.addEventListener('DOMContentLoaded', () => {
             }
             isRecovering = true;
             frozenSince = 0;
-            stopFreezeWatchdog();
+            stopFreezeWatchdog(true);
             stopTelemetry();
             cleanupConnection();
             isConnected = false;
@@ -6181,7 +6203,9 @@ document.addEventListener('DOMContentLoaded', () => {
             updateUIState('connecting');
             try {
                 await connectStream();
+                if (epoch !== recoveryEpoch) return;
             } catch (err) {
+                if (epoch !== recoveryEpoch) return;
                 console.error('[FreezeGuard] Hard reconnect after recovery cap failed:', err);
                 isRecovering = false;
                 handleDisconnected();
@@ -6213,6 +6237,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 new Promise((resolve) => setTimeout(resolve, 1500))
             ]).catch(() => {});
             await new Promise(r => setTimeout(r, 150));
+            if (cancelled()) return;
             if (freezeRecoveryMadeProgress(stageStartedAt)) {
                 console.log("[FreezeGuard] Stage 1 playout nudge resolved the pause!");
                 isRecovering = false;
@@ -6223,6 +6248,7 @@ document.addEventListener('DOMContentLoaded', () => {
             // Proceed to stage 2
         }
 
+        if (cancelled()) return;
         // STAGE 2: Decoder Flush (re-bind tracks without breaking WHEP session)
         // Gated, and only ONCE per session. Reassigning srcObject is not a cheap
         // "flush": it tears down and rebuilds the whole media element pipeline
@@ -6269,6 +6295,7 @@ document.addEventListener('DOMContentLoaded', () => {
                         new Promise((resolve) => setTimeout(resolve, 1500))
                     ]).catch(() => {});
                     await new Promise(r => setTimeout(r, 150));
+                    if (cancelled()) return;
                     if (freezeRecoveryMadeProgress(stageStartedAt)) {
                         isRecovering = false;
                         ensureVideoFrameCallback();
@@ -6282,21 +6309,26 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         }
 
+        if (cancelled()) return;
         // STAGE 3: Full WHEP Session Renewal
         addSystemMessage(`🔄 Auto-reconnecting video pipeline... (${recoveryCount}/${MAX_RECOVERIES})`);
         updateUIState('connecting');
-        stopFreezeWatchdog();
+        stopFreezeWatchdog(true);
         stopTelemetry();
 
         cleanupConnection();
-        await new Promise(r => setTimeout(r, 200));
-
         isConnected = false;
+        isConnecting = true;
+        const settledAttempt = connectionAttemptId;
+        await new Promise(r => setTimeout(r, 200));
+        if (epoch !== recoveryEpoch || settledAttempt !== connectionAttemptId) return;
         isConnecting = false;
 
         try {
             await connectStream();
+            if (epoch !== recoveryEpoch) return;
         } catch (err) {
+            if (epoch !== recoveryEpoch) return;
             console.error("[FreezeGuard] Recovery reconnection failed:", err);
             isRecovering = false;
             handleDisconnected();
