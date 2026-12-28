@@ -644,3 +644,27 @@ test('a failed RTSP muxer is reported before process exit, even across stderr ch
     assert.equal(failures.length,1);
     assert.match(failures[0],/Broken pipe/);
 });
+
+test('a tunnel stall inside the prebuffer does not move the playout deadline', () => {
+    const timer = relay.PLAYOUT_MARGIN_US;
+    const margin = 700000 + timer;
+    const step = 1e6 / 60;
+    let clock = null;
+    let previous = 0;
+    for (let i = 0; i < 900; i++) {
+        const pts = Math.round(i * step);
+        const arrival = 1000000 + Math.max(pts, i >= 240 && i < 273 ? 4550000 : 0);
+        clock = relay.advancePlayoutClock(clock,arrival,pts,2500000,relay.PLAYOUT_DECAY_RATE);
+        const due = relay.playoutDueUs(pts,clock,margin);
+        assert.equal(due,1000000 + margin + pts);
+        if (previous) assert.ok(Math.abs(due - previous - step) < 1);
+        previous = due;
+    }
+});
+
+test('excess jitter adds only uncovered delay and always leaves timer headroom', () => {
+    const clock = {baseOffsetUs:1000000,jitterUs:850000};
+    const timer = relay.PLAYOUT_MARGIN_US;
+    assert.equal(relay.playoutDueUs(4000000,clock,700000+timer),5850000+timer);
+    assert.equal(relay.playoutDueUs(4000000,clock,timer),5850000+timer);
+});

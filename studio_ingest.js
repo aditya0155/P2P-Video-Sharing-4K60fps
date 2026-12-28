@@ -494,7 +494,11 @@ function advancePlayoutClock(clock, arrivalUs, ptsUs, maxJitterUs, decayRate) {
 
 // Pure: the wall-clock instant at which one frame must reach the pipe.
 function playoutDueUs(ptsUs, clock, marginUs) {
-    return ptsUs + clock.baseOffsetUs + clock.jitterUs + marginUs;
+    // Reserve the timer margin even on a late arrival. The remaining
+    // prebuffer is already paid for: jitter covered by it must not delay
+    // the first frame of a burst a second time.
+    return ptsUs + clock.baseOffsetUs
+        + Math.max(marginUs, clock.jitterUs + PLAYOUT_MARGIN_US);
 }
 
 // Pure emergency predicate: is the WHOLE queue stale, including its newest
@@ -963,7 +967,11 @@ function createStudioIngest(options = {}) {
         session.playoutClock = advancePlayoutClock(
             session.playoutClock, arrivalUs, pts,
             session.maxJitterUs, PLAYOUT_DECAY_RATE);
-        const dueUs = playoutDueUs(pts, session.playoutClock, session.playoutMarginUs);
+        // Only tunnel buffering is available to absorb network jitter.
+        // Local PCM lead is an interleaving requirement on every frame.
+        const dueUs = session.config.remote
+            ? playoutDueUs(pts, session.playoutClock, session.playoutMarginUs)
+            : playoutDueUs(pts, session.playoutClock, PLAYOUT_MARGIN_US) + session.playoutDelayUs;
 
         // Keep delivery ordered when the jitter offset changes or an older
         // publisher sends irregular media timestamps.
