@@ -209,7 +209,7 @@ def make_gop(height):
     return [raw[a:b] for a, b in zip(indices, indices[1:])]
 
 
-async def replay(port, height, seconds, batch_frames):
+async def replay(port, height, seconds, batch_frames, stall_ms):
     gop = await asyncio.to_thread(make_gop, height)
     origin = f'http://127.0.0.1:{port}'
     connection = http.client.HTTPConnection('127.0.0.1', port, timeout=6)
@@ -234,6 +234,8 @@ async def replay(port, height, seconds, batch_frames):
                    for i in range(800))
     times = []
     index = 0
+    next_stall = 4
+    stalls = 0
     try:
         while time.monotonic() - start < seconds + 25:
             if receiver.done() and reads is None:
@@ -249,6 +251,12 @@ async def replay(port, height, seconds, batch_frames):
                     data.extend(payload)
                 index += 1
             await asyncio.sleep(max(0, start + index / 60 - time.monotonic()))
+            # Model a tunnel holding a POST while capture continues. Keep
+            # the original PTS and send the accumulated batches after release.
+            if stall_ms and index / 60 >= next_stall:
+                await asyncio.sleep(stall_ms / 1000)
+                next_stall += 6
+                stalls += 1
             times.append(time.monotonic() * 1000)
             await asyncio.to_thread(request, 'POST', session['ingestUrl'], data)
         assert reads is not None and reads.done(), "receiver did not finish"
@@ -256,6 +264,7 @@ async def replay(port, height, seconds, batch_frames):
         status = await asyncio.to_thread(request, 'GET', session['statusUrl'])
         result['relay'] = {key:status[key] for key in ('videoEncoder', 'receivedVideo', 'queuedVideo',
                             'droppedVideo', 'droppedAudio', 'resyncs', 'jitterUs')}
+        result.update(stalls=stalls, stall_ms=stall_ms)
         result.update(input_mbps=round(sum(map(len, gop))*8/1e6, 2),
                       batch_frames=batch_frames, batch_intervals=intervals(times))
         result['rtp'] = {r.kind:dict(received=r.packetsReceived, lost=r.packetsLost)
@@ -394,7 +403,10 @@ async def main():
     parser.add_argument('--faults', action='store_true', help='Lose a request and a completed ACK')
     parser.add_argument('--sync', action='store_true', help='Measure decoded tone and luma marker arrival skew')
     parser.add_argument('--disrupt', action='store_true', help='Resize capture, then silence one encoder')
+    parser.add_argument('--stall-ms', type=int, default=0, help='Hold replay uploads every six seconds')
     args = parser.parse_args()
+    if not 0 <= args.stall_ms <= 2000 or (args.stall_ms and not args.replay):
+        parser.error('--stall-ms requires replay and a delay of 0-2000 ms')
     if args.disrupt and (args.replay or args.seconds < 11):
         parser.error('--disrupt requires live Studio for at least 11 seconds')
     if args.sync and (args.replay or not 6 <= args.seconds <= 30):
@@ -427,7 +439,7 @@ paths:
             for command in ([os.getenv('TEST_MEDIAMTX', 'mediamtx'), str(config)],
                             ['node', str(ROOT / 'server.js')]):
                 procs.append(await asyncio.create_subprocess_exec(*command, cwd=temp, env=env))
-            task = (replay(port, args.height, args.seconds, args.replay) if args.replay else
+            task = (replay(port, args.height, args.seconds, args.replay, args.stall_ms) if args.replay else
                     exercise(f'http://127.0.0.1:{port}', args.height, args.seconds, args.faults, args.sync, args.disrupt))
             await asyncio.wait_for(task, timeout=args.seconds + 100)
         finally:
