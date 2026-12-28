@@ -3102,9 +3102,9 @@ class StudioPageChecks(_SiteUnderTest):
         versions = set(re.findall(
             r"/streaming/(?:studio\.css|studio\.js|studio_ingest_client\.js)\?v=([^\"']+)",
             self.studio_html))
-        self.assertEqual(versions, {"3.0.9"},
+        self.assertEqual(versions, {"3.0.10"},
                          "studio assets must share one cache version, got {}".format(versions))
-        self.assertIn('href="/streaming/studio?v=3.0.9"', self.html)
+        self.assertIn('href="/streaming/studio?v=3.0.10"', self.html)
 
     def test_studio_match_source_clears_the_existing_resolution_cap(self):
         run_js_check(self, "studio-match-source-clears-the-existing-resolution-cap")

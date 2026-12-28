@@ -293,10 +293,13 @@ async def exercise(origin, height, seconds, faults, sync, disrupt):
         if faults:
             async def interrupt(route):
                 sequence = route.request.url.partition('&batch=')[-1]
-                if sequence not in ('4','12','20') or sequence in injected:
+                if sequence not in ('4','12','20','28') or sequence in injected:
                     await route.continue_()
                     return
                 injected.add(sequence)
+                if sequence == '28':
+                    # A black-holed POST, never handed to the server.
+                    return
                 if sequence in ('12','20'):
                     # The server has already consumed the body. Lose only the ACK.
                     response = await route.fetch()
@@ -370,10 +373,11 @@ async def exercise(origin, height, seconds, faults, sync, disrupt):
             wall, media = await page.evaluate('[encodeTimes, encodePts]')
             sender.update(delivery=intervals(wall), pts=intervals(media))
             if faults:
-                assert injected == {'4','12','20'} and sender['uploadRetries'] == 2
+                assert injected == {'4','12','20','28'} and sender['uploadRetries'] == 3
+                assert sender['idleRetries'] == 1
                 assert sender['recoveredAcks'] == 1
                 counters = await page.evaluate('publisher.lastStatus')
-                assert counters and counters['timestampRepairs'] == 0 and counters['uploadAck']['batch'] > 20
+                assert counters and counters['timestampRepairs'] == 0 and counters['uploadAck']['batch'] > 28
             if disrupt:
                 recovery = samples['recovery'] = await page.evaluate('recovery')
                 assert not recovery['initialCanvas'] and recovery['scaled'], recovery

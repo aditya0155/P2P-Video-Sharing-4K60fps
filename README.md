@@ -190,7 +190,7 @@ arrived after its tone. Check the number of matches before interpreting
 the span. These checks cannot establish physical speaker or display sync.
 Replay sends a repeated pre-encoded GOP in bursts and bypasses capture.
 The fault check loses a request, resets a completed POST and holds another
-response open. The disruption check resizes the source and suppresses
+response open and black-holes a POST before it reaches the server. The disruption check resizes the source and suppresses
 encoder callbacks to exercise recovery.
 
 Studio requests a 50 ms audio render buffer to protect PCM timing during

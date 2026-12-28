@@ -668,3 +668,23 @@ test('excess jitter adds only uncovered delay and always leaves timer headroom',
     assert.equal(relay.playoutDueUs(4000000,clock,700000+timer),5850000+timer);
     assert.equal(relay.playoutDueUs(4000000,clock,timer),5850000+timer);
 });
+
+test('only two fresh idle reports can retry a missing POST, never an active parser', () => {
+    const pub = publisher();
+    pub.session = {id:'s'};
+    const abort = new AbortController(), firstAttempt = new AbortController();
+    pub.pendingAck = {abort,firstAttempt,startedAt:1000,checkAfter:2000,batch:0,frames:2};
+    const idle = {id:'s',state:'starting',idleBatch:0};
+    pub._confirmUpload(idle,100);
+    pub._confirmUpload(idle,2100);
+    pub._confirmUpload({...idle,idleBatch:undefined},2600);
+    pub._confirmUpload(idle,3200);
+    pub._confirmUpload({...idle,id:'obsolete'},3800);
+    assert.equal(firstAttempt.signal.aborted,false);
+    pub._confirmUpload(idle,3900);
+    assert.equal(firstAttempt.signal.aborted,true);
+    assert.equal(abort.signal.aborted,false);
+    pub._confirmUpload(idle,4500);
+    assert.equal(pub.idleRetries,1);
+    assert.equal(pub.pendingAck.confirmed,undefined);
+});

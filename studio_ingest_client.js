@@ -597,6 +597,7 @@
             this.uploadSamples = 0;
             this.uploadRetries = 0;
             this.recoveredAcks = 0;
+            this.idleRetries = 0;
             this.pendingAck = null;
             this.pendingRate = null;
             this.lastAdaptAt = 0;
@@ -1184,6 +1185,14 @@
                 let text;
                 let accepted;
                 const pending = sequenced ? {batch:batchId, frames:batch.length, startedAt, abort} : null;
+                // Keep the original 30 s cancellation deadline across every
+                // attempt. Only the initial request may be cut short by an
+                // independent report that the server is waiting for it.
+                if (pending && typeof AbortSignal.any === 'function') {
+                    const transferMs = this.uploadRate ? 1000 * blob.size / this.uploadRate : 0;
+                    pending.checkAfter = startedAt + Math.max(this.remote ? 4000 : 200, 4 * transferMs);
+                    pending.firstAttempt = new AbortController();
+                }
                 this.pendingAck = pending;
                 const suffix = sequenced ? `&batch=${batchId}` : '';
                 try {
@@ -1200,7 +1209,9 @@
                                 headers: { 'Content-Type': 'application/octet-stream' },
                                 body: blob,
                                 cache: 'no-store',
-                                signal: abort.signal
+                                signal: attempt === 0 && pending?.firstAttempt
+                                    ? AbortSignal.any([abort.signal, pending.firstAttempt.signal])
+                                    : abort.signal
                             });
                             text = await response.text();
                             if (!this.running || this.stopping) return;
@@ -1219,6 +1230,7 @@
                             if (pending?.confirmed) break;
                             if (!sequenced || attempt >= 3 || abort.signal.aborted) throw err;
                             if (!this.running || this.stopping) return;
+                            pending.firstAttempt = null;
                             this.uploadRetries++;
                             await new Promise(resolve => setTimeout(resolve, 100 * 2 ** attempt));
                             if (timedOut) throw err;
@@ -1253,7 +1265,7 @@
                     return;
                 }
 
-                this._noteUpload(blob.size, performance.now() - startedAt);
+                if (!pending?.stalled) this._noteUpload(blob.size, performance.now() - startedAt);
                 if (sequenced) batchId++;
                 else {
                     try { accepted = JSON.parse(text); } catch (err) { /* older relay */ }
@@ -1368,13 +1380,29 @@
             this._enqueue(frameMessage(AUDIO, payload, message.timestamp), 'audio');
         }
 
-        _confirmUpload(status) {
+        _confirmUpload(status, pollStartedAt) {
             const pending = this.pendingAck;
+            if (!pending || !status.id || status.id !== this.session?.id
+                    || pending.abort.signal.aborted) return;
+            if (pending.firstAttempt && !pending.stalled) {
+                // Date the observation by request start. A delayed status
+                // body predating the POST must never cancel a healthy upload.
+                if (status.idleBatch !== pending.batch ||
+                        (status.state !== 'live' && status.state !== 'starting')) {
+                    pending.firstIdleAt = null;
+                } else if (pollStartedAt >= pending.checkAfter) {
+                    if (pending.firstIdleAt == null) pending.firstIdleAt = pollStartedAt;
+                    else if (pollStartedAt - pending.firstIdleAt >= (this.remote ? 400 : 200)) {
+                        pending.stalled = true;
+                        this.idleRetries++;
+                        pending.firstAttempt.abort();
+                    }
+                }
+            }
             const ack = status.uploadAck;
             // Normal responses win. An independent status poll may release
             // the pump only for this session's exact completed sequence.
-            if (!pending || !ack || status.state !== 'live' || status.id !== this.session?.id
-                    || !status.id || pending.abort.signal.aborted
+            if (!ack || status.state !== 'live'
                     || ack.batch !== pending.batch || ack.frames !== pending.frames
                     || performance.now() - pending.startedAt < 400) return;
             pending.confirmed = true;
@@ -1384,7 +1412,8 @@
         async _pollStatus() {
             if (!this.running || !this.session || this.statusPolling) return;
             const now = performance.now();
-            if (now - this.lastStatusAt < 500) return;
+            const probing = !this.remote && this.pendingAck && now - this.pendingAck.startedAt >= 200;
+            if (now - this.lastStatusAt < (probing ? 200 : 500)) return;
             this.lastStatusAt = now;
             this.statusPolling = true;
             const session = this.session;
@@ -1397,7 +1426,7 @@
                 if (!this.running || session !== this.session) return;
                 this.statusFailures = 0;
                 this.lastStatus = status;
-                this._confirmUpload(status);
+                this._confirmUpload(status, now);
                 if (status.needKeyframe) this._requestKeyframe();
                 this.serverDropped = status.droppedVideo || 0;
                 if (Number(status.videoFrames) > 0 || Number(status.audioFrames) > 0) {
@@ -1697,6 +1726,7 @@
                 uploadRate: this.uploadRate * 8,
                 uploadRetries: this.uploadRetries,
                 recoveredAcks: this.recoveredAcks,
+                idleRetries: this.idleRetries,
                 batchBytes: this.batchBytes,
                 relayLive: this.relayLive,
                 width: this.width,

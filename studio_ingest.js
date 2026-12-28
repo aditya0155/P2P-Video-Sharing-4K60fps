@@ -624,6 +624,10 @@ function createStudioIngest(options = {}) {
             error: session.error || null,
             // Expose only fully committed batches. A partial POST can
             // advance the parser without committing its sequence.
+            // No request owns the parser. An idle cursor lets a sequenced
+            // sender distinguish a lost POST from a slow in-progress one.
+            idleBatch: session.batchCursor && !session.uploading
+                ? session.batchCursor.next : undefined,
             uploadAck: session.batchCursor && session.batchCursor.next > 0
                 ? {batch: session.batchCursor.next - 1, frames: session.batchCursor.previous}
                 : undefined,
