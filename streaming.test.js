@@ -793,3 +793,51 @@ test('direct FFmpeg exit drops media while retaining failure details for the sta
     env.reap(session);
     assert.equal(manager.getSession('abc'), null);
 });
+
+function submitStudioBatch(manager, batch, data) {
+    const req = Object.assign(new (require('node:events').EventEmitter)(), {method:'POST', resume() {}});
+    const replies = [];
+    const res = {writeHead(status) {replies.push(status);}, end(body) {req.reply = JSON.parse(body);}};
+    const suffix = batch == null ? '' : '&batch=' + batch;
+    manager.handle(req, res, new URL('http://localhost/stream-api/studio/ingest/abc?token=test' + suffix));
+    req.emit('data', data.subarray(0, 7));
+    req.emit('data', data.subarray(7));
+    req.emit('end');
+    assert.equal(replies.length, 1);
+    return {status:replies[0], body:req.reply};
+}
+
+test('malformed Studio media cannot be acknowledged or consume a sequence number', () => {
+    for (const [type, length] of [[1,0], [2,0], [2,2], [2,7]]) {
+        for (const sequenced of [true, false]) {
+            const manager = relay.createStudioIngest();
+            const session = queuedStudioSession(manager);
+            if (!sequenced) session.batchCursor = null;
+            const result = submitStudioBatch(manager, sequenced ? 0 : null, packet(type, Buffer.alloc(length)));
+            assert.equal(result.status, 400);
+            assert.match(result.body.error, type === 1 ? /video/i : /PCM/i);
+            if (sequenced) assert.deepEqual(session.batchCursor, {next:0, committed:0, previous:0});
+            assert.equal(session.state, 'live');
+            assert.equal(session.uploading, null);
+        }
+    }
+});
+
+test('correcting a malformed PCM suffix preserves exactly-once delivery of the valid prefix', () => {
+    const manager = relay.createStudioIngest();
+    const session = queuedStudioSession(manager);
+    session.audioFrames = session.audioBytes = 0;
+    session.pendingAudio = [];
+    session.pendingAudioBytes = 0;
+    const first = packet(2, Buffer.alloc(4, 1));
+    const last = packet(2, Buffer.alloc(4, 3));
+    const send = size => submitStudioBatch(manager, 0, Buffer.concat([first, packet(2, Buffer.alloc(size, 2)), last]));
+    assert.equal(send(6).status, 400);
+    assert.deepEqual(session.batchCursor, {next:0, committed:1, previous:0});
+    assert.equal(session.audioFrames, 1);
+    assert.equal(send(4).status, 200);
+    assert.equal(send(4).body.frames, 3);
+    assert.equal(session.audioFrames, 3);
+    assert.deepEqual(session.pendingAudio.map(data => data[0]), [1,2,3]);
+    assert.deepEqual(session.batchCursor, {next:1, committed:0, previous:3});
+});

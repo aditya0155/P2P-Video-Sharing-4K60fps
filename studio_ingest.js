@@ -1032,7 +1032,6 @@ function createStudioIngest(options = {}) {
     function dispatchFrame(session, type, payload, ptsUs) {
         session.lastActivityUs = monotonicUs();
         if (type === VIDEO) {
-            if (!payload.length) return;
             // A session is live only when a valid frame actually reached the
             // relay. The request headers alone are not evidence: on a remote
             // uplink the body can still be in flight for seconds, and claiming
@@ -1042,8 +1041,6 @@ function createStudioIngest(options = {}) {
             return;
         }
         if (type === AUDIO) {
-            // s16le stereo: one sample frame is 4 bytes.
-            if (!payload.length || payload.length % 4 !== 0) return;
             if (session.state === 'starting') markLive(session);
             writeAudio(session, payload);
         }
@@ -1148,6 +1145,16 @@ function createStudioIngest(options = {}) {
         }
 
         const reader = createFrameReader((type, payload, ptsUs) => {
+            // Validate known media before advancing the retry cursor. A bad
+            // suffix must not acknowledge dropped samples or replay the prefix.
+            if (type === VIDEO && payload.length === 0) {
+                reject(400, 'Protocol error: empty video frame.');
+                return false;
+            }
+            if (type === AUDIO && (!payload.length || payload.length % 4 !== 0)) {
+                reject(400, 'Protocol error: expected whole stereo s16le PCM samples.');
+                return false;
+            }
             frames += 1;
             if (frames <= skip) return true;
             if (duplicate) {
