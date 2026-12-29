@@ -841,3 +841,95 @@ test('correcting a malformed PCM suffix preserves exactly-once delivery of the v
     assert.deepEqual(session.pendingAudio.map(data => data[0]), [1,2,3]);
     assert.deepEqual(session.batchCursor, {next:1, committed:0, previous:3});
 });
+
+test('blocked PCM does not retain entire mixed uploads after video drains', () => {
+    const {EventEmitter} = require('node:events');
+    let now = 0;
+    const timers = [];
+    const context = {module:{}, require, Buffer, console, __dirname,
+        process:{env:{}, hrtime:{bigint:() => BigInt(now)*1000n}},
+        setTimeout(fn, ms) { timers.push({fn, at:now + ms*1000}); return {}; }};
+    vm.runInNewContext(fs.readFileSync(__dirname + '/studio_ingest.js','utf8'), context);
+    const manager = context.module.exports.createStudioIngest({log() {}});
+    const video = new EventEmitter(), audio = new EventEmitter();
+    const pts = [], samples = [];
+    video.write = stamp => { pts.push(stamp); return pts.length % 3 !== 0; };
+    audio.write = chunk => { samples.push(chunk.readUInt32BE()); return samples.length !== 1; };
+    const session = Object.assign(queuedStudioSession(manager), {
+        config:{audio:true, fps:60}, videoSocket:video, audioSocket:audio,
+        pendingAudio:[], pendingAudioBytes:0, audioFrames:0, audioBytes:0, droppedAudio:0,
+        videoQueue:[], videoQueueBytes:0, videoFrames:0, videoBytes:0, receivedVideo:0,
+        droppedVideo:0, pipeBackpressure:0, lateDropUs:300000, maxQueueSpanUs:1500000,
+        maxJitterUs:1000000, lastReleaseUs:0, playoutDelayUs:80000, queueFrameLimit:91,
+        queueByteLimit:4194304, muxVideo:(_, stamp) => stamp
+    });
+    function advance(target) {
+        while (timers.length && timers[0].at <= target) {
+            const timer = timers.shift();
+            now = timer.at;
+            timer.fn();
+        }
+        now = target;
+        video.emit('drain');
+    }
+    // 4 seconds at 60 fps, 48 kHz stereo s16le. Each 50 ms upload contains
+    // three 10 KB video frames and five 10 ms PCM blocks in one allocation.
+    for (let i = 0; i < 80; i++) {
+        advance(i * 50000);
+        const frames = [];
+        for (let j = 0; j < 3; j++) {
+            const data = Buffer.alloc(10000);
+            data.set([0,0,1,0x65]);
+            frames.push(packet(1, data, 1 + Math.round((3*i+j)*1e6/60)));
+        }
+        for (let j = 0; j < 5; j++) {
+            const data = Buffer.alloc(1920);
+            data.writeUInt32BE(i*5+j);
+            frames.push(packet(2, data, 1 + (i*5+j)*10000));
+        }
+        assert.equal(submitStudioBatch(manager, i, Buffer.concat(frames)).status, 200);
+    }
+    for (let i = 80; i <= 85; i++) advance(i * 50000);
+    assert.equal(session.videoQueueBytes, 0);
+    assert.equal(session.droppedVideo, 0);
+    assert.deepEqual(pts, Array.from({length:240}, (_,i) => Math.round(i*1e6/60)));
+    assert.equal(session.pendingAudioBytes, 399*1920);
+    const backing = new Set(session.pendingAudio.map(chunk => chunk.buffer));
+    const retained = [...backing].reduce((sum, buffer) => sum + buffer.byteLength, 0);
+    audio.emit('drain');
+    assert.deepEqual(samples, Array.from({length:400}, (_,i) => i));
+    assert.equal(session.pendingAudioBytes, 0);
+    assert.equal(session.droppedAudio, 0);
+    assert.equal(retained, 399*1920);
+});
+
+test('sustained PCM pressure evicts only whole oldest blocks and ignores drain after stop', () => {
+    const {EventEmitter} = require('node:events');
+    const manager = relay.createStudioIngest();
+    const audio = new EventEmitter();
+    const sent = [];
+    audio.write = data => { sent.push(data.readUInt32BE()); return false; };
+    audio.end = () => {};
+    const session = Object.assign(queuedStudioSession(manager), {
+        audioSocket:audio, pendingAudio:[], pendingAudioBytes:0,
+        audioFrames:0, audioBytes:0, droppedAudio:0
+    });
+    // Twelve seconds exceeds the 2 MiB PCM queue at 192,000 bytes/s.
+    for (let i = 0; i < 1200; i++) {
+        const pcm = Buffer.alloc(1920);
+        pcm.writeUInt32BE(i);
+        assert.equal(submitStudioBatch(manager, i, packet(2, pcm, 1+i*10000)).status, 200);
+    }
+    const limit = Math.floor(2*1024*1024/1920);
+    assert.equal(session.pendingAudioBytes, limit*1920);
+    assert.equal(session.droppedAudio, 1199-limit);
+    assert.equal(session.pendingAudio[0].readUInt32BE(), 1200-limit);
+    assert.equal(session.pendingAudio.at(-1).readUInt32BE(), 1199);
+    assert.ok(session.pendingAudio.every(chunk => chunk.buffer.byteLength === 1920));
+    audio.emit('drain');
+    assert.deepEqual(sent, [0,1200-limit]);
+    manager.stopSession('abc');
+    audio.emit('drain');
+    assert.deepEqual(sent, [0,1200-limit]);
+    assert.equal(session.pendingAudioBytes, 0);
+});

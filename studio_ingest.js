@@ -851,6 +851,16 @@ function createStudioIngest(options = {}) {
             session.pendingAudioBytes -= dropped.length;
             session.droppedAudio++;
         }
+        // The parser can return a view into a whole mixed audio/video POST.
+        // Only detach PCM that survived both immediate writes and eviction.
+        // A dedicated allocation keeps retained bytes within the queue budget.
+        const tail = session.pendingAudio.length - 1;
+        if (tail >= 0 && session.pendingAudio[tail] === payload
+                && payload.buffer.byteLength > payload.length) {
+            const pcm = Buffer.allocUnsafeSlow(payload.length);
+            payload.copy(pcm);
+            session.pendingAudio[tail] = pcm;
+        }
     }
 
     function scheduleVideoPump(session, delayMs) {
