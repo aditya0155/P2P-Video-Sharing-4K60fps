@@ -688,3 +688,13 @@ test('only two fresh idle reports can retry a missing POST, never an active pars
     assert.equal(pub.idleRetries,1);
     assert.equal(pub.pendingAck.confirmed,undefined);
 });
+
+test('frame reader preserves the last exact timestamp and rejects unsafe values before dispatch', () => {
+    const seen = [];
+    const reader = relay.createFrameReader((type, payload, pts) => seen.push(pts));
+    reader.push(packet(1, Buffer.of(1), Number.MAX_SAFE_INTEGER));
+    const invalid = packet(1, Buffer.of(2), 9007199254740993n);
+    reader.push(invalid.subarray(0, 8));
+    assert.throws(() => reader.push(invalid.subarray(8)), /timestamp/);
+    assert.deepEqual(seen, [Number.MAX_SAFE_INTEGER]);
+});
