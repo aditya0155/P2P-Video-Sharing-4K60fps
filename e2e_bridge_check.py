@@ -18,10 +18,10 @@ import math
 import os
 import socket
 import signal
-import tempfile
 import subprocess
 import sys
 import threading
+import tempfile
 import time
 import shutil
 from urllib.request import urlopen
@@ -41,6 +41,10 @@ MEDIAMTX = os.path.join(ROOT, "mediamtx_win", "mediamtx.exe")
 
 FFMPEG = os.getenv("TEST_FFMPEG", FFMPEG)
 MEDIAMTX = os.getenv("TEST_MEDIAMTX", MEDIAMTX)
+# Explicit paths let a Linux test exercise the same hook without replacing
+# binaries in the working tree. The defaults remain the laptop bundles.
+FFMPEG = os.environ.get("RYDIUS_TEST_FFMPEG", FFMPEG)
+MEDIAMTX = os.environ.get("RYDIUS_TEST_MEDIAMTX", MEDIAMTX)
 
 
 def free_port():
@@ -97,9 +101,10 @@ def renditions_up(snapshot):
 
 
 def wait_renditions(api, timeout_s, label, mtx=None, publisher=None):
-    deadline = time.time() + timeout_s
+    started_at = time.monotonic()
+    deadline = started_at + timeout_s
     snapshot = {}
-    while time.time() < deadline:
+    while time.monotonic() < deadline:
         if mtx is not None and mtx.poll() is not None:
             print(f"[e2e] {label}: MEDIAMTX EXITED with code {mtx.returncode}")
             break
@@ -108,12 +113,12 @@ def wait_renditions(api, timeout_s, label, mtx=None, publisher=None):
             break
         snapshot = paths_snapshot(api)
         live_ok, av1_up, h264_ok = renditions_up(snapshot)
-        if live_ok and h264_ok and not av1_up:
-            print(f"[e2e] {label}: AUDIO RESCUE UP (no AV1 transcode)")
+        if live_ok and h264_ok and not av1_up and snapshot["live-h264"].get("bytesReceived", 0) > 0:
+            print(f"[e2e] {label}: AUDIO RESCUE UP in {time.monotonic()-started_at:.2f}s (no AV1 transcode)")
             print("      live      tracks:", snapshot.get("live", {}).get("tracks"))
             print("      live-h264 tracks:", snapshot.get("live-h264", {}).get("tracks"))
             return True
-        time.sleep(1)
+        time.sleep(0.1)
     print(f"[e2e] {label}: renditions NOT up in {timeout_s}s")
     print(f"      last API error: {LAST_API_ERROR}")
     for name in ("live", "live-av1", "live-h264"):
@@ -155,13 +160,17 @@ def verify_decoding(port, frequency, directory):
 
 def main():
     if not (os.path.isfile(FFMPEG) and os.path.isfile(MEDIAMTX)):
-        print("SKIP: bundled binaries missing")
+        print("SKIP: install bundled binaries or set RYDIUS_TEST_FFMPEG and RYDIUS_TEST_MEDIAMTX")
         return 2
     node = shutil.which("node")
     assert node, "node required"
 
+    with tempfile.TemporaryDirectory(prefix="bridge-check-") as work:
+        return run_check(work)
+
+
+def run_check(work):
     rtsp, rtmp, api, srt = (free_port() for _ in range(4))
-    temp = tempfile.TemporaryDirectory()
     env = os.environ.copy()
     env.update({
         "MTX_APIADDRESS": f"127.0.0.1:{api}",
@@ -175,8 +184,9 @@ def main():
         "MTX_WEBRTC": "no",
         "MTX_RTSPTRANSPORTS": "tcp",
         # Bridge env (inherited by the runOnAvailable hook):
-        "BRIDGE_PID_FILE": os.path.join(temp.name, "bridge.pid"),
         "BRIDGE_FFMPEG": FFMPEG,
+        "BRIDGE_PID_FILE": os.path.join(work, "bridge.pid"),
+        "BRIDGE_GPU_STATE_FILE": os.path.join(work, "gpu.json"),
         "RTSP_PORT": str(rtsp),
         "BRIDGE_RTMP_PORT": str(rtmp),
         "BRIDGE_API_BASE": f"http://127.0.0.1:{api}",
@@ -208,7 +218,7 @@ def main():
                 for line in mtx_log[-40:]:
                     print(line.decode("utf-8", "replace").rstrip())
                 return 1
-            verify_decoding(rtsp, frequency, temp.name)
+            verify_decoding(rtsp, frequency, work)
             commands = [line for line in mtx_log[start:] if b"[codec_bridge] starting:" in line]
             if len(commands) != 1 or b"-c:v copy" not in commands[0]:
                 raise RuntimeError(f"unexpected bridge invocation: {commands}")
@@ -241,7 +251,6 @@ def main():
                     proc.wait()
                 except ProcessLookupError:
                     pass
-        temp.cleanup()
 
 
 if __name__ == "__main__":

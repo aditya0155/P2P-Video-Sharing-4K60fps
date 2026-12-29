@@ -81,7 +81,7 @@ document.addEventListener('DOMContentLoaded', () => {
             + 'resolution, frame rate and CBR bitrate you selected before publishing to the same '
             + '<code>live</code> path OBS uses. A remote browser sends the encoded frames through '
             + 'the same tunnel as the stream.',
-        foot: 'Defaults match the OBS profile: 1920&times;1080, 24 fps, CBR 4 Mbps, 1 s keyframes. '
+        foot: 'Studio defaults to 1920&times;1080 at 60 fps with 4 Mbps CBR and one-second keyframes. '
             + 'Encoding keeps running when you switch away from this tab; no extra window '
             + 'opens and nothing needs to be ticked before you start.',
         icon: 'fa-bolt',
@@ -573,21 +573,21 @@ document.addEventListener('DOMContentLoaded', () => {
         outgoingAnalyser.connect(meterSink);
         meterSink.connect(audioContext.destination);
 
-        applyGainValues();
+        applyGainValues(true);
         return masterGainNode;
     }
 
-    function applyGainValues() {
-        if (micGainNode) {
-            micGainNode.gain.value = micCheckbox && micCheckbox.checked
-                ? Number(micGain.value) / 100
-                : 0;
+    function applyGainValues(initial = false) {
+        // Start at the exact chosen level. Ramp live changes over a few
+        // milliseconds so a mute or slider movement cannot click mid-sample.
+        function setLevel(node, checkbox, slider) {
+            if (!node) return;
+            const level = checkbox && checkbox.checked ? Number(slider.value) / 100 : 0;
+            if (initial) node.gain.value = level;
+            else node.gain.setTargetAtTime(level, audioContext.currentTime, 0.004);
         }
-        if (displayGainNode) {
-            displayGainNode.gain.value = systemAudioCheckbox && systemAudioCheckbox.checked
-                ? Number(systemGain.value) / 100
-                : 0;
-        }
+        setLevel(micGainNode, micCheckbox, micGain);
+        setLevel(displayGainNode, systemAudioCheckbox, systemGain);
     }
 
     function teardownAudioGraph() {
@@ -693,7 +693,7 @@ document.addEventListener('DOMContentLoaded', () => {
         // `max` is the constraint that actually caps, and unlike min/exact it
         // is legal on a display track. Both keys are set so the control is
         // real rather than advisory.
-        const requestedFps = Number(framerateSelect ? framerateSelect.value : 24) || 24;
+        const requestedFps = Number(framerateSelect ? framerateSelect.value : 60) || 60;
         const videoConstraints = captureConstraints(requestedFps);
 
         // Chrome reads these audio and surface preferences from the TOP level
@@ -994,7 +994,7 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         let dims = resolveDimensions();
-        const fps = Number(framerateSelect ? framerateSelect.value : 24) || 24;
+        const fps = Number(framerateSelect ? framerateSelect.value : 60) || 60;
         const bitrateKbps = Number(bitrateSlider ? bitrateSlider.value : 4000) || 4000;
         // The selected profile is the contract, on the host and on a remote
         // page alike. An old remote-only 720p / 1-1.5 Mbps cap silently
@@ -1432,7 +1432,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (isPublishing) return;
                 if (hasSource()) {
                     const track = displayStream.getVideoTracks()[0];
-                    const fps = Number(framerateSelect.value) || 24;
+                    const fps = Number(framerateSelect.value) || 60;
                     track.applyConstraints(captureConstraints(fps))
                         .then(() => reportAchievedFrameRate(track))
                         .catch((err) => console.warn('[Studio] Frame rate constraint rejected:', err));
@@ -1465,7 +1465,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!track) return;
         const entry = RESOLUTION_MAP[resolutionSelect ? resolutionSelect.value : '1080'];
         try {
-            const fps = Number(framerateSelect ? framerateSelect.value : 24) || 24;
+            const fps = Number(framerateSelect ? framerateSelect.value : 60) || 60;
             // Match source has no size constraints. Reapply the set to clear
             // any cap left by the previous preset while keeping the FPS cap.
             await track.applyConstraints(captureConstraints(fps));
@@ -1491,8 +1491,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
         if (micCheckbox) {
             micCheckbox.addEventListener('change', () => {
-                if (isPublishing) {
-                    showToast('Mic source changes apply on the next broadcast; the level is live.', 'info');
+                if (isPublishing && micCheckbox.checked && !micGainNode) {
+                    showToast('Restart the broadcast to add the microphone.', 'info');
                 }
                 applyGainValues();
                 refreshAudioHint();

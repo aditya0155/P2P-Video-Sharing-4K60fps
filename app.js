@@ -2868,7 +2868,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // card required) and, when configured server-side, short-lived Cloudflare
     // TURN relay credentials (the API token never leaves the server). Google
     // STUN is never included: it was historically unreachable from this
-    // network and would only stall ICE gathering. Cached for 10 minutes so
+    // network and would only stall ICE gathering. Cache for at most 10 minutes so
     // reconnects skip the round trip without ever outliving the credentials:
     // server.js renews mints at TTL/2 (>= 30 minutes of validity at the
     // default 1h TTL), and Cloudflare disconnects TURN allocations whose
@@ -2876,6 +2876,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // viewer dead credentials and drop the relay path entirely.
     let cachedIceServers = null;
     let cachedIceServersAt = 0;
+    let iceCacheMs = 0;
     let iceFetchInFlight = null;
 
     // Shared fetch path: the cache is filled by the startup prefetch (see
@@ -2883,7 +2884,10 @@ document.addEventListener('DOMContentLoaded', () => {
     // promise means a connect racing the prefetch reuses the same request
     // instead of double-fetching and discarding one result.
     async function fetchIceServers() {
-        if (cachedIceServers !== null && Date.now() - cachedIceServersAt <= 10 * 60 * 1000) {
+        // Use wall time so a sleeping laptop cannot pause the credential TTL.
+        const now = Date.now();
+        if (cachedIceServers !== null && now - cachedIceServersAt <= 10 * 60 * 1000
+            && now >= cachedIceServersAt && now - cachedIceServersAt < iceCacheMs) {
             return cachedIceServers;
         }
         if (!iceFetchInFlight) {
@@ -2920,8 +2924,13 @@ document.addEventListener('DOMContentLoaded', () => {
                     const config = await response.json();
                     const servers = allowedIceServers(config && config.iceServers);
                     console.log("[WebRTC] ICE config:", servers.length, "entries — Cloudflare STUN", servers.length > 1 ? "+ TURN relay." : "(TURN not configured).");
+                    // Start at request time to account for a slow response.
+                    // Old hosts have no hint. Retry them after 30s so a STUN-only
+                    // fallback cannot suppress TURN recovery for ten minutes.
+                    const hint = Number(response.headers.get('X-Rydius-Ice-Cache-Ms'));
+                    iceCacheMs = Number.isFinite(hint) && hint > 0 ? Math.min(hint, 600000) : 30000;
                     cachedIceServers = servers;
-                    cachedIceServersAt = Date.now();
+                    cachedIceServersAt = now;
                     return servers;
                 } catch (error) {
                     console.warn("[WebRTC] ICE config unavailable (" + error + "); falling back to host candidates.");
@@ -2972,9 +2981,10 @@ document.addEventListener('DOMContentLoaded', () => {
         
         isConnecting = true;
         const attemptId = ++connectionAttemptId;
+        const previousPeer = peerConnection;
         let pc = null;
         const superseded = () => connectionAttemptId !== attemptId
-            || (pc !== null && peerConnection !== pc);
+            || peerConnection !== (pc || previousPeer);
         // Each connection gets one fresh STUN/TURN failure notice (see the
         // onicecandidateerror handler below).
         iceErrorNoticed = false;
@@ -3375,6 +3385,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     // Release the shared slot only while it still holds OUR
                     // handle. A newer attempt's cap must survive us.
                     if (gatherTimeout === gatherCap) gatherTimeout = null;
+                    clearTimeout(gatherCap);
                     gatherCap = null;
                     if (routablePoll) { clearTimeout(routablePoll); routablePoll = null; }
                     if (routableSettle) { clearTimeout(routableSettle); routableSettle = null; }
@@ -3428,17 +3439,10 @@ document.addEventListener('DOMContentLoaded', () => {
                 gatherOpen = true;
                 gatherCap = setTimeout(() => finish('6s cap reached'), 6000);
                 gatherTimeout = gatherCap;
-                pollRoutable();
+                // The final state change can precede listener registration.
+                checkState();
+                if (gatherOpen) pollRoutable();
             });
-            // The window owns its cap; clear it only if this attempt is still
-            // the one holding the shared slot. (finish() above normally already
-            // did, but the promise can resolve via a path that left it armed.)
-            if (gatherTimeout === gatherCap) {
-                clearTimeout(gatherCap);
-                gatherTimeout = null;
-            }
-            gatherCap = null;
-            gatherOpen = false;
             if (superseded()) {
                 console.log("[WebRTC] Gather window exited but a newer connection took over; not sending WHEP.");
                 return;
@@ -3480,61 +3484,49 @@ document.addEventListener('DOMContentLoaded', () => {
                 try { myAbortController.abort(); } catch (e) { /* already aborted */ }
             }, 10000);
             whepPostTimeout = myPostTimeout;
-            let response;
+            let answerSdp;
             try {
-                response = await fetch(activeWhepUrl, {
+                const response = await fetch(activeWhepUrl, {
                     method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/sdp'
-                    },
+                    headers: { 'Content-Type': 'application/sdp' },
                     body: finalOfferSdp,
                     signal: myAbortController.signal
                 });
+                console.log("[WHEP POST Response Status]:", response.status, response.statusText);
+
+                // Only a successful POST can create a reader. Never send a
+                // teardown to another origin or outside this stream's WHEP path.
+                let sessionUrl = null;
+                const location = response.ok && response.headers.get('Location');
+                if (location) {
+                    try {
+                        const resource = new URL(location, activeWhepUrl);
+                        if (resource.href.startsWith(activeWhepUrl + '/')) sessionUrl = resource.href;
+                    } catch (_) { /* a bad Location must not prevent playback */ }
+                }
+                if (superseded()) {
+                    if (sessionUrl && sessionUrl !== whepSessionUrl) {
+                        fetch(sessionUrl, { method: 'DELETE', keepalive: true }).catch(() => {});
+                    }
+                    return;
+                }
+                // Register the URL before awaiting the body so timeout or
+                // teardown can immediately release the reader.
+                whepSessionUrl = sessionUrl;
+                const body = await response.text();
+                if (superseded()) return;
+                if (!response.ok) {
+                    throw new Error(`WHEP signaling failed (Status ${response.status}): ${body}`);
+                }
+                answerSdp = body;
             } finally {
-                // Clear only our own handle, and release the shared slots only
-                // while they still hold it.
+                // The POST deadline includes the answer body, even if the
+                // server supplied headers immediately and then stalled.
                 clearTimeout(myPostTimeout);
                 if (whepPostTimeout === myPostTimeout) whepPostTimeout = null;
+                if (whepAbortController === myAbortController) whepAbortController = null;
             }
 
-            console.log("[WHEP POST Response Status]:", response.status, response.statusText);
-
-            // The POST is the longest await in this function. If the attempt was
-            // torn down while it was in flight, the answer that comes back
-            // belongs to a dead session: applying it (and recording its Location)
-            // would overwrite the live attempt's whepSessionUrl and orphan a
-            // MediaMTX reader this client can no longer DELETE.
-            if (superseded()) {
-                console.log("[WHEP POST] Answer discarded: a newer connection superseded this one.");
-                // We just made a reader on the server, so release it rather than
-                // leaking one per superseded attempt.
-                try {
-                    const staleLocation = response.headers.get('Location');
-                    if (staleLocation) {
-                        fetch(new URL(staleLocation, window.location.origin).href, { method: 'DELETE' })
-                            .catch(() => {});
-                    }
-                } catch (e) { /* best-effort */ }
-                return;
-            }
-
-            if (!response.ok) {
-                const errText = await response.text();
-                throw new Error(`WHEP signaling failed (Status ${response.status}): ${errText}`);
-            }
-
-            // Capture WHEP Location header for graceful session teardown
-            const locationHeader = response.headers.get('Location');
-            if (locationHeader) {
-                whepSessionUrl = new URL(locationHeader, window.location.origin).href;
-                console.log("[WebRTC] WHEP session resource URL recorded:", whepSessionUrl);
-            } else {
-                whepSessionUrl = null;
-            }
-
-            // Set remote SDP answer from MediaMTX
-            const answerSdp = await response.text();
-            if (superseded()) return;
             console.log("[WebRTC] Received SDP answer from MediaMTX.");
 
             console.log("[WebRTC] Setting remote description...");
@@ -3542,7 +3534,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 type: 'answer',
                 sdp: answerSdp
             }));
-            if (superseded()) return;
+            if (superseded() || isConnected) return;
             console.log("[WebRTC] Set remote description successfully! Waiting for media packets...");
 
             // Re-arm the connect watchdog to cover ICE ONLY, from the moment the
@@ -3899,15 +3891,22 @@ document.addEventListener('DOMContentLoaded', () => {
         // block then used to green-light a switch to a rendition that is no
         // longer published. Bind every poll to the session that started it.
         const pollSessionId = currentSessionId;
+        let busy = false;
         const poll = async () => {
+            if (busy) return;
+            busy = true;
             try {
-                const response = await fetch(window.location.origin + '/stream-api/v3/paths/list', { cache: 'no-store' });
+                const response = await fetch(window.location.origin + '/stream-api/v3/paths/list', {
+                    cache: 'no-store', signal: globalThis.AbortSignal?.timeout?.(5000)
+                });
                 if (!response.ok) return;
                 const data = await response.json();
                 if (pollSessionId !== currentSessionId) return;
                 if (isConnected) renditionPathsItems = Array.isArray(data.items) ? data.items : null;
             } catch (err) {
                 /* ladder refresh failed; the previous snapshot stays */
+            } finally {
+                busy = false;
             }
         };
         renditionPollInterval = setInterval(poll, 5000);
@@ -4363,7 +4362,10 @@ document.addEventListener('DOMContentLoaded', () => {
         // reports. live-h264 copies the source video untouched and only
         // converts the audio, so it is full quality with no extra video work.
         if (!hasOpusAudio && hasAudio && hasVideo) {
-            return ready('live-h264') ? 'live-h264' : null;
+            // Only H264 has the copy + Opus rescue. H265, VP8 and VP9
+            // sources publish their converted audio on live-av1 instead.
+            if (upperTracks.includes('H264')) return ready('live-h264') ? 'live-h264' : null;
+            return av1Capable && av1Smooth !== false && ready('live-av1') ? 'live-av1' : null;
         }
         // Opus (or audio-less) H264 source: the NATIVE path already carries the
         // source codec at the source bitrate AND sound reaches WebRTC readers.
@@ -4391,7 +4393,9 @@ document.addEventListener('DOMContentLoaded', () => {
         console.log("[Polling] Checking stream status via MediaMTX API:", checkUrl);
         
         try {
-            const response = await fetch(checkUrl, { cache: 'no-store' });
+            const response = await fetch(checkUrl, {
+                cache: 'no-store', signal: globalThis.AbortSignal?.timeout?.(5000)
+            });
             console.log("[Polling] Stream status response code:", response.status);
 
             if (!response.ok) {
@@ -4418,14 +4422,11 @@ document.addEventListener('DOMContentLoaded', () => {
             const isLive = Boolean(livePath && (livePath.ready === true || livePath.online === true));
 
             if (isLive) {
-                const smoothAv1 = await probeAv1DecodeSmooth();
+                const av1Capable = browserSupportsAv1();
+                const smooth = av1Capable ? await probeAv1DecodeSmooth() : null;
                 if (isConnected || isConnecting || connectionAttemptId !== attemptAtStart) return;
                 const chosenPath = chooseStreamPath(
-                    data.items,
-                    browserSupportsAv1(),
-                    smoothAv1,
-                    'auto',
-                    browserSupportsH265()
+                    data.items, av1Capable, smooth, 'auto', browserSupportsH265()
                 );
                 if (chosenPath) {
                     activeStreamPath = chosenPath;
@@ -4441,8 +4442,11 @@ document.addEventListener('DOMContentLoaded', () => {
                     renditionWaitPolls += 1;
                     if (renditionWaitPolls >= 8 && !renditionWaitWarned) {
                         renditionWaitWarned = true;
-                        console.warn('[Polling] No compatible rendition after sustained waiting — AV1-only broadcast?');
-                        addSystemMessage('This broadcast looks AV1-only and this browser cannot decode AV1. '
+                        console.warn('[Polling] No compatible rendition after sustained waiting.');
+                        const reason = !av1Capable && pathTrackNames(livePath).includes('AV1')
+                            ? 'This broadcast looks AV1-only and this browser cannot decode AV1. '
+                            : 'A compatible rendition is not ready yet. ';
+                        addSystemMessage(reason
                             + 'Ask the host to broadcast H.264 via WHIP so every browser gets a rendition.');
                     }
                     console.log("[Polling] Source is live, waiting for a compatible rendition from codec_bridge.js...");

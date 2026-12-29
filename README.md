@@ -47,8 +47,7 @@ and available uplink before using it. Remove the variable and restart the
 host to restore rate enforcement. This setting only affects browser Studio.
 Raw audio alone needs about 1.55 Mbps of upload bandwidth from remote Studio.
 
-Defaults match the OBS profile at
-1920x1080, 24 fps, CBR 4 Mbps, 1 s keyframes. The local preview is the raw capture, so watch the FPS and
+Studio opens at 1920x1080, 60 fps, CBR 4 Mbps with one-second keyframes. The local preview is the raw capture, so watch the FPS and
 dropped-frame meters, not the preview. Encoding keeps running when you switch
 away from the studio tab. The ingest client drives its encoder from a tiny
 worker heartbeat, whose timers Chrome does not throttle in a hidden tab, so
@@ -57,8 +56,8 @@ click after Start. The heartbeat waits for an ack from the page before posting
 again, so a busy encoder misses a beat instead of building a backlog of stale
 ticks.
 
-24 fps is the default because it matches the OBS profile; the frame-rate menu
-also offers 60, 30 and 15. Changing it re-applies the resolution cap in the same
+Choose 24 fps to match the OBS profile. The menu also offers 30 and 15 fps.
+Changing the frame rate re-applies the resolution cap in the same
 `applyConstraints()` call, because Chrome replaces the whole constraint set: a
 lone `frameRate` makes the capture fall back to the monitor's native size (a
 3840x2160 desktop), and the extra downscale on every frame is what used to pin

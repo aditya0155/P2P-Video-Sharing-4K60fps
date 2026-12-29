@@ -147,7 +147,7 @@ function defaultFfmpegPath() {
         'bin',
         'ffmpeg.exe'
     );
-    return fs.existsSync(bundled) ? bundled : 'ffmpeg';
+    return process.platform === 'win32' && fs.existsSync(bundled) ? bundled : 'ffmpeg';
 }
 
 // Chrome's WebCodecs H.264 encoder does not apply the configured bitrate on
@@ -309,6 +309,15 @@ function pipeName(id, suffix) {
 // despite a smaller container quota. Frame-threaded H.264 decode adds one
 // frame of latency per extra thread. Keep presets and rate control intact.
 function relayThreadBudget(encoder, concurrency) {
+    // On many-core hosts FFmpeg otherwise starts a full machine's worth
+    // of frame decoders and filter workers alongside x264, Chrome and the
+    // viewer. Keep decoder lookahead short and leave scheduling headroom.
+    if (encoder === 'libx264' && concurrency > 8) {
+        return {
+            input: ['-threads:v', '3', '-filter_threads', '2'],
+            output: ['-threads:v', '8']
+        };
+    }
     if (encoder !== 'libx264' || !(concurrency > 0 && concurrency <= 2)) {
         return {input: [], output: []};
     }
@@ -1135,7 +1144,11 @@ function createStudioIngest(options = {}) {
             return true;
         });
         req.on('data', (chunk) => {
-            if (responded || session.stopping) return;
+            if (responded) return;
+            if (session.stopping) {
+                reject(409, session.error || 'Session stopped.');
+                return;
+            }
             session.lastActivityUs = monotonicUs();
             try {
                 reader.push(chunk);
@@ -1147,6 +1160,10 @@ function createStudioIngest(options = {}) {
 
         req.on('end', () => {
             if (responded) return;
+            if (session.stopping) {
+                reject(409, session.error || 'Session stopped.');
+                return;
+            }
             if (cursor && (!frames || frames < skip)) {
                 reject(409, 'Batch replay is incomplete.');
                 return;
@@ -1315,13 +1332,17 @@ function createStudioIngest(options = {}) {
             // PAT/PMT and SPS/PPS arrive at startup. Bound probing so
             // ffmpeg opens the audio input before seconds of PCM pile up.
             '-analyzeduration', '250000', '-probesize', '1048576',
+            // Let the demuxer keep reading through short encoder stalls. A
+            // blocked pipe can otherwise lose a reference frame and its GOP.
+            '-thread_queue_size', String(Math.ceil(config.fps / 4)),
             '-f', 'mpegts', '-i', videoPath
         ];
         if (config.audio) {
             // Deliberately NOT wallclock-stamped: PCM timestamps come from the
             // sample count. Adding wallclock here produced non-monotonic DTS
             // and "Queue input is backward in time" from the RTSP muxer.
-            args.push('-analyzeduration', '100000', '-f', 's16le', '-ar', '48000', '-ac', '2', '-i', audioPath);
+            args.push('-thread_queue_size', '16', '-analyzeduration', '100000',
+                '-f', 's16le', '-ar', '48000', '-ac', '2', '-i', audioPath);
         }
         args.push('-map', '0:v:0');
         if (config.audio) {

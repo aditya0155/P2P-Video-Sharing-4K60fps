@@ -6,7 +6,7 @@ Boots an isolated MediaMTX + server.js on free ports, launches a headed
 Chrome with a REAL screen capture and a fake microphone, starts a 60 fps
 studio broadcast, joins the real viewer, and verifies:
 
-  * the studio still defaults to 24 fps before the test changes it
+  * the studio opens at 60 fps before the test selects a profile
   * the bridge publishes NO companion rendition for H264+Opus (the old 720p
     rescue and the AV1 transcode both competed with the relay/encoder and
     starved 60 fps)
@@ -649,7 +649,7 @@ VIEWER_CADENCE_JS = """(() => {
     const record = (now, frame) => {
         trace.frames.push([
             frame.expectedDisplayTime, frame.presentedFrames,
-            frame.rtpTimestamp, frame.processingDuration
+            frame.rtpTimestamp, frame.processingDuration, frame.receiveTime
         ]);
         trace.handle = video.requestVideoFrameCallback(record);
     };
@@ -670,6 +670,7 @@ def summarize_cadence(frames, fps):
     rtp_steps = []
     processing_ms = []
     missed_callbacks = 0
+    worst_gap = None
     for previous, current in zip(frames, frames[1:]):
         count = current[1] - previous[1]
         if count < 1:
@@ -679,6 +680,15 @@ def summarize_cadence(frames, fps):
             gap = current[0] - previous[0]
             if gap > 0:
                 display_gaps.append(gap)
+                if worst_gap is None or gap > worst_gap["display_ms"]:
+                    worst_gap = {
+                        "display_ms": round(gap, 2),
+                        "at_s": round((current[0] - frames[0][0]) / 1000, 2),
+                        "arrival_ms": round(current[4] - previous[4], 2)
+                        if current[4] is not None and previous[4] is not None else None,
+                        "media_ms": round(((current[2] - previous[2]) & 0xffffffff) / 90, 2)
+                        if current[2] is not None and previous[2] is not None else None,
+                    }
             if current[2] is not None and previous[2] is not None:
                 rtp_steps.append(((current[2] - previous[2]) & 0xFFFFFFFF) / 90)
         if current[3] is not None:
@@ -688,6 +698,7 @@ def summarize_cadence(frames, fps):
         "fps": round(1000 * (frames[-1][1] - frames[0][1]) / span, 2) if span > 0 else 0,
         "sampled_gaps": len(display_gaps),
         "missed_callbacks": missed_callbacks,
+        "worst_gap": worst_gap,
         "display_p50_ms": percentile(display_gaps, .5),
         "display_p95_ms": percentile(display_gaps, .95),
         "display_p99_ms": percentile(display_gaps, .99),
@@ -722,6 +733,9 @@ def cadence_problems(phase, result, fps):
     if (result["display_p99_ms"] is not None
             and result["display_p99_ms"] >= 2000 / fps):
         problems.append(f"{phase} p99 presentation gap was {result['display_p99_ms']} ms")
+    # A single freeze can be invisible to both the average and p99.
+    if result["display_over_3_frames"]:
+        problems.append(f"{phase} longest presentation gap was {result['display_max_ms']} ms")
     return problems
 
 # A visible window that keeps the whole captured desktop changing while the
@@ -950,8 +964,8 @@ def main():
 
         default_fps = studio.evaluate("document.getElementById('sel-framerate').value")
         print(f"[e2e] studio default frame rate: {default_fps}")
-        if default_fps != "24":
-            raise RuntimeError(f"24 fps is no longer the default (got {default_fps})")
+        if default_fps != "60":
+            raise RuntimeError(f"Expected a 60 fps default (got {default_fps})")
 
         # Create the viewer in its own Chrome process on the discrete GPU. A
         # viewer sharing the studio's process competes for the same GPU that is
@@ -1320,6 +1334,7 @@ def main():
                     "videoFrames": relay.get("videoFrames"),
                     "receivedVideo": relay.get("receivedVideo"),
                     "queuedVideo": relay.get("queuedVideo"),
+                    "pipeBackpressure": relay.get("pipeBackpressure"),
                     "droppedVideo": relay.get("droppedVideo"),
                     "resyncs": relay.get("resyncs"),
                     "needKeyframe": relay.get("needKeyframe"),
@@ -1387,6 +1402,7 @@ def main():
                   f"upGap={publisher.get('uploadGapAvg')}/{publisher.get('uploadGapMax')} "
                   f"upMs={publisher.get('uploadMsAvg')}/{publisher.get('uploadMsMax')} "
                   f"upSize={publisher.get('uploadSizeAvg')} open={publisher.get('uploadOpen')} "
+                  f"pipe={row['relay'].get('pipeBackpressure')} "
                   f"resyncs={row['relay']['resyncs']} "
                   f"{row['viewer'].get('width')}x{row['viewer'].get('height')}")
             time.sleep(1)
@@ -1769,6 +1785,7 @@ def main():
                       f"target={row.get('targetMs')} "
                       f"dropped={row['relay'].get('droppedVideo')} "
                       f"relayFrames={row['relay'].get('videoFrames')} "
+                      f"pipe={row['relay'].get('pipeBackpressure')} "
                       f"resyncs={row['relay'].get('resyncs')} "
                       f"size={row['viewer'].get('width')}x{row['viewer'].get('height')} "
                       f"badge={row['viewer'].get('badge')!r} "

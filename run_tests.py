@@ -96,6 +96,20 @@ def find_free_port():
         return listener.getsockname()[1]
 
 
+def find_media_port():
+    """MediaMTX needs the same loopback port free for UDP and TCP."""
+    for _ in range(32):
+        with socket.socket() as tcp, socket.socket(type=socket.SOCK_DGRAM) as udp:
+            tcp.bind(("127.0.0.1", 0))
+            address = tcp.getsockname()
+            try:
+                udp.bind(address)
+            except OSError:
+                continue
+            return address[1]
+    raise OSError("Could not find a free TCP/UDP media port")
+
+
 def start_node_server(node, env_overrides):
     """Start server.js on loopback with explicit overrides (PORT, upstream ports)."""
     env = os.environ.copy()
@@ -2704,13 +2718,14 @@ class StudioPageChecks(_SiteUnderTest):
         # The source-mode control is a radiogroup, so it is queried by class.
         self.assertIn("querySelectorAll('.studio-seg')", self.studio_js)
 
-    def test_studio_defaults_match_the_obs_profile(self):
+    def test_studio_defaults_to_1080p60_and_keeps_the_obs_frame_rate(self):
         self.assertRegex(self.studio_html, r'<option value="1080" selected>')
-        self.assertRegex(self.studio_html, r'<option value="24" selected>')
+        self.assertRegex(self.studio_html, r'<option value="60" selected>')
+        self.assertIn('<option value="24">24 fps</option>', self.studio_html)
         self.assertRegex(self.studio_html, r'id="rng-bitrate"[^>]*value="4000"')
         self.assertRegex(self.studio_html, r'id="chk-cbr" checked')
         self.assertIn("const KEYFRAME_INTERVAL_MS = 1000;", self.client_js)
-        self.assertIn("framerateSelect ? framerateSelect.value : 24", self.studio_js)
+        self.assertIn("framerateSelect ? framerateSelect.value : 60", self.studio_js)
         self.assertIn("bitrateSlider ? bitrateSlider.value : 4000", self.studio_js)
 
     def test_studio_has_no_codec_picker_and_never_uses_webrtc(self):
@@ -3102,9 +3117,9 @@ class StudioPageChecks(_SiteUnderTest):
         versions = set(re.findall(
             r"/streaming/(?:studio\.css|studio\.js|studio_ingest_client\.js)\?v=([^\"']+)",
             self.studio_html))
-        self.assertEqual(versions, {"3.0.10"},
+        self.assertEqual(versions, {"3.0.11"},
                          "studio assets must share one cache version, got {}".format(versions))
-        self.assertIn('href="/streaming/studio?v=3.0.10"', self.html)
+        self.assertIn('href="/streaming/studio?v=3.0.11"', self.html)
 
     def test_studio_match_source_clears_the_existing_resolution_cap(self):
         run_js_check(self, "studio-match-source-clears-the-existing-resolution-cap")
@@ -3973,7 +3988,7 @@ class MediaMTXControlApiContractChecks(unittest.TestCase):
 
         api_port = find_free_port()
         webrtc_port = find_free_port()
-        media_port = find_free_port()
+        media_port = find_media_port()
         config = (
             "logLevel: warn\n"
             "logDestinations: [stdout]\n"
@@ -4070,7 +4085,7 @@ class MediaMTXControlApiContractChecks(unittest.TestCase):
 
         api_port = find_free_port()
         webrtc_port = find_free_port()
-        media_port = find_free_port()
+        media_port = find_media_port()
         config = (
             "logLevel: warn\n"
             "logDestinations: [stdout]\n"
@@ -4227,13 +4242,18 @@ class StudioPublisherConflictChecks(unittest.TestCase):
                 [str(BUNDLED_FFMPEG), "-hide_banner", "-loglevel", "error",
                  "-f", "lavfi", "-i", "testsrc=size=320x180:rate=24", "-t", "1",
                  "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
-                 "-g", "24", "-f", "h264", "-"],
+                 "-g", "24", "-x264-params", "aud=1", "-f", "h264", "-"],
                 cwd=str(ROOT), capture_output=True, timeout=60,
             )
             self.assertEqual(encoded.returncode, 0,
                              encoded.stderr.decode("utf-8", "replace"))
             self.assertTrue(encoded.stdout, "ffmpeg produced no H.264 data")
-            self._ingest(server_port, session, encoded.stdout, 1)
+            # Each browser message carries one access unit and its own PTS.
+            boundaries = [m.start() for m in re.finditer(b"\x00\x00\x00\x01\x09", encoded.stdout)]
+            self.assertEqual(len(boundaries), 24)
+            boundaries.append(len(encoded.stdout))
+            frames = [encoded.stdout[a:b] for a, b in zip(boundaries, boundaries[1:])]
+            self._ingest(server_port, session, frames, 1)
 
             self._wait_for(
                 lambda: ((self._live_state(api) or {}).get("source") or {}).get("type")
@@ -4254,7 +4274,7 @@ class StudioPublisherConflictChecks(unittest.TestCase):
 
             # The next write is what breaks: MediaMTX closed the studio's
             # RTSP session when the RTMP publisher arrived.
-            self._ingest(server_port, session, encoded.stdout, 2_000_000)
+            self._ingest(server_port, session, frames, 2_000_000)
             failure = self._wait_for(
                 lambda: self._session_status(server_port, session)
                 if self._session_status(server_port, session).get("state") == "failed"
@@ -4334,10 +4354,13 @@ class StudioPublisherConflictChecks(unittest.TestCase):
         return status, json.loads(payload.decode("utf-8"))
 
     @staticmethod
-    def _ingest(port, session, payload, pts_us):
-        header = struct.pack(">BIQ", 1, len(payload), pts_us)
+    def _ingest(port, session, frames, pts_us):
+        batch = b"".join(
+            struct.pack(">BIQ", 1, len(frame), pts_us + round(i * 1_000_000 / 24)) + frame
+            for i, frame in enumerate(frames)
+        )
         status, _, body = http_request(
-            port, "POST", session["ingestUrl"], body=header + payload,
+            port, "POST", session["ingestUrl"], body=batch,
             headers={"Content-Type": "application/octet-stream"})
         if status != 200:
             raise AssertionError("ingest failed: {} {}".format(

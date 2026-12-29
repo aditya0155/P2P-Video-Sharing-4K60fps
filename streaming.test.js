@@ -490,6 +490,9 @@ test('quota-limited x264 relays bound decoder and encoder pools independently', 
     assert.deepEqual(small.input,['-threads:v','1','-filter_threads','1']);
     assert.deepEqual(small.output,['-threads:v','2']);
     assert.deepEqual(relay.relayThreadBudget('libx264',1).output,['-threads:v','1']);
+    const desktop = relay.relayThreadBudget('libx264',16);
+    assert.deepEqual(desktop.input,['-threads:v','3','-filter_threads','2']);
+    assert.deepEqual(desktop.output,['-threads:v','8']);
     for (const args of [['libx264',8], ['libx264',undefined], ['copy',2], ['h264_nvenc',2]]) {
         assert.deepEqual(relay.relayThreadBudget(...args),{input:[],output:[]});
     }

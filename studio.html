@@ -14,7 +14,7 @@
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Orbitron:wght@500;600;700&family=Fira+Code:wght@400;500&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
-    <link rel="stylesheet" href="/streaming/studio.css?v=3.0.10">
+    <link rel="stylesheet" href="/streaming/studio.css?v=3.0.11">
 </head>
 <body>
     <div class="ambient-bg" aria-hidden="true">
@@ -60,7 +60,7 @@
             </p>
 
             <p class="studio-notice-foot" id="studio-notice-foot">
-                Defaults match the OBS profile: 1920&times;1080, 24 fps, CBR 4 Mbps, 1 s keyframes.
+                Studio defaults to 1920&times;1080 at 60 fps with 4 Mbps CBR and one-second keyframes.
                 Encoding keeps running when you switch away from this tab. No extra window opens
                 and there is nothing to tick before you start.
             </p>
@@ -224,9 +224,9 @@
                     <div class="studio-field">
                         <label class="studio-label" for="sel-framerate">Frame rate</label>
                         <select id="sel-framerate" class="studio-select">
-                            <option value="60">60 fps</option>
+                            <option value="60" selected>60 fps</option>
                             <option value="30">30 fps</option>
-                            <option value="24" selected>24 fps — matches OBS</option>
+                            <option value="24">24 fps</option>
                             <option value="15">15 fps</option>
                         </select>
                     </div>
@@ -289,7 +289,7 @@
 
     <!-- The ingest client defines window.StudioIngest, which studio.js uses.
          Classic scripts execute in order, so this must stay before studio.js. -->
-    <script src="/streaming/studio_ingest_client.js?v=3.0.10"></script>
-    <script src="/streaming/studio.js?v=3.0.10"></script>
+    <script src="/streaming/studio_ingest_client.js?v=3.0.11"></script>
+    <script src="/streaming/studio.js?v=3.0.11"></script>
 </body>
 </html>

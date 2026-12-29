@@ -152,14 +152,14 @@ SETTINGS_ANIM_JS = """(() => {
         zIndex: '2147483647', pointerEvents: 'none'
     });
     document.body.appendChild(canvas);
-    // 8x8 blocks after scaling to a 720p canvas. Softer content (16x16 or
+    // 4x4 blocks after scaling to a 720p canvas. Softer content (16x16 or
     // larger) is compressed below every requested rate by the hardware
     // encoder's quality floor, which made 1 Mbps and 4 Mbps produce the same
     // payload. This is the block size that keeps both profiles above that
     // floor so the requested rate is what separates them.
     const off = document.createElement('canvas');
-    off.width = 160;
-    off.height = 90;
+    off.width = 320;
+    off.height = 180;
     const offCtx = off.getContext('2d');
     const image = offCtx.createImageData(off.width, off.height);
     let seed = 0x9e3779b9;
@@ -237,9 +237,13 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     continue
                 self.send_header(key, value)
             self.send_header("Content-Length", str(len(payload)))
-            self.end_headers()
-            if self.command != "HEAD":
-                self.wfile.write(payload)
+            try:
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(payload)
+            except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+                # Chrome cancels requests when navigating to the next profile.
+                self.close_connection = True
         finally:
             connection.close()
 
@@ -325,7 +329,7 @@ def configure_profile(page, resolution, bitrate_kbps, audio_bitrate, fps, chrome
         setValue('sel-framerate', config.fps);
         setValue('rng-bitrate', config.bitrate);
         setValue('sel-audio-bitrate', config.audio);
-        setValue('sel-content-hint', 'detail');
+        setValue('sel-content-hint', config.systemAudio ? 'motion' : 'detail');
         const cbr = document.getElementById('chk-cbr');
         if (cbr) {
             cbr.checked = config.cbr;
@@ -519,6 +523,10 @@ def probe_recording(path):
 
     video_times.sort()
     audio_times.sort()
+    # An RTSP reader can receive audio while waiting for its first video
+    # keyframe. Report that wait separately from the ongoing frame rate.
+    video_span = video_times[-1] - video_times[0] if video_times else 0
+    video_fps = (len(video_times) - 1) / video_span if video_span > 0 else 0
 
     def max_gap(times):
         return max((b - a for a, b in zip(times, times[1:])), default=0.0)
@@ -538,7 +546,8 @@ def probe_recording(path):
         "audio_kbps": round(audio_sizes * 8 / duration / 1000, 1),
         "video_packets": len(video_times),
         "audio_packets": len(audio_times),
-        "video_fps": round(len(video_times) / duration, 1),
+        "video_fps": round(video_fps, 2),
+        "video_start_ms": round(video_times[0] * 1000, 1) if video_times else None,
         "audio_rate": round(len(audio_times) / duration, 1),
         "video_max_gap_ms": round(max_gap(video_times) * 1000, 1),
         "video_max_gap_at": max_gap_at(video_times),
@@ -556,8 +565,8 @@ def tone_amplitude(recording):
         capture_output=True, check=True, timeout=15)
     samples = array("f")
     samples.frombytes(result.stdout)
-    if not samples:
-        return 0
+    if len(samples) < 24000:
+        raise RuntimeError("Insufficient decoded audio to verify the mixer")
     step = math.tau * 997 / 48000
     sine = sum(sample * math.sin(i * step) for i, sample in enumerate(samples))
     cosine = sum(sample * math.cos(i * step) for i, sample in enumerate(samples))
@@ -582,6 +591,9 @@ def run_profile(page, label, url, expect_remote, resolution, bitrate_kbps,
           f"target={((stats or {}).get('targetBitrate'))!r}")
     problems = []
     encoder_config = (stats or {}).get("config") or {}
+    expected_hint = 'motion' if system_audio else 'detail'
+    if encoder_config.get("contentHint") != expected_hint:
+        problems.append(f"{label}: encoder lost the {expected_hint} content hint")
     for key, value in (("width", resolution_width(resolution)),
                        ("height", resolution_height(resolution)),
                        ("framerate", fps),
@@ -724,6 +736,20 @@ def run_profile(page, label, url, expect_remote, resolution, bitrate_kbps,
         print(f"[settings] {label}: system audio tone amplitude={tone:.3f} with mic off")
         if not 0.075 <= tone <= 0.125:
             problems.append(f"{label}: expected the 997 Hz display track at 50% gain, got {tone:.3f}")
+        # Check the live mixer against decoded output while the same session
+        # keeps publishing. Allow buffered packets to clear after each change.
+        page.evaluate("document.getElementById('chk-system-audio').click()")
+        muted = tone_amplitude(record_stream(rtsp_port, work / "muted", 5))
+        page.evaluate("""(() => {
+            const slider = document.getElementById('system-gain');
+            slider.value = '100';
+            slider.dispatchEvent(new Event('input', {bubbles: true}));
+            document.getElementById('chk-system-audio').click();
+        })()""")
+        restored = tone_amplitude(record_stream(rtsp_port, work / "unmuted", 5))
+        print(f"[settings] {label}: muted={muted:.4f}, restored at 100%={restored:.3f}")
+        if muted > 0.002 or not 0.16 <= restored <= 0.24:
+            problems.append(f"{label}: live system audio controls failed ({muted=}, {restored=})")
     print(f"[settings] {label}: {json.dumps(probe)}")
     # A bitrate comparison is meaningless if the captured screen is frozen.
     # Two decoded frames from the middle of the recording must differ; a
@@ -745,6 +771,9 @@ def run_profile(page, label, url, expect_remote, resolution, bitrate_kbps,
         problems.append(f"{label}: encoded video codec is {probe['video_codec']!r}, expected h264")
     if probe["audio_codec"] != "opus":
         problems.append(f"{label}: encoded audio codec is {probe['audio_codec']!r}, expected opus")
+    if probe["video_packets"] < fps * probe["duration"] * 0.88:
+        problems.append(f"{label}: too few video frames across the full recording, "
+                        f"first video at {probe['video_start_ms']} ms")
     if abs(probe["video_fps"] - fps) > max(2.0, fps * 0.12):
         problems.append(
             f"{label}: recorded {probe['video_fps']} fps, expected about {fps}")
