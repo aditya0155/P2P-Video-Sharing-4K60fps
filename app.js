@@ -4372,16 +4372,17 @@ document.addEventListener('DOMContentLoaded', () => {
         console.log("[Polling] Checking stream status via MediaMTX API:", checkUrl);
         
         try {
-            const response = await fetch(checkUrl, { cache: 'no-store' });
-            console.log("[Polling] Stream status response code:", response.status);
-
-            if (!response.ok) {
-                // 502/404 here means MediaMTX itself is unreachable (or the API moved).
-                // Treat the stream as offline instead of starting a doomed connect.
-                throw new Error(`unexpected status ${response.status}`);
+            // Bound both headers and JSON. An unfinished poll never schedules its successor.
+            const controller = new AbortController();
+            const deadline = setTimeout(() => controller.abort(), 5000);
+            let data;
+            try {
+                const response = await fetch(checkUrl, { cache: 'no-store', signal: controller.signal });
+                if (!response.ok) throw new Error(`unexpected status ${response.status}`);
+                data = await response.json();
+            } finally {
+                clearTimeout(deadline);
             }
-
-            const data = await response.json();
 
             // A concurrent probe (tab resume / 'online' event) may have started a
             // connection while this response was in flight. Acting on the stale

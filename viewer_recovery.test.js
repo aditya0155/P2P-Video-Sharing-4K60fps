@@ -138,3 +138,32 @@ test('ignore unrelated WHEP teardown destinations while playing valid SDP', asyn
         assert.equal(ctx.calls.answered, 1);
     }
 });
+
+for (const stage of ['headers', 'body']) {
+    test('status poll bounds stalled ' + stage + ' and ignores obsolete failures', async () => {
+        for (const stale of [false, true]) {
+            const timers = new Map();
+            const events = [];
+            const ctx = load('async function pollStreamStatus()', 'function schedulePoll()', {
+                isConnected: false, isConnecting: false, connectionAttemptId: 1,
+                setTimeout(fn, ms) { timers.set(fn, ms); return fn; },
+                clearTimeout(fn) { timers.delete(fn); },
+                updateUIState(state) { events.push(state); },
+                schedulePoll() { events.push('retry'); },
+                fetch(_, { signal }) {
+                    const stall = () => new Promise((_, reject) =>
+                        signal?.addEventListener('abort', () => reject(signal.reason)));
+                    return stage === 'headers' ? stall() : { ok: true, json: stall };
+                }
+            });
+            const pending = ctx.pollStreamStatus();
+            await new Promise(setImmediate);
+            assert.deepEqual([...timers.values()], [5000]);
+            if (stale) ctx.connectionAttemptId++;
+            timers.keys().next().value();
+            await pending;
+            assert.deepEqual(events, stale ? [] : ['offline', 'retry']);
+            assert.equal(timers.size, 0);
+        }
+    });
+}
