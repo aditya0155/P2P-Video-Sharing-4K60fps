@@ -698,3 +698,98 @@ test('frame reader preserves the last exact timestamp and rejects unsafe values 
     assert.throws(() => reader.push(invalid.subarray(8)), /timestamp/);
     assert.deepEqual(seen, [Number.MAX_SAFE_INTEGER]);
 });
+
+function queuedStudioSession(manager) {
+    const session = {
+        id:'abc', state:'live', token:'test', config:{audio:true}, videoClock:{},
+        videoQueue:[{payload:Buffer.alloc(100)}], videoQueueBytes:100,
+        pendingAudio:[Buffer.alloc(12)], pendingAudioBytes:12,
+        batchCursor:{next:0, committed:0, previous:0}
+    };
+    manager._sessions.set(session.id, session);
+    return session;
+}
+
+function assertStudioReleased(session) {
+    assert.equal(Boolean(session.uploading), false);
+    assert.equal(session.videoQueue.length, 0);
+    assert.equal(session.videoQueueBytes, 0);
+    assert.equal(session.pendingAudio.length, 0);
+    assert.equal(session.pendingAudioBytes, 0);
+    assert.equal(session.batchCursor.next, 0);
+}
+
+test('Studio DELETE answers an unfinished POST without waiting for the rest of its body', {timeout:5000}, async t => {
+    const http = require('node:http');
+    const {once} = require('node:events');
+    const manager = relay.createStudioIngest();
+    const session = queuedStudioSession(manager);
+    let started;
+    const received = new Promise(resolve => { started = resolve; });
+    const server = http.createServer((req, res) => {
+        manager.handle(req, res, new URL(req.url, 'http://localhost'));
+        if (req.method === 'POST') req.once('data', started);
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const root = 'http://127.0.0.1:' + server.address().port + '/stream-api/studio/';
+    const post = http.request(root + 'ingest/abc?token=test&batch=0', {method:'POST'});
+    t.after(() => {
+        post.once('error', () => {});
+        post.destroy();
+        server.closeAllConnections();
+        server.close();
+    });
+    const reply = once(post, 'response', {signal:AbortSignal.timeout(2000)});
+    post.write(packet(1, Buffer.alloc(256)).subarray(0, 20));
+    await received;
+    const stop = await fetch(root + 'session/abc?token=test', {method:'DELETE'});
+    assert.equal(stop.status, 200);
+    assert.equal((await stop.json()).summary.queuedVideoBytes, 100);
+    const [res] = await reply;
+    assert.equal(res.statusCode, 409);
+    res.resume();
+    assertStudioReleased(session);
+});
+
+test('invalid upload preserves its 400 response and releases queued media on failure', () => {
+    const manager = relay.createStudioIngest({log() {}});
+    const session = queuedStudioSession(manager);
+    const req = Object.assign(new (require('node:events').EventEmitter)(), {method:'POST', resume() {}});
+    const replies = [];
+    const res = {writeHead(code) {replies.push(code);}, end() {}};
+    manager.handle(req, res, new URL('http://localhost/stream-api/studio/ingest/abc?token=test&batch=0'));
+    req.emit('data', packet(1, Buffer.of(1), 9007199254740993n));
+    assertStudioReleased(session);
+    assert.equal(req.listenerCount('data'), 0);
+    req.emit('end');
+    assert.deepEqual(replies, [400]);
+    assert.match(session.error, /timestamp/);
+});
+
+test('direct FFmpeg exit drops media while retaining failure details for the status poll', () => {
+    const source = fs.readFileSync(__dirname + '/studio_ingest.js', 'utf8');
+    const body = source.slice(source.indexOf('    function clearTimers('),
+        source.indexOf('    function killFfmpeg('));
+    const manager = relay.createStudioIngest();
+    const session = queuedStudioSession(manager);
+    const env = {sessions:manager._sessions, activeId:'abc', FAILED_SESSION_TTL_MS:30000,
+        setTimeout, clearTimeout, clearInterval};
+    vm.runInNewContext(body, env);
+    const req = Object.assign(new (require('node:events').EventEmitter)(), {method:'POST', resume() {}});
+    const replies = [];
+    const res = {writeHead(code) {replies.push(code);}, end() {}};
+    manager.handle(req, res, new URL('http://localhost/stream-api/studio/ingest/abc?token=test&batch=0'));
+    req.emit('data', packet(1, Buffer.alloc(32)).subarray(0, 16));
+    session.state = 'failed';
+    session.error = 'ffmpeg exited (1)';
+    env.finalizeSession(session);
+    env.finalizeSession(session);
+    req.emit('aborted');
+    req.emit('error', new Error('late socket error'));
+    assert.deepEqual(replies, [409]);
+    assertStudioReleased(session);
+    assert.equal(manager.getSession('abc').error, 'ffmpeg exited (1)');
+    env.reap(session);
+    assert.equal(manager.getSession('abc'), null);
+});

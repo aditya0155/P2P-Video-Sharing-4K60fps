@@ -737,6 +737,16 @@ function createStudioIngest(options = {}) {
         if (activeId === session.id) activeId = null;
     }
 
+    // FFmpeg can exit without a preceding stop. Neither path should retain
+    // the parser or queued media while a failed session awaits a status poll.
+    function releaseIngest(session) {
+        if (session.cancelUpload) session.cancelUpload();
+        session.videoQueue.length = 0;
+        session.videoQueueBytes = 0;
+        session.pendingAudio.length = 0;
+        session.pendingAudioBytes = 0;
+    }
+
     // The single teardown path, reachable from the ffmpeg 'exit' event, from
     // the post-stop kill timer, and (critically) from sessions that never got
     // an ffmpeg at all — a pipe-name collision or a missing binary fails before
@@ -745,6 +755,8 @@ function createStudioIngest(options = {}) {
     function finalizeSession(session) {
         if (session.finalized) return;
         session.finalized = true;
+        session.stopping = true;
+        releaseIngest(session);
         clearTimers(session);
         closePipeServer(session.videoServer);
         closePipeServer(session.audioServer);
@@ -775,6 +787,7 @@ function createStudioIngest(options = {}) {
         if (session.stopping) return;
         session.stopping = true;
         session.stopReason = reason;
+        releaseIngest(session);
         if (session.state !== 'failed') session.state = 'stopping';
         clearTimers(session);
 
@@ -1067,6 +1080,8 @@ function createStudioIngest(options = {}) {
         if (session.stallTimer.unref) session.stallTimer.unref();
     }
 
+    function ignoreUploadError() {}
+
     // One finite POST containing whole framed messages. Chromium refuses a
     // ReadableStream request body over HTTP/1.1, so the browser sends a batch
     // and waits for this response before composing the next one. That wait is
@@ -1104,10 +1119,19 @@ function createStudioIngest(options = {}) {
         const duplicate = cursor && batchId === cursor.next - 1;
         const skip = cursor ? (duplicate ? cursor.previous : cursor.committed) : 0;
         session.uploading = req;
-        const release = () => {
-            if (session.uploading === req) session.uploading = null;
-        };
-        req.once('end', release);
+        session.cancelUpload = () => reject(409, session.error || 'Studio session stopped.');
+        function release() {
+            req.removeListener('data', onData);
+            req.removeListener('end', onEnd);
+            req.removeListener('aborted', release);
+            req.removeListener('error', release);
+            if (session.uploading === req) {
+                session.uploading = null;
+                session.cancelUpload = null;
+            }
+        }
+        // IncomingMessage can emit error after aborted, even after release.
+        req.once('error', ignoreUploadError);
         req.once('aborted', release);
         req.once('error', release);
         let responded = false;
@@ -1116,6 +1140,7 @@ function createStudioIngest(options = {}) {
         function reject(status, message) {
             if (responded) return;
             responded = true;
+            release();
             writeJson(res, status, { error: message || session.error || 'The relay rejected this batch.' });
             // Keep draining. The client is waiting for this response, and
             // cutting the socket mid-upload only produces a vaguer error.
@@ -1137,18 +1162,19 @@ function createStudioIngest(options = {}) {
             }
             return true;
         });
-        req.on('data', (chunk) => {
+        function onData(chunk) {
             if (responded || session.stopping) return;
             session.lastActivityUs = monotonicUs();
             try {
                 reader.push(chunk);
             } catch (err) {
+                reject(400, err.message);
                 failSession(session, err.message);
-                reject(400, session.error);
             }
-        });
+        }
 
-        req.on('end', () => {
+        function onEnd() {
+            release();
             if (responded) return;
             if (cursor && (!frames || frames < skip)) {
                 reject(409, 'Batch replay is incomplete.');
@@ -1178,14 +1204,10 @@ function createStudioIngest(options = {}) {
                 frames,
                 needKeyframe: Boolean(session.needKeyframe)
             });
-        });
+        }
 
-        req.on('aborted', () => {
-            responded = true;
-        });
-        req.on('error', () => {
-            responded = true;
-        });
+        req.once('end', onEnd);
+        req.on('data', onData);
     }
 
     async function createSession(input) {
