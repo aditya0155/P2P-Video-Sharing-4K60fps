@@ -556,7 +556,10 @@ function createFrameReader(onFrame) {
                 offset += count;
                 filled += count;
                 if (filled < length) return;
-                const keepReading = onFrame(header[0], payload, Number(header.readBigUInt64BE(5)));
+                const timestamp = Number(header.readBigUInt64BE(5));
+                if (!Number.isSafeInteger(timestamp)) throw new RangeError(
+                    "Protocol error: frame timestamp exceeds the safe integer range.");
+                const keepReading = onFrame(header[0], payload, timestamp);
                 used = filled = 0;
                 payload = null;
                 if (keepReading === false) return;
