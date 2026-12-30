@@ -75,16 +75,30 @@ async function replay(fps, latency, link) {
     if (link) pub.encoderConfig = {bitrate};
     pub._maybePollStatus = () => {};
     pub._fail = assert.fail;
-    pub._frameForEncode = timestamp => ({timestamp, close() {}});
+    let openFrames = 0, peakHeld = 0, peakTotal = 0;
+    pub._frameForEncode = timestamp => {
+        openFrames++;
+        let closed = false;
+        return {timestamp, picture:pub.captureFrames, captured:pub.captureAt,
+            codedWidth:link?.uhd ? 3840 : 1920, codedHeight:link?.uhd ? 2160 : 1080,
+            close() {
+                assert.equal(closed, false);
+                closed = true;
+                openFrames--;
+            }};
+    };
     pub.encoder = {state:'configured', encodeQueueSize:0,
-        configure(config) { changes.push([now - pub.startedAt, config.bitrate]); },
+        configure(config) {
+            assert.equal(pending.length, 0);
+            changes.push([now - pub.startedAt, config.bitrate, pub.uploadSkipped]);
+        },
         encode(frame, options) {
-            pictures.add(pub.captureFrames);
+            pictures.add(frame.picture);
             submitted.push(frame.timestamp);
-            wait.push(now - pub.captureAt);
+            wait.push(now - frame.captured);
             // Driver accepts immediately, then dispatches completed pictures
             // in order on an 8 ms callback cadence.
-            pending.push({at:Math.ceil((now + latency) / 8) * 8, captured:pub.captureAt,
+            pending.push({at:Math.ceil((now + latency) / 8) * 8, captured:frame.captured,
                 timestamp:frame.timestamp, type:options.keyFrame ? 'key' : 'delta',
                 byteLength:Math.round(pub.bitrate / 8 / fps), copyTo() {}});
             peakPending = Math.max(peakPending, pub.pendingTimestamps.length);
@@ -112,6 +126,8 @@ async function replay(fps, latency, link) {
             if (t % 10 === 0) pub._onPcm({format:'s16le', timestamp:t * 1000, buffer:new ArrayBuffer(1920)});
             if (t % interval === 0) pub._heartbeatTick();
         } else pub._releaseBatchWaiters();
+        peakHeld = Math.max(peakHeld, openFrames);
+        peakTotal = Math.max(peakTotal, openFrames + pending.length);
         peakBytes = Math.max(peakBytes, pub.queue.bytes);
         await new Promise(resolve => setImmediate(resolve));
     }
@@ -126,8 +142,11 @@ async function replay(fps, latency, link) {
         captured:pub.captureFrames, submitted:submitted.length,
         encoded:pub.videoChunks, parsed:parsed.length, encoderSkipped:pub.encoderSkipped,
         uploadSkipped:pub.uploadSkipped, scheduleSkipped:pub.scheduleSkipped, unchanged:pub.unchangedSlots,
-        coldSkipped, audio:audio.length, peakPending, peakBytes, posts,
+        peakHeld, peakTotal, coldSkipped, audio:audio.length, peakPending, peakBytes, posts,
         submitP95:p95(wait), outputP95:p95(output), relayP95:p95(delivery)});
+    assert.equal(openFrames, 0);
+    assert.ok(peakHeld <= 10);
+    assert.ok(peakTotal <= 22);
     assert.equal(pub.captureFrames, seconds * fps);
     assert.deepEqual(parsed, submitted);
     assert.equal(pub.videoChunks, submitted.length);
@@ -149,8 +168,9 @@ async function replay(fps, latency, link) {
             assert.ok(peakResidual > 0);
             assert.ok(changes.length > 0 && changes[0][1] < link.mbps * 1e6);
             assert.ok(changes[0][0] < 1800);
-            assert.ok(peakBytes < 1024 * 1024);
-            assert.ok(p95(delivery) < 900);
+            // A slower first output shifts the initial upload sample by a POST.
+            assert.ok(peakBytes < (latency > 24 ? 1.5 : 1) * 1024 * 1024);
+            assert.ok(p95(delivery) < (latency > 24 ? 1000 : 900));
             if (link.recoverAt) {
                 for (let i = 1; i < changes.length; ++i) {
                     assert.ok(changes[i][0] > link.recoverAt);
@@ -158,7 +178,17 @@ async function replay(fps, latency, link) {
                     assert.ok(changes[i][1] > changes[i-1][1]);
                 }
                 assert.equal(pub.bitrate, bitrate);
-                assert.ok(pub.uploadSkipped <= 48);
+                assert.ok(peakHeld > 0);
+                assert.ok(changes.at(-1)[0] <= link.recoverAt + 30000);
+                if (link.uhd) {
+                    // UHD can exhaust the pixel budget before a drain completes.
+                    assert.equal(peakHeld, 3);
+                    assert.ok(pub.encoderSkipped > changes[0][2] && pub.encoderSkipped <= 25);
+                } else {
+                    // The initial downshift still sheds work. No extra pictures
+                    // should be lost or duplicated while restoring quality.
+                    assert.equal(pub.encoderSkipped, changes[0][2]);
+                }
             } else {
                 assert.equal(changes.length, 1);
                 assert.ok(pub.bitrate >= 4000000);
@@ -190,9 +220,58 @@ for (const mbps of [60, 24, 10]) {
     test('remote Studio at ' + mbps + ' Mbps', () => replay(240, 24, {mbps, ack:[135, 150, 115, 140, 120]}));
 }
 
-test('remote Studio recovers after bandwidth returns', () => replay(240, 24, {
-    mbps:10, recoverAt:6000, recoverMbps:60, seconds:40, ack:[135, 150, 115, 140, 120]
+for (const delay of [8, 24, 32]) {
+    test('remote Studio recovers with ' + delay + ' ms codec latency', () => replay(240, delay, {
+        // Allow the slower pipeline to establish a stable low-rate window.
+        mbps:10, recoverAt:delay === 32 ? 12000 : 6000, recoverMbps:60,
+        seconds:delay === 32 ? 48 : 40, ack:[135, 150, 115, 140, 120]
+    }));
+}
+
+test('remote Studio recovery respects the UHD pixel budget', () => replay(240, 24, {
+    mbps:10, recoverAt:6000, recoverMbps:60, seconds:40, uhd:true, ack:[135, 150, 115, 140, 120]
 }));
 
 test('low RTT alone does not trigger repeated bitrate probes on a constrained link', () =>
     replay(240, 24, {mbps:10, seconds:18, ack:[10, 20, 15, 12, 23]}));
+
+test('a blocked upward retarget bounds UHD surfaces and accounts for every discarded picture', async () => {
+    for (const interrupt of ['expiry', 'stop', 'pressure']) {
+        let now = 1000, created = 0, closed = 0, submissions = 0;
+        const window = {};
+        vm.runInNewContext(fs.readFileSync(__dirname + '/studio_ingest_client.js', 'utf8'),
+            {window, performance:{now:() => now}, console, setTimeout, clearTimeout, clearInterval});
+        const pub = window.StudioIngest.createPublisher({fps:240, bitrate:4000000});
+        pub.running = pub.encoderWarm = true;
+        pub.startedAt = pub.waitingSince = now;
+        pub.encoder = {state:'configured', encodeQueueSize:0,
+            encode() { submissions++; }, configure() { submissions++; }, close() {}};
+        pub.captureReader = {async cancel() {}};
+        pub.latestCapture = {close() {}};
+        pub.pendingTimestamps.push(1);
+        pub.pendingRate = {target:5000000, probe:true, until:now + 50};
+        pub._frameForEncode = timestamp => {
+            created++;
+            return {timestamp, codedWidth:3840, codedHeight:2160, close() { closed++; }};
+        };
+        for (let i = 0; i < 8; i++) {
+            now = 1000 + Math.ceil(i * 1000 / 240);
+            pub.captureFrames++;
+            pub.captureAt = now;
+            pub._tick();
+        }
+        assert.equal(created - closed, 3);
+        assert.equal(pub.uploadSkipped, 5);
+        if (interrupt === 'stop') await pub.stop();
+        else {
+            if (interrupt === 'expiry') pub.encoder.encodeQueueSize = 10;
+            if (interrupt === 'pressure') pub.queue.push({data:new Uint8Array(3 * 1024 * 1024)});
+            now += interrupt === 'expiry' ? 30 : 5;
+            pub._tick();
+        }
+        assert.equal(submissions, 0);
+        assert.equal(closed, created);
+        assert.equal(pub.ratePixels, 0);
+        assert.equal(pub.uploadSkipped, interrupt === 'pressure' ? 9 : 8);
+    }
+});

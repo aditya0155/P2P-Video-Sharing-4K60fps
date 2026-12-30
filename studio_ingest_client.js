@@ -76,6 +76,10 @@
     // window. A deeper queue (14 or 20) was measured to add latency and more
     // skips, not throughput, because it only delays the overflow.
     const ENCODER_QUEUE_LIMIT = 10;
+    const RATE_DRAIN_MS = 50;
+    // Bound retained capture surfaces independently of encoder submission.
+    // At UHD this permits three frames, even if the driver is still busy.
+    const RATE_FRAME_PIXELS = 3 * 3840 * 2160;
     // encodeQueueSize omits pictures already consumed by the codec. Some
     // implementations keep 16 of those even in realtime mode. This limit is
     // for learning that depth, not the normal input queue.
@@ -652,6 +656,8 @@
             this.overloaded = false;
             this.directFrames = 0;
             this.pendingTimestamps = [];
+            this.rateFrames = [];
+            this.ratePixels = 0;
             this.codecDepth = 0;
             this.expectBufferedCodec = /Firefox\//i.test(global.navigator?.userAgent || '');
             this.lastOutputAt = 0;
@@ -858,7 +864,16 @@
             }
         }
 
+        _discardRateFrames() {
+            this.encoderSkipped += this.rateFrames.length;
+            this.uploadSkipped += this.rateFrames.length;
+            for (const item of this.rateFrames) item.frame.close();
+            this.rateFrames.length = 0;
+            this.ratePixels = 0;
+        }
+
         _releaseCapture() {
+            this._discardRateFrames();
             const reader = this.captureReader;
             this.captureReader = null;
             this.latestCapture?.close();
@@ -983,6 +998,7 @@
                 this._fail(`H.264 could not resume at ${this.width}×${this.height} ${this.fps} fps (${reason}). Try 720p at 30 fps or close other apps encoding video.`);
                 return;
             }
+            this._discardRateFrames();
             this.encoderRestarts++;
             this.recoveryStep++;
             this.recoveryHealthySince = null;
@@ -1140,6 +1156,11 @@
                 if (this.drainPending) return;
             }
             this.lastVideoSlot = latestSlot;
+            const highRateCapture = this.fps > 60 && this.captureReader && this.latestCapture
+                && !this.canvasOnly && now - this.captureAt < 250;
+            if (this.rateFrames.length && (!highRateCapture || this.overloaded
+                    || now - this.rateFrames[0].at > RATE_DRAIN_MS)) this._discardRateFrames();
+            let holding = false;
             if (this.pendingRate) {
                 const {target, until} = this.pendingRate;
                 // Submission queue depth excludes work inside hardware.
@@ -1148,7 +1169,9 @@
                 if (now > until) {
                     this.pendingRate = null;
                 } else if (this.pendingTimestamps.length || encoder.encodeQueueSize) {
-                    if (target < this.bitrate || this.pendingRate.probe) {
+                    if (this.pendingRate.probe && highRateCapture && !this.overloaded) {
+                        holding = true;
+                    } else if (target < this.bitrate || this.pendingRate.probe) {
                         // Buffered codecs cannot empty their lookahead just
                         // by withholding input. Release outstanding output
                         // once, then retarget on the next empty tick.
@@ -1174,9 +1197,8 @@
             const pendingLimit = probing ? PIPELINE_PROBE_LIMIT : !this.encoderWarm ? priming
                 : Math.max(this.codecDepth + (this.overloaded ? 2 : 5),
                     this.overloaded ? Math.max(2, priming) : ENCODER_QUEUE_LIMIT + 2);
-            const highRateCapture = this.fps > 60 && this.captureReader && this.latestCapture
-                && !this.canvasOnly && now - this.captureAt < 250;
-            if (this.pendingTimestamps.length >= pendingLimit) {
+            const buffering = holding || this.rateFrames.length > 0;
+            if (!buffering && this.pendingTimestamps.length >= pendingLimit) {
                 if (this.encoderWarm && !this.overloaded && highRateCapture) {
                     this.encoderSkipped += elapsedSlots - 1;
                     this.deferredSlot = 'encoder';
@@ -1189,6 +1211,7 @@
             // Shed work BEFORE encoding. Skipping an input preserves the
             // reference chain, dropping an encoded delta does not.
             if (this.queue.bytes > this._videoQueueLimit()) {
+                this._discardRateFrames();
                 this.encoderSkipped += elapsedSlots;
                 this.uploadSkipped += elapsedSlots;
                 return;
@@ -1198,7 +1221,8 @@
             // playback counters can freeze at zero on a covered preview even
             // while VideoFrame(video) continues returning fresh pixels.
             if (highRateCapture) {
-                if (this.captureFrames === this.lastHighRateFrame && !this.forceKeyframe
+                if (this.captureFrames === this.lastHighRateFrame
+                        && (!this.forceKeyframe || this.rateFrames.length)
                         && now - this.lastHighRateAt < 15) {
                     this.unchangedSlots += elapsedSlots - 1;
                     this.deferredSlot = 'capture';
@@ -1218,8 +1242,8 @@
             // gaps in the media timeline instead of shifting every later frame.
             for (let slot = latestSlot - dueFrames + 1; slot <= latestSlot; slot++) {
                 if (!this.running) return;
-                if (this.pendingTimestamps.length >= pendingLimit
-                        || encoder.encodeQueueSize >= (this.overloaded ? 2 : ENCODER_QUEUE_LIMIT)) {
+                if (!buffering && (this.pendingTimestamps.length >= pendingLimit
+                        || encoder.encodeQueueSize >= (this.overloaded ? 2 : ENCODER_QUEUE_LIMIT))) {
                     this.encoderSkipped += latestSlot - slot + 1;
                     break;
                 }
@@ -1243,30 +1267,64 @@
                     continue;
                 }
                 this.captureMissingSince = null;
-                const keyFrame = this.forceKeyframe
-                    || this.frameIndex === 0
-                    || (now - this.lastKeyAt) >= KEYFRAME_INTERVAL_MS;
-                if (keyFrame) {
-                    this.forceKeyframe = false;
-                    this.lastKeyAt = now;
-                }
-                try {
-                    if (!this.pendingTimestamps.length) this.lastOutputAt = now;
-                    if (this.audioEnabled && this.audioOriginUs === null) {
-                        this.lastPcmAt = now;
-                        this.audioOriginUs = Math.round(this.audioContext.currentTime * 1e6);
+                if (buffering) {
+                    // Submit older captures first. The current picture only
+                    // counts against the retention budget if it must wait.
+                    const pixels = (frame.codedWidth || this.width) * (frame.codedHeight || this.height);
+                    this.rateFrames.push({frame, timestamp, pixels, at:now});
+                    this.ratePixels += pixels;
+                    if (!holding) this._resumeRateFrames(encoder, pendingLimit, now);
+                    if (this.rateFrames.length > ENCODER_QUEUE_LIMIT || this.ratePixels > RATE_FRAME_PIXELS) {
+                        const dropped = this.rateFrames.pop();
+                        this.ratePixels -= dropped.pixels;
+                        dropped.frame.close();
+                        this.encoderSkipped++;
+                        this.uploadSkipped++;
                     }
-                    if (this.waitingSince === null) this.waitingSince = now;
-                    this.pendingTimestamps.push(timestamp);
-                    encoder.encode(frame, { keyFrame });
-                } catch (err) {
-                    this._onEncoderError(err);
                     return;
-                } finally {
-                    frame.close();
                 }
-                this.frameIndex += 1;
+                if (!this._submitVideo(encoder, frame, timestamp, now)) return;
             }
+        }
+
+        _resumeRateFrames(encoder, pendingLimit, now) {
+            // Catch up one extra picture per tick, leaving headroom for
+            // the next capture and respecting both encoder queue limits.
+            for (let n = 0; n < 2 && this.rateFrames.length; n++) {
+                const limit = n === 0 ? pendingLimit : pendingLimit - 2;
+                if (!this.running || encoder !== this.encoder || encoder.encodeQueueSize >= ENCODER_QUEUE_LIMIT
+                        || this.pendingTimestamps.length >= limit) return;
+                const item = this.rateFrames.shift();
+                this.ratePixels -= item.pixels;
+                if (!this._submitVideo(encoder, item.frame, item.timestamp, now)) return;
+            }
+        }
+
+        _submitVideo(encoder, frame, timestamp, now) {
+            const keyFrame = this.forceKeyframe
+                || this.frameIndex === 0
+                || (now - this.lastKeyAt) >= KEYFRAME_INTERVAL_MS;
+            if (keyFrame) {
+                this.forceKeyframe = false;
+                this.lastKeyAt = now;
+            }
+            try {
+                if (!this.pendingTimestamps.length) this.lastOutputAt = now;
+                if (this.audioEnabled && this.audioOriginUs === null) {
+                    this.lastPcmAt = now;
+                    this.audioOriginUs = Math.round(this.audioContext.currentTime * 1e6);
+                }
+                if (this.waitingSince === null) this.waitingSince = now;
+                this.pendingTimestamps.push(timestamp);
+                encoder.encode(frame, { keyFrame });
+            } catch (err) {
+                this._onEncoderError(err);
+                return false;
+            } finally {
+                frame.close();
+            }
+            this.frameIndex += 1;
+            return true;
         }
 
         _markRelayLive() {
@@ -1509,7 +1567,7 @@
                 // A timed-out probe also consumes the cooldown. Repeated
                 // drains must not stall a sender with delayed callbacks.
                 if (probe) this.lastRaiseAt = now;
-                const waitMs = probe ? 50 : lowering ? drainMs : 500;
+                const waitMs = probe ? RATE_DRAIN_MS : lowering ? drainMs : 500;
                 this.pendingRate = {target: next, probe, until: now + waitMs};
                 return;
             }
@@ -1912,6 +1970,7 @@
             if (this.stopping) return;
             this.stopping = true;
             this.running = false;
+            this._discardRateFrames();
             clearInterval(this.timer);
             this.timer = null;
             clearInterval(this.statusTimer);
@@ -2142,6 +2201,7 @@
             if (this.stopping && !this.running) return;
             this.stopping = true;
             this.running = false;
+            this._discardRateFrames();
             clearInterval(this.timer);
             clearInterval(this.statusTimer);
             this.timer = null;
