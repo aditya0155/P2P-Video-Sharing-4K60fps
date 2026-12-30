@@ -750,6 +750,16 @@ function createStudioIngest(options = {}) {
         if (activeId === session.id) activeId = null;
     }
 
+    // FFmpeg can exit without a preceding stop. Neither path should retain
+    // the parser or queued media while a failed session awaits a status poll.
+    function releaseIngest(session) {
+        if (session.cancelUpload) session.cancelUpload();
+        session.videoQueue.length = 0;
+        session.videoQueueBytes = 0;
+        session.pendingAudio.length = 0;
+        session.pendingAudioBytes = 0;
+    }
+
     // The single teardown path, reachable from the ffmpeg 'exit' event, from
     // the post-stop kill timer, and (critically) from sessions that never got
     // an ffmpeg at all — a pipe-name collision or a missing binary fails before
@@ -758,6 +768,8 @@ function createStudioIngest(options = {}) {
     function finalizeSession(session) {
         if (session.finalized) return;
         session.finalized = true;
+        session.stopping = true;
+        releaseIngest(session);
         clearTimers(session);
         closePipeServer(session.videoServer);
         closePipeServer(session.audioServer);
@@ -788,6 +800,7 @@ function createStudioIngest(options = {}) {
         if (session.stopping) return;
         session.stopping = true;
         session.stopReason = reason;
+        releaseIngest(session);
         if (session.state !== 'failed') session.state = 'stopping';
         clearTimers(session);
 
@@ -850,6 +863,16 @@ function createStudioIngest(options = {}) {
             const dropped = session.pendingAudio.shift();
             session.pendingAudioBytes -= dropped.length;
             session.droppedAudio++;
+        }
+        // The parser can return a view into a whole mixed audio/video POST.
+        // Only detach PCM that survived both immediate writes and eviction.
+        // A dedicated allocation keeps retained bytes within the queue budget.
+        const tail = session.pendingAudio.length - 1;
+        if (tail >= 0 && session.pendingAudio[tail] === payload
+                && payload.buffer.byteLength > payload.length) {
+            const pcm = Buffer.allocUnsafeSlow(payload.length);
+            payload.copy(pcm);
+            session.pendingAudio[tail] = pcm;
         }
     }
 
@@ -1032,7 +1055,6 @@ function createStudioIngest(options = {}) {
     function dispatchFrame(session, type, payload, ptsUs) {
         session.lastActivityUs = monotonicUs();
         if (type === VIDEO) {
-            if (!payload.length) return;
             // A session is live only when a valid frame actually reached the
             // relay. The request headers alone are not evidence: on a remote
             // uplink the body can still be in flight for seconds, and claiming
@@ -1042,8 +1064,6 @@ function createStudioIngest(options = {}) {
             return;
         }
         if (type === AUDIO) {
-            // s16le stereo: one sample frame is 4 bytes.
-            if (!payload.length || payload.length % 4 !== 0) return;
             if (session.state === 'starting') markLive(session);
             writeAudio(session, payload);
         }
@@ -1079,6 +1099,8 @@ function createStudioIngest(options = {}) {
         }, 5000);
         if (session.stallTimer.unref) session.stallTimer.unref();
     }
+
+    function ignoreUploadError() {}
 
     // One finite POST containing whole framed messages. Chromium refuses a
     // ReadableStream request body over HTTP/1.1, so the browser sends a batch
@@ -1117,10 +1139,19 @@ function createStudioIngest(options = {}) {
         const duplicate = cursor && batchId === cursor.next - 1;
         const skip = cursor ? (duplicate ? cursor.previous : cursor.committed) : 0;
         session.uploading = req;
-        const release = () => {
-            if (session.uploading === req) session.uploading = null;
-        };
-        req.once('end', release);
+        session.cancelUpload = () => reject(409, session.error || 'Studio session stopped.');
+        function release() {
+            req.removeListener('data', onData);
+            req.removeListener('end', onEnd);
+            req.removeListener('aborted', release);
+            req.removeListener('error', release);
+            if (session.uploading === req) {
+                session.uploading = null;
+                session.cancelUpload = null;
+            }
+        }
+        // IncomingMessage can emit error after aborted, even after release.
+        req.once('error', ignoreUploadError);
         req.once('aborted', release);
         req.once('error', release);
         let responded = false;
@@ -1129,6 +1160,7 @@ function createStudioIngest(options = {}) {
         function reject(status, message) {
             if (responded) return;
             responded = true;
+            release();
             writeJson(res, status, { error: message || session.error || 'The relay rejected this batch.' });
             // Keep draining. The client is waiting for this response, and
             // cutting the socket mid-upload only produces a vaguer error.
@@ -1136,6 +1168,16 @@ function createStudioIngest(options = {}) {
         }
 
         const reader = createFrameReader((type, payload, ptsUs) => {
+            // Validate known media before advancing the retry cursor. A bad
+            // suffix must not acknowledge dropped samples or replay the prefix.
+            if (type === VIDEO && payload.length === 0) {
+                reject(400, 'Protocol error: empty video frame.');
+                return false;
+            }
+            if (type === AUDIO && (!payload.length || payload.length % 4 !== 0)) {
+                reject(400, 'Protocol error: expected whole stereo s16le PCM samples.');
+                return false;
+            }
             frames += 1;
             if (frames <= skip) return true;
             if (duplicate) {
@@ -1150,7 +1192,7 @@ function createStudioIngest(options = {}) {
             }
             return true;
         });
-        req.on('data', (chunk) => {
+        function onData(chunk) {
             if (responded) return;
             if (session.stopping) {
                 reject(409, session.error || 'Session stopped.');
@@ -1160,12 +1202,13 @@ function createStudioIngest(options = {}) {
             try {
                 reader.push(chunk);
             } catch (err) {
+                reject(400, err.message);
                 failSession(session, err.message);
-                reject(400, session.error);
             }
-        });
+        }
 
-        req.on('end', () => {
+        function onEnd() {
+            release();
             if (responded) return;
             if (session.stopping) {
                 reject(409, session.error || 'Session stopped.');
@@ -1199,14 +1242,10 @@ function createStudioIngest(options = {}) {
                 frames,
                 needKeyframe: Boolean(session.needKeyframe)
             });
-        });
+        }
 
-        req.on('aborted', () => {
-            responded = true;
-        });
-        req.on('error', () => {
-            responded = true;
-        });
+        req.once('end', onEnd);
+        req.on('data', onData);
     }
 
     async function createSession(input) {

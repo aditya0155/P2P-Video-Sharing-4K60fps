@@ -322,6 +322,22 @@ function proxyToMediaMTX(req, res, requestUrl) {
         headers[name] = value;
     }
     headers.host = `${MEDIAMTX_HOST}:${targetPort}`;
+    // A 201 may have created a reader before the viewer gets a complete
+    // answer. Keep the resource local to this POST, never to the stream.
+    let pendingReader = null;
+    function releasePendingReader() {
+        if (!pendingReader || res.writableFinished) return;
+        const path = pendingReader;
+        pendingReader = null;
+        // Best effort. Do not forward browser headers or follow redirects.
+        const cleanup = http.request({
+            host: MEDIAMTX_HOST, port: targetPort, path, method: 'DELETE',
+            agent: MEDIAMTX_AGENT, signal: AbortSignal.timeout(3000)
+        }, response => response.resume());
+        cleanup.on('error', () => {}); // MediaMTX may have already gone away.
+        cleanup.end();
+    }
+
     const proxyReq = http.request({
         host: MEDIAMTX_HOST,
         port: targetPort,
@@ -342,8 +358,15 @@ function proxyToMediaMTX(req, res, requestUrl) {
         if (responseHeaders.location) {
             try {
                 const upstreamOrigin = `http://${MEDIAMTX_HOST}:${targetPort}`;
+                const createdReader = req.method === 'POST' && proxyRes.statusCode === 201
+                    && /^\/live(?:-av1|-h264)?\/whep$/.test(targetPath);
                 const location = new URL(responseHeaders.location, upstreamOrigin + targetPath);
                 if (location.origin === upstreamOrigin) {
+                    if (createdReader && !location.username && !location.password
+                            && location.pathname.startsWith(targetPath + '/')
+                            && /^[a-zA-Z0-9_-]+$/.test(location.pathname.slice(targetPath.length + 1))) {
+                        pendingReader = location.pathname + location.search;
+                    }
                     responseHeaders.location = `/stream-api${location.pathname}${location.search}${location.hash}`;
                 }
             } catch (error) {
@@ -351,6 +374,12 @@ function proxyToMediaMTX(req, res, requestUrl) {
             }
         }
 
+        // A response callback can race the downstream close event.
+        if (res.destroyed || res.writableEnded) {
+            releasePendingReader();
+            proxyRes.destroy();
+            return;
+        }
         res.writeHead(proxyRes.statusCode, setCorsHeaders(responseHeaders));
         // A response that dies AFTER its headers is reported on proxyRes, never
         // on proxyReq -- so the error handler below cannot see it, and pipe()
@@ -417,6 +446,7 @@ function proxyToMediaMTX(req, res, requestUrl) {
     // On a normal completed response writableFinished is true and nothing is
     // destroyed, so pooled sockets are never touched.
     res.on('close', () => {
+        releasePendingReader();
         if (!res.writableFinished && !proxyReq.destroyed) {
             proxyReq.destroy();
         }

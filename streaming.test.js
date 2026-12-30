@@ -706,3 +706,238 @@ test('frame reader preserves the last exact timestamp and rejects unsafe values 
     assert.throws(() => reader.push(invalid.subarray(8)), /timestamp/);
     assert.deepEqual(seen, [Number.MAX_SAFE_INTEGER]);
 });
+
+function queuedStudioSession(manager) {
+    const session = {
+        id:'abc', state:'live', token:'test', config:{audio:true}, videoClock:{},
+        videoQueue:[{payload:Buffer.alloc(100)}], videoQueueBytes:100,
+        pendingAudio:[Buffer.alloc(12)], pendingAudioBytes:12,
+        batchCursor:{next:0, committed:0, previous:0}
+    };
+    manager._sessions.set(session.id, session);
+    return session;
+}
+
+function assertStudioReleased(session) {
+    assert.equal(Boolean(session.uploading), false);
+    assert.equal(session.videoQueue.length, 0);
+    assert.equal(session.videoQueueBytes, 0);
+    assert.equal(session.pendingAudio.length, 0);
+    assert.equal(session.pendingAudioBytes, 0);
+    assert.equal(session.batchCursor.next, 0);
+}
+
+test('Studio DELETE answers an unfinished POST without waiting for the rest of its body', {timeout:5000}, async t => {
+    const http = require('node:http');
+    const {once} = require('node:events');
+    const manager = relay.createStudioIngest();
+    const session = queuedStudioSession(manager);
+    let started;
+    const received = new Promise(resolve => { started = resolve; });
+    const server = http.createServer((req, res) => {
+        manager.handle(req, res, new URL(req.url, 'http://localhost'));
+        if (req.method === 'POST') req.once('data', started);
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const root = 'http://127.0.0.1:' + server.address().port + '/stream-api/studio/';
+    const post = http.request(root + 'ingest/abc?token=test&batch=0', {method:'POST'});
+    t.after(() => {
+        post.once('error', () => {});
+        post.destroy();
+        server.closeAllConnections();
+        server.close();
+    });
+    const reply = once(post, 'response', {signal:AbortSignal.timeout(2000)});
+    post.write(packet(1, Buffer.alloc(256)).subarray(0, 20));
+    await received;
+    const stop = await fetch(root + 'session/abc?token=test', {method:'DELETE'});
+    assert.equal(stop.status, 200);
+    assert.equal((await stop.json()).summary.queuedVideoBytes, 100);
+    const [res] = await reply;
+    assert.equal(res.statusCode, 409);
+    res.resume();
+    assertStudioReleased(session);
+});
+
+test('invalid upload preserves its 400 response and releases queued media on failure', () => {
+    const manager = relay.createStudioIngest({log() {}});
+    const session = queuedStudioSession(manager);
+    const req = Object.assign(new (require('node:events').EventEmitter)(), {method:'POST', resume() {}});
+    const replies = [];
+    const res = {writeHead(code) {replies.push(code);}, end() {}};
+    manager.handle(req, res, new URL('http://localhost/stream-api/studio/ingest/abc?token=test&batch=0'));
+    req.emit('data', packet(1, Buffer.of(1), 9007199254740993n));
+    assertStudioReleased(session);
+    assert.equal(req.listenerCount('data'), 0);
+    req.emit('end');
+    assert.deepEqual(replies, [400]);
+    assert.match(session.error, /timestamp/);
+});
+
+test('direct FFmpeg exit drops media while retaining failure details for the status poll', () => {
+    const source = fs.readFileSync(__dirname + '/studio_ingest.js', 'utf8');
+    const body = source.slice(source.indexOf('    function clearTimers('),
+        source.indexOf('    function killFfmpeg('));
+    const manager = relay.createStudioIngest();
+    const session = queuedStudioSession(manager);
+    const env = {sessions:manager._sessions, activeId:'abc', FAILED_SESSION_TTL_MS:30000,
+        setTimeout, clearTimeout, clearInterval};
+    vm.runInNewContext(body, env);
+    const req = Object.assign(new (require('node:events').EventEmitter)(), {method:'POST', resume() {}});
+    const replies = [];
+    const res = {writeHead(code) {replies.push(code);}, end() {}};
+    manager.handle(req, res, new URL('http://localhost/stream-api/studio/ingest/abc?token=test&batch=0'));
+    req.emit('data', packet(1, Buffer.alloc(32)).subarray(0, 16));
+    session.state = 'failed';
+    session.error = 'ffmpeg exited (1)';
+    env.finalizeSession(session);
+    env.finalizeSession(session);
+    req.emit('aborted');
+    req.emit('error', new Error('late socket error'));
+    assert.deepEqual(replies, [409]);
+    assertStudioReleased(session);
+    assert.equal(manager.getSession('abc').error, 'ffmpeg exited (1)');
+    env.reap(session);
+    assert.equal(manager.getSession('abc'), null);
+});
+
+function submitStudioBatch(manager, batch, data) {
+    const req = Object.assign(new (require('node:events').EventEmitter)(), {method:'POST', resume() {}});
+    const replies = [];
+    const res = {writeHead(status) {replies.push(status);}, end(body) {req.reply = JSON.parse(body);}};
+    const suffix = batch == null ? '' : '&batch=' + batch;
+    manager.handle(req, res, new URL('http://localhost/stream-api/studio/ingest/abc?token=test' + suffix));
+    req.emit('data', data.subarray(0, 7));
+    req.emit('data', data.subarray(7));
+    req.emit('end');
+    assert.equal(replies.length, 1);
+    return {status:replies[0], body:req.reply};
+}
+
+test('malformed Studio media cannot be acknowledged or consume a sequence number', () => {
+    for (const [type, length] of [[1,0], [2,0], [2,2], [2,7]]) {
+        for (const sequenced of [true, false]) {
+            const manager = relay.createStudioIngest();
+            const session = queuedStudioSession(manager);
+            if (!sequenced) session.batchCursor = null;
+            const result = submitStudioBatch(manager, sequenced ? 0 : null, packet(type, Buffer.alloc(length)));
+            assert.equal(result.status, 400);
+            assert.match(result.body.error, type === 1 ? /video/i : /PCM/i);
+            if (sequenced) assert.deepEqual(session.batchCursor, {next:0, committed:0, previous:0});
+            assert.equal(session.state, 'live');
+            assert.equal(session.uploading, null);
+        }
+    }
+});
+
+test('correcting a malformed PCM suffix preserves exactly-once delivery of the valid prefix', () => {
+    const manager = relay.createStudioIngest();
+    const session = queuedStudioSession(manager);
+    session.audioFrames = session.audioBytes = 0;
+    session.pendingAudio = [];
+    session.pendingAudioBytes = 0;
+    const first = packet(2, Buffer.alloc(4, 1));
+    const last = packet(2, Buffer.alloc(4, 3));
+    const send = size => submitStudioBatch(manager, 0, Buffer.concat([first, packet(2, Buffer.alloc(size, 2)), last]));
+    assert.equal(send(6).status, 400);
+    assert.deepEqual(session.batchCursor, {next:0, committed:1, previous:0});
+    assert.equal(session.audioFrames, 1);
+    assert.equal(send(4).status, 200);
+    assert.equal(send(4).body.frames, 3);
+    assert.equal(session.audioFrames, 3);
+    assert.deepEqual(session.pendingAudio.map(data => data[0]), [1,2,3]);
+    assert.deepEqual(session.batchCursor, {next:1, committed:0, previous:3});
+});
+
+test('blocked PCM does not retain entire mixed uploads after video drains', () => {
+    const {EventEmitter} = require('node:events');
+    let now = 0;
+    const timers = [];
+    const context = {module:{}, require, Buffer, console, __dirname,
+        process:{env:{}, hrtime:{bigint:() => BigInt(now)*1000n}},
+        setTimeout(fn, ms) { timers.push({fn, at:now + ms*1000}); return {}; }};
+    vm.runInNewContext(fs.readFileSync(__dirname + '/studio_ingest.js','utf8'), context);
+    const manager = context.module.exports.createStudioIngest({log() {}});
+    const video = new EventEmitter(), audio = new EventEmitter();
+    const pts = [], samples = [];
+    video.write = stamp => { pts.push(stamp); return pts.length % 3 !== 0; };
+    audio.write = chunk => { samples.push(chunk.readUInt32BE()); return samples.length !== 1; };
+    const session = Object.assign(queuedStudioSession(manager), {
+        config:{audio:true, fps:60}, videoSocket:video, audioSocket:audio,
+        pendingAudio:[], pendingAudioBytes:0, audioFrames:0, audioBytes:0, droppedAudio:0,
+        videoQueue:[], videoQueueBytes:0, videoFrames:0, videoBytes:0, receivedVideo:0,
+        droppedVideo:0, pipeBackpressure:0, lateDropUs:300000, maxQueueSpanUs:1500000,
+        maxJitterUs:1000000, lastReleaseUs:0, playoutDelayUs:80000, queueFrameLimit:91,
+        queueByteLimit:4194304, muxVideo:(_, stamp) => stamp
+    });
+    function advance(target) {
+        while (timers.length && timers[0].at <= target) {
+            const timer = timers.shift();
+            now = timer.at;
+            timer.fn();
+        }
+        now = target;
+        video.emit('drain');
+    }
+    // 4 seconds at 60 fps, 48 kHz stereo s16le. Each 50 ms upload contains
+    // three 10 KB video frames and five 10 ms PCM blocks in one allocation.
+    for (let i = 0; i < 80; i++) {
+        advance(i * 50000);
+        const frames = [];
+        for (let j = 0; j < 3; j++) {
+            const data = Buffer.alloc(10000);
+            data.set([0,0,1,0x65]);
+            frames.push(packet(1, data, 1 + Math.round((3*i+j)*1e6/60)));
+        }
+        for (let j = 0; j < 5; j++) {
+            const data = Buffer.alloc(1920);
+            data.writeUInt32BE(i*5+j);
+            frames.push(packet(2, data, 1 + (i*5+j)*10000));
+        }
+        assert.equal(submitStudioBatch(manager, i, Buffer.concat(frames)).status, 200);
+    }
+    for (let i = 80; i <= 85; i++) advance(i * 50000);
+    assert.equal(session.videoQueueBytes, 0);
+    assert.equal(session.droppedVideo, 0);
+    assert.deepEqual(pts, Array.from({length:240}, (_,i) => Math.round(i*1e6/60)));
+    assert.equal(session.pendingAudioBytes, 399*1920);
+    const backing = new Set(session.pendingAudio.map(chunk => chunk.buffer));
+    const retained = [...backing].reduce((sum, buffer) => sum + buffer.byteLength, 0);
+    audio.emit('drain');
+    assert.deepEqual(samples, Array.from({length:400}, (_,i) => i));
+    assert.equal(session.pendingAudioBytes, 0);
+    assert.equal(session.droppedAudio, 0);
+    assert.equal(retained, 399*1920);
+});
+
+test('sustained PCM pressure evicts only whole oldest blocks and ignores drain after stop', () => {
+    const {EventEmitter} = require('node:events');
+    const manager = relay.createStudioIngest();
+    const audio = new EventEmitter();
+    const sent = [];
+    audio.write = data => { sent.push(data.readUInt32BE()); return false; };
+    audio.end = () => {};
+    const session = Object.assign(queuedStudioSession(manager), {
+        audioSocket:audio, pendingAudio:[], pendingAudioBytes:0,
+        audioFrames:0, audioBytes:0, droppedAudio:0
+    });
+    // Twelve seconds exceeds the 2 MiB PCM queue at 192,000 bytes/s.
+    for (let i = 0; i < 1200; i++) {
+        const pcm = Buffer.alloc(1920);
+        pcm.writeUInt32BE(i);
+        assert.equal(submitStudioBatch(manager, i, packet(2, pcm, 1+i*10000)).status, 200);
+    }
+    const limit = Math.floor(2*1024*1024/1920);
+    assert.equal(session.pendingAudioBytes, limit*1920);
+    assert.equal(session.droppedAudio, 1199-limit);
+    assert.equal(session.pendingAudio[0].readUInt32BE(), 1200-limit);
+    assert.equal(session.pendingAudio.at(-1).readUInt32BE(), 1199);
+    assert.ok(session.pendingAudio.every(chunk => chunk.buffer.byteLength === 1920));
+    audio.emit('drain');
+    assert.deepEqual(sent, [0,1200-limit]);
+    manager.stopSession('abc');
+    audio.emit('drain');
+    assert.deepEqual(sent, [0,1200-limit]);
+    assert.equal(session.pendingAudioBytes, 0);
+});
