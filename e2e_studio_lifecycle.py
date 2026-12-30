@@ -139,6 +139,35 @@ def main():
         expect(badge).to_have_text('Live')
         stop.click()
         expect(badge).to_have_text('Stopped')
+
+        # A separate sound pick must not change the picture, publish a second
+        # video track or leave a capture alive after Stop.
+        pick.click()
+        add_sound = page.locator('#btn-share-sound')
+        expect(add_sound).to_be_visible()
+        page.evaluate("""() => {
+            window.picture = source;
+            navigator.mediaDevices.getDisplayMedia = async () => {
+                const c = document.createElement('canvas');
+                window.extraVideo = c.captureStream().getVideoTracks()[0];
+                const mixer = new AudioContext().createMediaStreamDestination();
+                window.sharedSound = mixer.stream.getAudioTracks()[0];
+                return new MediaStream([extraVideo, sharedSound]);
+            };
+        }""")
+        add_sound.click()
+        expect(add_sound).to_be_hidden()
+        expect(page.locator('#chk-system-audio')).to_be_checked()
+        assert page.evaluate("""picture.readyState === 'live' && extraVideo.readyState === 'ended'
+            && sharedSound.readyState === 'live'
+            && document.querySelector('#studio-preview').srcObject.getVideoTracks()[0] === picture""")
+        page.locator('label[for="chk-mic"]').click()
+        start.click()
+        expect(stop).to_be_visible()
+        assert page.evaluate('Boolean(pubs[6].opts.audioInput)')
+        stop.click()
+        expect(badge).to_have_text('Stopped')
+        assert page.evaluate("sharedSound.readyState === 'ended'")
         assert not errors, errors
         browser.close()
         print('Studio failure, immediate retry, stale events, stop and capture loss passed')

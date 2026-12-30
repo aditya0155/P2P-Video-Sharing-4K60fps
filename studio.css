@@ -498,6 +498,37 @@ body {
     display: block;
 }
 
+.preview-toggle {
+    position: absolute;
+    top: 12px;
+    right: 12px;
+}
+
+#studio-preview.preview-covered {
+    opacity: 0;
+}
+
+.preview-paused {
+    color: var(--text-muted);
+    padding: 12px;
+    text-align: center;
+    font-size: 14px;
+}
+
+.studio-signal {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 12px 16px;
+    color: #ffdb9e;
+    background: #251d18;
+    border-top: 1px solid #493424;
+    font-size: 13px;
+    line-height: 1.5;
+}
+
 .studio-preview-empty {
     display: flex;
     flex-direction: column;

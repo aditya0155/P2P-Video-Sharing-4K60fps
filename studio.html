@@ -14,7 +14,7 @@
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Orbitron:wght@500;600;700&family=Fira+Code:wght@400;500&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
-    <link rel="stylesheet" href="/streaming/studio.css?v=3.0.13">
+    <link rel="stylesheet" href="/streaming/studio.css?v=3.0.14">
 </head>
 <body>
     <div class="ambient-bg" aria-hidden="true">
@@ -70,6 +70,8 @@
             <section class="studio-panel studio-preview-panel" aria-label="Preview">
                 <div class="studio-preview-stage" id="preview-stage">
                     <video id="studio-preview" autoplay playsinline muted aria-label="Local preview of what is being broadcast"></video>
+                    <button type="button" class="studio-btn studio-btn-secondary preview-toggle" id="btn-preview" hidden>Hide preview</button>
+                    <div class="preview-paused" id="preview-paused" hidden>Local preview hidden. Screen sharing continues.</div>
 
                     <div class="studio-preview-empty" id="preview-empty">
                         <i class="fa-solid fa-desktop"></i>
@@ -105,6 +107,11 @@
                     </div>
                 </div>
 
+                <div id="audio-preflight" class="studio-signal" role="status" hidden>
+                    <span id="audio-preflight-text"></span>
+                    <button type="button" class="studio-btn studio-btn-secondary" id="btn-share-sound">Add PC or tab sound</button>
+                </div>
+                <div id="studio-pressure" class="studio-signal" role="status" hidden></div>
                 <div class="studio-transport">
                     <button class="studio-btn studio-btn-primary" id="btn-start" type="button" disabled>
                         <i class="fa-solid fa-circle-play"></i>
@@ -289,7 +296,7 @@
 
     <!-- The ingest client defines window.StudioIngest, which studio.js uses.
          Classic scripts execute in order, so this must stay before studio.js. -->
-    <script src="/streaming/studio_ingest_client.js?v=3.0.13"></script>
-    <script src="/streaming/studio.js?v=3.0.13"></script>
+    <script src="/streaming/studio_ingest_client.js?v=3.0.14"></script>
+    <script src="/streaming/studio.js?v=3.0.14"></script>
 </body>
 </html>

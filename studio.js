@@ -122,6 +122,12 @@ document.addEventListener('DOMContentLoaded', () => {
     const systemAudioCheckbox = document.getElementById('chk-system-audio');
     const systemAudioLabel = document.getElementById('system-audio-label');
     const audioRecoveryBtn = document.getElementById('btn-audio-recovery');
+    const audioPreflight = document.getElementById('audio-preflight');
+    const audioPreflightText = document.getElementById('audio-preflight-text');
+    const shareSoundBtn = document.getElementById('btn-share-sound');
+    const pressureNote = document.getElementById('studio-pressure');
+    const previewToggle = document.getElementById('btn-preview');
+    const previewPaused = document.getElementById('preview-paused');
     const systemGain = document.getElementById('system-gain');
     const systemGainValue = document.getElementById('system-gain-value');
     const systemGainRow = document.getElementById('system-gain-row');
@@ -161,6 +167,10 @@ document.addEventListener('DOMContentLoaded', () => {
     // --- Mutable state ----------------------------------------------------
 
     let displayStream = null;
+    let soundTrack = null;
+    let pickingSound = false;
+    let pickingSource = false;
+    let previewChoice = null;
     let micStream = null;
     let cancelMicWait = null;
 
@@ -300,7 +310,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function canStartNow() {
-        return !unsupported && canBroadcast === true && !otherPublisherLive
+        return !unsupported && canBroadcast === true && !otherPublisherLive && !pickingSound
             && hasSource() && !isPublishing && !isStarting;
     }
 
@@ -324,6 +334,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // Single place that derives every transport control from state. Callers
     // may override the note for a one-off message (stopped, error, takeover).
     function refreshTransport(note) {
+        updateAudioPreflight();
         if (startBtn) startBtn.disabled = !canStartNow();
         if (stopBtn) stopBtn.hidden = !isPublishing;
         if (pickSourceBtn) {
@@ -499,8 +510,11 @@ document.addEventListener('DOMContentLoaded', () => {
 
         const sources = [];
         if (micStream) sources.push({ kind: 'mic', stream: micStream });
-        if (displayStream && displayStream.getAudioTracks().some((track) => track.readyState === 'live')) {
-            sources.push({ kind: 'display', stream: displayStream });
+        const displayAudio = sharedAudioTrack();
+        if (displayAudio) {
+            // A re-picked stream can contain an ended audio track. Pass only
+            // the chosen live track to Web Audio so it cannot select that one.
+            sources.push({ kind: 'display', stream: new MediaStream([displayAudio]) });
         }
         if (!sources.length) return null;
 
@@ -684,15 +698,9 @@ document.addEventListener('DOMContentLoaded', () => {
             return;
         }
 
-        // Stop a previous capture before opening a new picker: the user is
-        // replacing the source, and two live display tracks would mean two
-        // capture indicators and a doubled encode.
-        if (displayStream) {
-            teardownAudioGraph();
-            teardownCapture();
-            displayStream = null;
-            updateSourceUi();
-        }
+        // Keep the original source if the user cancels an audio re-pick.
+        if (pickingSource || pickingSound || isStarting || isPublishing) return;
+        pickingSource = true;
 
         // `ideal` alone is only a REQUEST: a browser is free to ignore it.
         // `max` is the constraint that actually caps, and unlike min/exact it
@@ -742,6 +750,12 @@ document.addEventListener('DOMContentLoaded', () => {
         } catch (err) {
             reportCaptureError(err);
             return;
+        } finally {
+            pickingSource = false;
+        }
+        if (isStarting || isPublishing || isTearingDown) {
+            stream.getTracks().forEach(track => track.stop());
+            return;
         }
 
         const videoTracks = stream.getVideoTracks();
@@ -751,7 +765,13 @@ document.addEventListener('DOMContentLoaded', () => {
             return;
         }
 
+        if (displayStream) {
+            teardownAudioGraph();
+            teardownCapture();
+        }
         displayStream = stream;
+        previewChoice = null;
+        setPreviewCovered(false);
         const videoTrack = videoTracks[0];
         if ('contentHint' in videoTrack) videoTrack.contentHint = currentContentHint();
 
@@ -759,12 +779,7 @@ document.addEventListener('DOMContentLoaded', () => {
         // The constraints above already turn the DSP off at the source; the
         // hint keeps any later processing on the same page from switching it
         // back on.
-        stream.getAudioTracks().forEach((track) => {
-            if ('contentHint' in track) track.contentHint = 'music';
-            track.addEventListener('ended', () => {
-                if (displayStream === stream) syncAudioAvailability();
-            }, { once: true });
-        });
+        stream.getAudioTracks().forEach(track => monitorSharedAudio(stream, track));
 
         // The user can end the share from the browser's own bar without ever
         // touching this page. `ended` is the only signal for that: calling
@@ -875,13 +890,82 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function updateAudioLabels() {
         if (systemAudioLabel) {
-            systemAudioLabel.textContent = selectedMode === 'browser' ? 'Tab audio' : 'System audio';
+            systemAudioLabel.textContent = soundTrack ? 'Shared sound'
+                : selectedMode === 'browser' ? 'Tab audio' : 'System audio';
+        }
+    }
+
+    function sharedAudioTrack() {
+        if (soundTrack?.readyState === 'live') return soundTrack;
+        return displayStream?.getAudioTracks().find(track => track.readyState === 'live');
+    }
+
+    function monitorSharedAudio(stream, track) {
+        if ('contentHint' in track) track.contentHint = 'music';
+        track.addEventListener('ended', () => {
+            if (displayStream !== stream) return;
+            if (track === soundTrack) soundTrack = null;
+            syncAudioAvailability();
+        }, {once: true});
+    }
+
+    // A window may have no audio option. Let the operator grant a separate
+    // system/tab sound share without changing the picture sent to viewers.
+    async function addSharedSound() {
+        if (pickingSound || pickingSource || isStarting || !hasSource()) return;
+        const original = displayStream;
+        const active = publisher;
+        if (isPublishing && !active?.audioEnabled) return;
+        pickingSound = true;
+        shareSoundBtn.disabled = true;
+        refreshTransport();
+        let extra;
+        try {
+            extra = await navigator.mediaDevices.getDisplayMedia({
+                video: {displaySurface: 'monitor', frameRate: {max: 1}},
+                audio: {echoCancellation: false, noiseSuppression: false, autoGainControl: false},
+                systemAudio: 'include', windowAudio: 'system', audioSelection: 'preferred',
+                monitorTypeSurfaces: 'include', selfBrowserSurface: 'exclude'
+            });
+            if (original !== displayStream || !hasSource() || isTearingDown || active !== publisher) return;
+            const track = extra.getAudioTracks().find(item => item.readyState === 'live');
+            if (!track) {
+                showToast('No sound was shared. Choose Entire Screen and enable Share system audio, or select a tab with Share tab audio on.', 'warning');
+                return;
+            }
+            // A live session with microphone audio already has a mixer and
+            // relay audio input. Attach the new source without restarting it.
+            if (isPublishing) {
+                const source = audioContext.createMediaStreamSource(new MediaStream([track]));
+                const gain = audioContext.createGain();
+                gain.gain.value = 0;
+                source.connect(gain);
+                gain.connect(masterGainNode);
+                displayAudioSourceNode?.disconnect();
+                displayGainNode?.disconnect();
+                displayAudioSourceNode = source;
+                displayGainNode = gain;
+            }
+            soundTrack?.stop();
+            soundTrack = track;
+            monitorSharedAudio(original, track);
+            systemAudioUserMuted = false;
+            syncAudioAvailability();
+            applyGainValues();
+            showToast('Shared sound connected. Your original picture is unchanged.', 'info');
+        } catch (err) {
+            if (original === displayStream) reportCaptureError(err);
+        } finally {
+            // Only the explicitly selected audio track may outlive this picker.
+            extra?.getTracks().forEach(track => { if (track !== soundTrack) track.stop(); });
+            pickingSound = false;
+            shareSoundBtn.disabled = false;
+            refreshTransport();
         }
     }
 
     function syncAudioAvailability() {
-        const tracks = displayStream ? displayStream.getAudioTracks() : [];
-        const hasDisplayAudio = tracks.some((track) => track.readyState === 'live');
+        const hasDisplayAudio = Boolean(sharedAudioTrack());
         updateAudioLabels();
         if (systemAudioCheckbox) {
             systemAudioCheckbox.disabled = !hasDisplayAudio;
@@ -896,13 +980,37 @@ document.addEventListener('DOMContentLoaded', () => {
         if (systemGain) systemGain.disabled = !hasDisplayAudio;
         if (systemGainRow) systemGainRow.style.opacity = hasDisplayAudio ? '1' : '0.45';
         if (audioRecoveryBtn) audioRecoveryBtn.hidden = hasDisplayAudio || !displayStream;
+        updateAudioPreflight();
         refreshAudioHint();
+    }
+
+    function updateAudioPreflight() {
+        if (!audioPreflight) return;
+        const shared = sharedAudioTrack();
+        const tapUnavailable = isPublishing && publisher && !publisher.audioEnabled;
+        const missing = !shared && !systemAudioUserMuted;
+        audioPreflight.hidden = !hasSource() || (!missing && !tapUnavailable);
+        if (audioPreflight.hidden) return;
+        shareSoundBtn.hidden = Boolean(tapUnavailable || isStarting || !missing);
+        const message = missing
+            ? (tapUnavailable ? 'No audio is broadcasting. Stop first, then add PC or tab sound. '
+                : 'PC sound is missing. Your picture will stay the same. ')
+                + 'Choose Entire Screen with “Share system audio” or a tab with “Share tab audio”.'
+            : 'Audio could not start. Stop and restart from this tab to reconnect audio.';
+        if (audioPreflightText.textContent !== message) audioPreflightText.textContent = message;
+    }
+
+    function setPreviewCovered(covered) {
+        if (!previewToggle || !preview || !previewPaused) return;
+        previewToggle.hidden = !hasSource();
+        preview.classList.toggle('preview-covered', covered);
+        previewPaused.hidden = !covered;
+        previewToggle.textContent = covered ? 'Show preview' : 'Hide preview';
     }
 
     function refreshAudioHint() {
         if (!audioHint) return;
-        const tracks = displayStream ? displayStream.getAudioTracks() : [];
-        const hasDisplayAudio = tracks.some((track) => track.readyState === 'live');
+        const hasDisplayAudio = Boolean(sharedAudioTrack());
         // A display track with no audio track means the picker offered the
         // audio control and it was left unticked (or the platform does not
         // support audio for that surface). Say which control to look for
@@ -914,7 +1022,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const mac = /Mac/i.test(navigator.platform || '');
         const mic = Boolean(micCheckbox && micCheckbox.checked);
         if (hasDisplayAudio) {
-            const source = selectedMode === 'browser' ? 'Tab audio' : 'System audio';
+            const source = soundTrack ? 'Shared sound' : selectedMode === 'browser' ? 'Tab audio' : 'System audio';
             if (systemAudioCheckbox && !systemAudioCheckbox.checked) return `${source} is muted.`;
             return mic
                 ? `${source} is being captured and mixed with the microphone.`
@@ -1074,7 +1182,8 @@ document.addEventListener('DOMContentLoaded', () => {
                     } else if (type === 'audio-unavailable') {
                         audioTapFailed = true;
                     } else if (type === 'encoder-recovery') {
-                        showToast(detail.hardwareAcceleration === 'prefer-software'
+                        showToast(detail.slowOutput ? 'Frame rate is low. Switching encoders…' :
+                            detail.hardwareAcceleration === 'prefer-software'
                             ? 'Video encoder stopped responding. Trying software encoding…'
                             : 'Trying a different H.264 encoder…', 'info');
                     } else if (type === 'relay-live') {
@@ -1113,6 +1222,9 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         isPublishing = true;
+        // A monitor that includes Studio can feed the preview back into itself.
+        const surface = displayStream.getVideoTracks()[0]?.getSettings?.()?.displaySurface;
+        setPreviewCovered(previewChoice ?? (surface === 'monitor' && Boolean(localPublisher.captureReader)));
         otherPublisherLive = false;
         setBusy(false);
         setStatus('connecting', 'Connecting');
@@ -1163,11 +1275,10 @@ document.addEventListener('DOMContentLoaded', () => {
         if (confirmed) {
             setStatus('live', 'Live');
             refreshTransport();
-            showToast(
-                `Broadcasting H.264 at ${dims.width}×${dims.height}, ${fps} fps, `
-                    + `${bitrateKbps} kbps video${audioNote}.`,
-                kind
-            );
+            if (localPublisher.audioEnabled || !audioPreflight || audioPreflight.hidden) {
+                showToast(`H.264 target ${dims.width}×${dims.height}, ${fps} fps, `
+                    + `${bitrateKbps} kbps video${audioNote}.`, kind);
+            }
         } else {
             setStatus('connecting', 'Waiting for relay');
             refreshTransport('The relay has not received frames yet. '
@@ -1218,6 +1329,9 @@ document.addEventListener('DOMContentLoaded', () => {
             }
 
             if (meters) meters.hidden = true;
+            if (pressureNote) pressureNote.hidden = true;
+            setPreviewCovered(false);
+            updateAudioPreflight();
             resetMeters();
             setEncoderControlsLocked(false);
             setBusy(false);
@@ -1231,6 +1345,8 @@ document.addEventListener('DOMContentLoaded', () => {
     // the broadcast ended.
     function teardownCapture() {
         if (cancelMicWait) cancelMicWait();
+        soundTrack?.stop();
+        soundTrack = null;
         if (displayStream) {
             displayStream.getTracks().forEach((track) => {
                 track.onended = null;
@@ -1254,6 +1370,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function updateSourceUi() {
         const present = hasSource();
+        if (!present) setPreviewCovered(false);
+        updateAudioPreflight();
         if (shell) shell.classList.toggle('has-source', present);
         if (!present) {
             if (preview) preview.srcObject = null;
@@ -1302,11 +1420,26 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         const dropped = (stats.droppedVideo || 0) + (stats.serverDropped || 0)
-            + (stats.encoderSkipped || 0);
+            + (stats.encoderSkipped || 0) + (stats.captureSkipped || 0);
+        const upload = stats.uploadSkipped || 0;
+        const scheduling = stats.scheduleSkipped || 0;
+        if (pressureNote) {
+            const cause = {
+                encoder: 'Video encoding is falling behind.',
+                scheduling: 'The browser is missing frame deadlines. Hide the local preview or close busy tabs.',
+                upload: 'The upload is backing up. Studio is adapting the bitrate.',
+                capture: 'The shared screen is not delivering readable frames.',
+                relay: 'The host is dropping late frames.'
+            }[stats.bottleneck];
+            pressureNote.hidden = !cause;
+            if (cause) pressureNote.textContent = `${Math.round(stats.fps)} of ${stats.targetFps} fps. ${cause}`;
+        }
         if (meterDropped) {
             meterDropped.textContent = String(dropped);
             meterDropped.title = `${stats.droppedVideo || 0} dropped by the browser, `
-                + `${stats.encoderSkipped || 0} skipped while the encoder queue was full, `
+                + `${(stats.encoderSkipped || 0) - upload - scheduling} skipped by the encoder, `
+                + `${upload} waiting for upload, ${scheduling} missed deadlines, `
+                + `${stats.captureSkipped || 0} missing capture frames, `
                 + `${stats.serverDropped || 0} dropped by the relay, `
                 + `${stats.droppedAudio || 0} audio frames dropped.`;
         }
@@ -1374,7 +1507,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if (name === 'NotAllowedError' || name === 'SecurityError') {
                 releaseMicrophone('Microphone permission was denied. The stream will publish without a mic.');
             } else if (name === 'NotFoundError') {
-                releaseMicrophone('No microphone was found. The stream will publish without audio.');
+                releaseMicrophone('No microphone was found. Shared PC or tab sound can still be used.');
             } else {
                 releaseMicrophone(`The microphone could not be opened: ${(err && err.message) || 'unknown error'}.`);
             }
@@ -1551,6 +1684,11 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function initTransport() {
+        previewToggle?.addEventListener('click', () => {
+            previewChoice = previewPaused.hidden;
+            setPreviewCovered(previewChoice);
+        });
+        shareSoundBtn?.addEventListener('click', addSharedSound);
         if (pickSourceBtn) {
             pickSourceBtn.addEventListener('click', () => {
                 if (isPublishing || isStarting) {

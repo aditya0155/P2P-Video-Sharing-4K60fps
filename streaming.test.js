@@ -414,6 +414,50 @@ test('a cold encoder can collect several inputs without dropping its oldest time
     assert.equal(pub.encoderRestarts, 0);
 });
 
+test('persistent 8 fps on a 60 fps broadcast changes encoders only for codec starvation', () => {
+    for (const cause of ['encoder','scheduling','upload','relay','capture']) {
+        const pub = publisher();
+        pub.encoderWarm = true;
+        pub.encoderConfig = {hardwareAcceleration:'prefer-hardware'};
+        const switches = [];
+        pub._recoverEncoder = (reason, slow) => switches.push(slow);
+        pub._checkOutputRate(1000);
+        for (let i=2; i<=7; i++) {
+            pub.videoChunks += 8;
+            if (cause === 'capture') pub.captureSkipped += 52;
+            else if (cause === 'relay') pub.serverDropped += 52;
+            else pub.encoderSkipped += 52;
+            if (cause === 'scheduling') pub.scheduleSkipped += 52;
+            if (cause === 'upload') pub.uploadSkipped += 52;
+            pub._checkOutputRate(i*1000);
+            assert.equal(pub.bottleneck, cause);
+            if (i<4) assert.equal(switches.length, 0);
+        }
+        assert.deepEqual(switches, cause === 'encoder' ? [true] : []);
+    }
+});
+
+test('oversized frames on a congested connection trigger rate control with PCM headroom', () => {
+    const pub = publisher();
+    pub.encoderWarm = pub.audioEnabled = true;
+    pub.encoderConfig = {hardwareAcceleration:'prefer-hardware'};
+    pub.bitrate = pub.requestedBitrate = 8500000;
+    pub.uploadRate = 1000000;
+    let changes = 0;
+    pub._recoverEncoder = () => changes++;
+    pub._checkOutputRate(1000);
+    for (let i=2; i<=4; i++) {
+        pub.videoChunks += 8;
+        pub.videoBytes += 300000;
+        pub.uploadSkipped += 52;
+        pub.encoderSkipped += 52;
+        pub._checkOutputRate(i*1000);
+    }
+    assert.equal(changes,1);
+    assert.equal(pub.bitrate,4450000);
+    assert.equal(pub.requestedBitrate,8500000);
+});
+
 test('a delayed encoder releases its tail before the restart deadline', async () => {
     const pub = publisher();
     pub.encoderWarm = true;
@@ -574,6 +618,32 @@ test('a stranded ACK can only be confirmed by matching live session, sequence an
     assert.ok(abort.signal.aborted && pub.pendingAck.confirmed);
 });
 
+test('backup mixer preserves stereo and carries partial 10 ms frames across callbacks', () => {
+    const pub = publisher();
+    const node = {connect() {}, disconnect() {}};
+    pub.audioContext = {currentTime:1, destination:{}, createScriptProcessor:() => node,
+        createGain:() => ({...node, gain:{}})};
+    pub.audioInput = {connect() {}, disconnect() {}};
+    pub.audioEnabled = true;
+    pub.audioProcessorFailed = true;
+    pub.audioOriginUs = 0;
+    const frames = [];
+    pub._onPcm = packet => frames.push(new Int16Array(packet.buffer));
+    pub._tick();
+    assert.equal(pub.backupAudio, true);
+    for (let n=0; n<15; n++) {
+        pub.audioContext.currentTime += 1024/48000;
+        node.onaudioprocess({inputBuffer:{numberOfChannels:2, length:1024,
+            getChannelData:ch => new Float32Array(1024).fill(ch ? -0.25 : 0.5)}});
+    }
+    assert.equal(frames.length, 32);
+    assert.equal(frames[2].length, 960);
+    assert.equal(frames[2][0], 16384);
+    assert.equal(frames[2][959], -8192);
+    pub._closeLocal();
+    assert.equal(node.onaudioprocess, null);
+});
+
 test('a dead audio worklet cannot leave a video-only zombie publisher', () => {
     for (const error of [false,true]) {
         const pub = publisher();
@@ -593,6 +663,18 @@ test('a dead audio worklet cannot leave a video-only zombie publisher', () => {
     pub.lastPcmAt = -1;
     pub.audioEnabled = false;
     pub._tick();
+});
+
+test('high pixel rate relay reserves time for 60 fps without changing rate control', () => {
+    const encoder = {name:'libx264', args:['-preset','veryfast','-tune','zerolatency']};
+    const video = {width:1920,height:1080,fps:60,bitrate:8500000,cbr:true};
+    const fast = relay.relayVideoArgs(encoder,video);
+    assert.equal(fast[fast.indexOf('-preset')+1],'ultrafast');
+    assert.equal(fast[fast.indexOf('-thread_type:v')+1],'frame');
+    assert.equal(fast[fast.indexOf('-bf')+1],'0');
+    assert.equal(relay.relayVideoArgs(encoder,{...video,fps:30}),encoder.args);
+    assert.equal(relay.relayVideoArgs({name:'h264_nvenc',args:encoder.args},video),encoder.args);
+    assert.ok(relay.relayRateControl(encoder.name,video).includes('8500000'));
 });
 
 test('quota-limited x264 relays bound decoder and encoder pools independently', () => {

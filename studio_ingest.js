@@ -328,6 +328,20 @@ function relayThreadBudget(encoder, concurrency) {
     };
 }
 
+function relayVideoArgs(encoder, config) {
+    // At 1080p60 the browser, relay and viewer may be sharing a single
+    // machine. Missing a reference frame while x264 is blocked costs its
+    // dependent frames too. Prefer throughput at high pixel rates, while
+    // retaining the requested VBV and CBR controls.
+    if (encoder.name === 'libx264' && config.width * config.height * config.fps >= 1920 * 1080 * 50) {
+        // Frame workers avoid waiting for every slice thread on the slowest
+        // core before starting the next picture. No reorder or lookahead.
+        return ['-preset', 'ultrafast', '-tune', 'zerolatency',
+            '-thread_type:v', 'frame', '-bf', '0', '-rc-lookahead', '0'];
+    }
+    return encoder.args;
+}
+
 function relayRateControl(encoder, config) {
     const target = String(config.bitrate);
     const peak = Math.round(config.bitrate * (config.cbr ? 1 : 1.5));
@@ -1432,7 +1446,7 @@ function createStudioIngest(options = {}) {
             args.push(
                 '-c:v', videoEncoder.name,
                 ...threads.output,
-                ...videoEncoder.args,
+                ...relayVideoArgs(videoEncoder, config),
                 ...relayRateControl(videoEncoder.name, config),
                 '-sc_threshold', '0',
                 '-pix_fmt', 'yuv420p',
@@ -1689,6 +1703,7 @@ function createStudioIngest(options = {}) {
 }
 
 module.exports = {
+    relayVideoArgs,
     defaultFfmpegPath,
     stalledPipe,
     createStudioIngest,

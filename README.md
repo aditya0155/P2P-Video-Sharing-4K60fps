@@ -47,6 +47,10 @@ and available uplink before using it. Remove the variable and restart the
 host to restore rate enforcement. This setting only affects browser Studio.
 Raw audio alone needs about 1.55 Mbps of upload bandwidth from remote Studio.
 
+For PC sound, choose **Entire Screen** and enable **Share system audio**. If your chosen window has no audio, use **Add PC or tab sound** before starting. The second picker takes only the sound and keeps the original picture. Studio can also attach sound while live if a microphone already opened the audio channel. A video-only broadcast needs a restart to add an audio channel. A muted microphone is fine for PC sound.
+
+Studio hides the local monitor preview when it can read frames directly from the screen track. This avoids capturing the preview inside itself. **Show preview** restores it without changing what viewers receive. Hover over **Dropped** for the breakdown by capture, scheduling, encoding, upload and relay. At 1080p50 and above the software relay uses a faster x264 preset to leave CPU time for capture and playback. The bitrate controls still apply.
+
 Studio opens at 1920x1080, 60 fps, CBR 4 Mbps with one-second keyframes. The local preview is the raw capture, so watch the FPS and
 dropped-frame meters, not the preview. Encoding keeps running when you switch
 away from the studio tab. The ingest client drives its encoder from a tiny

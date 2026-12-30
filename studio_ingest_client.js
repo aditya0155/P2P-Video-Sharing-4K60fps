@@ -511,6 +511,9 @@
             this.audioContext = opts.audioContext || null;
             this.audioInput = opts.audioInput || null;
             this.audioEnabled = Boolean(opts.audioContext && opts.audioInput);
+            this.backupAudio = false;
+            this.canvasOnly = false;
+            this.cpuSurface = false;
             this.onEvent = typeof opts.onEvent === 'function' ? opts.onEvent : () => {};
 
             this.session = null;
@@ -518,6 +521,10 @@
             this.canvas = null;
             this.context2d = null;
             this.nativeRetryAt = 0;
+            this.captureReader = null;
+            this.latestCapture = null;
+            this.captureFrames = 0;
+            this.captureAt = 0;
             this.captureMissingSince = null;
             this.captureSkipped = 0;
             this.timer = null;
@@ -556,6 +563,12 @@
             // still full. They never reach _enqueue(), so droppedVideo cannot
             // see them, yet they are just as visible to a viewer.
             this.encoderSkipped = 0;
+            this.uploadSkipped = 0;
+            this.scheduleSkipped = 0;
+            this.rateSample = null;
+            this.slowWindows = 0;
+            this.bottleneck = '';
+            this.lastSlowRecovery = -Infinity;
             // True once the first encoded chunk has come back. The first
             // keyframe takes far longer than a frame interval, and letting the
             // tick free-run during that encode fills the queue with frames
@@ -720,7 +733,58 @@
             this.context2d.fillRect(0, 0, this.width, this.height);
         }
 
+        // Pull native frames straight from the display track. Keep only the
+        // newest surface, independent of preview rendering and tab visibility.
+        // The preview remains the fallback on browsers without a track reader.
+        async _readCapture() {
+            const track = this.video?.srcObject?.getVideoTracks?.()[0];
+            if (!track || typeof global.MediaStreamTrackProcessor !== 'function') return;
+            let reader;
+            try {
+                const processor = new global.MediaStreamTrackProcessor({track, maxBufferSize: 1});
+                reader = processor.readable.getReader();
+                this.captureReader = reader;
+                while (this.running && this.captureReader === reader) {
+                    const {value, done} = await reader.read();
+                    if (done) break;
+                    if (!this.running || this.captureReader !== reader) {
+                        value.close();
+                        break;
+                    }
+                    this.latestCapture?.close();
+                    this.latestCapture = value;
+                    this.captureAt = performance.now();
+                    this.captureFrames++;
+                }
+            } catch (err) {
+                if (this.running) console.warn('[StudioIngest] Using preview capture:', err);
+            } finally {
+                if (reader && this.captureReader === reader) this._releaseCapture();
+                reader?.releaseLock();
+            }
+        }
+
+        _releaseCapture() {
+            const reader = this.captureReader;
+            this.captureReader = null;
+            this.latestCapture?.close();
+            this.latestCapture = null;
+            if (reader) reader.cancel().catch(() => {});
+        }
+
         _frameForEncode(timestamp, duration) {
+            const current = this.latestCapture;
+            if (current && !this.canvasOnly && current.displayWidth === this.width
+                    && current.displayHeight === this.height && !current.rotation
+                    && performance.now() - this.captureAt < 250) {
+                try {
+                    const frame = new global.VideoFrame(current, {timestamp, duration});
+                    this.directFrames++;
+                    return frame;
+                } catch (_) {
+                    this._releaseCapture();
+                }
+            }
             const video = this.video;
             const sourceWidth = video ? video.videoWidth : 0;
             const sourceHeight = video ? video.videoHeight : 0;
@@ -818,7 +882,7 @@
 
         // Preserve the relay session, media clock and already-live audio.
         // Avoid retrying the same codec/device and input surface on a hang.
-        _recoverEncoder(reason = 'no encoded frames returned') {
+        _recoverEncoder(reason = 'no encoded frames returned', slowOutput = false) {
             if (this.stopping) return;
             if (this.recoveryStep >= 2 || !this.encoderConfig) {
                 this._fail(`H.264 could not resume at ${this.width}×${this.height} ${this.fps} fps (${reason}). Try 720p at 30 fps or close other apps encoding video.`);
@@ -856,17 +920,73 @@
             };
             // Rebuild from a fresh canvas rather than passing the old native
             // GPU surface back into a potentially wedged graphics pipeline.
-            this.canvasOnly = true;
-            this.cpuSurface = software;
+            // A codec that is merely slow can still use the native input.
+            // Reserve the CPU copy for actual stalls or failed surfaces.
+            this.canvasOnly = !slowOutput;
+            this.cpuSurface = software && !slowOutput;
+            if (this.canvasOnly) this._releaseCapture();
             this.canvas = this.context2d = null;
             console.warn('[StudioIngest] Recovering H.264:', reason, hardwareAcceleration);
-            this.emit('encoder-recovery', {hardwareAcceleration, reason});
+            this.emit('encoder-recovery', {hardwareAcceleration, reason, slowOutput});
             if (this.stopping) return;
             try {
                 this._openEncoder(this.encoderConfig);
             } catch (err) {
                 this._onEncoderError(err);
             }
+        }
+
+        // A codec returning 8 fps on a 60 fps stream never hits a no-output
+        // timeout. Measure what actually held back submissions. Keep the UI's
+        // stats polling independent so opening the meters can't change policy.
+        _checkOutputRate(now) {
+            const prior = this.rateSample;
+            if (prior && now - prior.at < 1000) return false;
+            const next = this.rateSample = {
+                at: now, frames: this.videoChunks, bytes: this.videoBytes,
+                upload: this.uploadSkipped + this.droppedVideo,
+                schedule: this.scheduleSkipped, capture: this.captureSkipped,
+                codec: this.encoderSkipped - this.uploadSkipped - this.scheduleSkipped,
+                relay: this.serverDropped, encoder: this.encoder
+            };
+            if (!prior || prior.encoder !== next.encoder || now - prior.at > 2500
+                    || !this.encoderWarm || now - this.startedAt < 2000) {
+                this.slowWindows = 0;
+                this.bottleneck = '';
+                return false;
+            }
+            const seconds = (now - prior.at) / 1000;
+            const expected = seconds * this.fps;
+            const produced = next.frames - prior.frames;
+            const skippedUpload = next.upload - prior.upload;
+            const skippedCodec = next.codec - prior.codec;
+            let cause = '';
+            if (skippedUpload > expected * 0.1) cause = 'upload';
+            else if (skippedCodec > expected * 0.15) cause = 'encoder';
+            else if (next.capture - prior.capture > expected * 0.1) cause = 'capture';
+            else if (next.schedule - prior.schedule > expected * 0.15) cause = 'scheduling';
+            else if (next.relay - prior.relay > expected * 0.1) cause = 'relay';
+            this.slowWindows = cause && produced < expected * 0.7
+                ? (this.bottleneck === cause ? this.slowWindows + 1 : 1) : 0;
+            this.bottleneck = cause;
+            if (this.slowWindows < 3 || !this.encoderConfig || this.recoveryStep
+                    || now - this.lastSlowRecovery < 60000) return false;
+            // A hardware encoder can ignore a lower bitrate. Check the size
+            // per picture, since starvation itself reduces bytes per second.
+            if (cause === 'upload') {
+                if (!this.uploadRate || produced < 2) return false;
+                const target = adaptiveEncoderBitrate(this.bitrate, this.bitrate,
+                    this.uploadRate, this.audioEnabled);
+                const projected = (next.bytes - prior.bytes) * 8 * this.fps / produced;
+                if (projected < target * 1.4) return false;
+                this.bitrate = target;
+                this.lastAdaptAt = this.lastRaiseAt = now;
+            } else if (cause !== 'encoder') return false;
+            this.lastSlowRecovery = now;
+            this.slowWindows = 0;
+            this._recoverEncoder(cause === 'upload'
+                ? 'encoded frames exceed the upload budget' : 'sustained low encoder throughput', true);
+            return true;
         }
 
         _tick() {
@@ -880,8 +1000,10 @@
             // PCM. Do not leave the host reporting Live on video traffic alone.
             if (this.audioEnabled && (this.audioProcessorFailed ||
                     (this.lastPcmAt !== null && now - this.lastPcmAt > 5000))) {
-                this._fail('Audio capture stopped. Restart the broadcast or select video only.');
-                return;
+                if (!this._startBackupAudio()) {
+                    this._fail('Audio capture stopped. Restart the broadcast or select video only.');
+                    return;
+                }
             }
             // A flush must never postpone replacement of an unresponsive codec.
             const stallMs = this.encoderWarm
@@ -890,6 +1012,7 @@
                 this._recoverEncoder();
                 return;
             }
+            if (this._checkOutputRate(now)) return;
             const encoder = this.encoder;
             if (!encoder || encoder.state !== 'configured') return;
             if (this.waitingSince !== null && now - this.waitingSince >= 600) {
@@ -907,6 +1030,7 @@
                 } else if (this.pendingTimestamps.length || encoder.encodeQueueSize) {
                     if (target < this.bitrate) {
                         this.encoderSkipped += elapsedSlots;
+                        this.uploadSkipped += elapsedSlots;
                         return;
                     }
                 } else {
@@ -933,11 +1057,15 @@
             // reference chain, dropping an encoded delta does not.
             if (this.queue.bytes > this._videoQueueLimit()) {
                 this.encoderSkipped += elapsedSlots;
+                this.uploadSkipped += elapsedSlots;
                 return;
             }
             if (this.awaitingKey && now - this.lastKeyAt >= 200) this._requestKeyframe();
             const dueFrames = this.frameIndex === 0 || this.overloaded ? 1 : Math.min(2, elapsedSlots);
-            if (this.encoderWarm) this.encoderSkipped += elapsedSlots - dueFrames;
+            if (this.encoderWarm) {
+                this.encoderSkipped += elapsedSlots - dueFrames;
+                this.scheduleSkipped += elapsedSlots - dueFrames;
+            }
             const frameUs = 1000000 / this.fps;
             // Late ticks can catch up one frame. Older missed slots remain
             // gaps in the media timeline instead of shifting every later frame.
@@ -1356,6 +1484,64 @@
             return `Could not upload the broadcast: ${message}`;
         }
 
+        // Some browser/network combinations never finish loading the worklet
+        // module. Reuse the already-authorized mix and the same 10 ms PCM wire
+        // format. Only use a main-thread processor when the worklet fails.
+        _startBackupAudio() {
+            const context = this.audioContext;
+            if (this.stopping || this.backupAudio || !this.audioInput ||
+                    typeof context?.createScriptProcessor !== 'function') return false;
+            let node, sink;
+            try {
+                node = context.createScriptProcessor(1024, AUDIO_CHANNELS, AUDIO_CHANNELS);
+                sink = context.createGain();
+                sink.gain.value = 0;
+                let pcm = new Int16Array(AUDIO_FRAME_SAMPLES * AUDIO_CHANNELS);
+                let offset = 0;
+                node.onaudioprocess = event => {
+                    if (this.audioNode !== node || !this.running) return;
+                    const input = event.inputBuffer;
+                    const left = input.getChannelData(0);
+                    const right = input.numberOfChannels > 1 ? input.getChannelData(1) : left;
+                    const start = context.currentTime - input.length / AUDIO_RATE;
+                    for (let i = 0; i < input.length; ++i) {
+                        pcm[offset++] = Math.round(Math.max(-1, Math.min(1, left[i])) * 32767);
+                        pcm[offset++] = Math.round(Math.max(-1, Math.min(1, right[i])) * 32767);
+                        if (offset !== pcm.length) continue;
+                        const timestamp = Math.round((start + (i + 1 - AUDIO_FRAME_SAMPLES) / AUDIO_RATE) * 1e6);
+                        this._onPcm({timestamp, format:'s16le', buffer:pcm.buffer});
+                        pcm = new Int16Array(AUDIO_FRAME_SAMPLES * AUDIO_CHANNELS);
+                        offset = 0;
+                    }
+                };
+                this.audioInput.connect(node);
+                node.connect(sink);
+                sink.connect(context.destination);
+            } catch (err) {
+                this._disconnectAudio(node, sink);
+                console.warn('[StudioIngest] Backup audio unavailable:', err);
+                return false;
+            }
+            this._disconnectAudio(this.audioNode, this.audioSink);
+            this.audioNode = node;
+            this.audioSink = sink;
+            this.audioProcessorFailed = false;
+            this.lastPcmAt = this.audioOriginUs === null ? null : performance.now();
+            this.backupAudio = true;
+            return true;
+        }
+
+        _disconnectAudio(node, sink) {
+            if (node) {
+                if (node.port) node.port.onmessage = null;
+                if ('onaudioprocess' in node) node.onaudioprocess = null;
+                node.onprocessorerror = null;
+                try { this.audioInput.disconnect(node); } catch (_) { /* already gone */ }
+                try { node.disconnect(); } catch (_) { /* already gone */ }
+            }
+            try { sink?.disconnect(); } catch (_) { /* already gone */ }
+        }
+
         async _setupAudio() {
             if (!this.audioEnabled) return;
             const context = this.audioContext;
@@ -1402,13 +1588,7 @@
             } catch (err) {
                 // Nothing is retained on a partial setup, so a retry (or a
                 // video-only broadcast) does not leave a live tap behind.
-                if (node) {
-                    try { this.audioInput.disconnect(node); } catch (_) { /* not connected */ }
-                    try { node.disconnect(); } catch (_) { /* not connected */ }
-                }
-                if (sink) {
-                    try { sink.disconnect(); } catch (_) { /* not connected */ }
-                }
+                this._disconnectAudio(node, sink);
                 throw err;
             }
 
@@ -1543,21 +1723,14 @@
 
         _closeLocal() {
             this._stopHeartbeat();
+            this._releaseCapture();
             if (this.encoder && this.encoder.state !== 'closed') {
                 try { this.encoder.close(); } catch (err) { /* already closed */ }
             }
             this.encoder = null;
             this.canvas = null;
             this.context2d = null;
-            if (this.audioNode) {
-                try { this.audioInput.disconnect(this.audioNode); } catch (err) { /* already gone */ }
-                try { this.audioNode.disconnect(); } catch (err) { /* disconnected */ }
-                this.audioNode.onprocessorerror = null;
-                try { this.audioNode.port.onmessage = null; } catch (err) { /* gone */ }
-            }
-            if (this.audioSink) {
-                try { this.audioSink.disconnect(); } catch (err) { /* disconnected */ }
-            }
+            this._disconnectAudio(this.audioNode, this.audioSink);
             this.audioNode = null;
             this.audioSink = null;
             if (this.pumpAbort) {
@@ -1614,11 +1787,11 @@
             try {
                 await this._setupAudio();
             } catch (err) {
-                // Microphone-less video is a valid broadcast; announcing it is
-                // the studio's job. Losing the audio graph must not kill video.
-                console.warn('[StudioIngest] Audio tap unavailable, continuing video-only:', err);
-                this.audioEnabled = false;
-                this.emit('audio-unavailable', { message: (err && err.message) || String(err) });
+                if (!this.stopping) {
+                    this.audioEnabled = this._startBackupAudio();
+                    console.warn('[StudioIngest] Audio worklet unavailable:', err);
+                    if (!this.audioEnabled) this.emit('audio-unavailable', {message: err?.message || String(err)});
+                }
             }
 
             if (this.stopping) {
@@ -1672,6 +1845,7 @@
             this.running = true;
             this.stopping = false;
             this.startedAt = performance.now();
+            this._readCapture();
             this.statsAt = this.startedAt;
             this.uploadRate = 0;
             this.batchBytes = BATCH_MAX_BYTES;
@@ -1804,6 +1978,10 @@
                 droppedVideo: this.droppedVideo,
                 droppedAudio: this.droppedAudio,
                 encoderSkipped: this.encoderSkipped,
+                uploadSkipped: this.uploadSkipped,
+                scheduleSkipped: this.scheduleSkipped,
+                bottleneck: this.bottleneck,
+                captureFrames: this.captureFrames,
                 encoderRestarts: this.encoderRestarts,
                 directFrames: this.directFrames,
                 captureSkipped: this.captureSkipped,
