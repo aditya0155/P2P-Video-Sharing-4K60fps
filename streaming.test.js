@@ -394,14 +394,86 @@ test('mid-body disconnect and lost ACK commit each PCM frame once in order', () 
     assert.equal(upload(0).status,409);
 });
 
-test('silent encoder restarts once, ignores obsolete callbacks and fails on repeat', () => {
+test('a cold encoder can collect several inputs without dropping its oldest timestamp', () => {
+    let now = 1000;
+    const pub = publisher({}, () => now);
+    const stamps = [];
+    pub.startedAt = now;
+    pub._fail = assert.fail;
+    pub._frameForEncode = timestamp => ({timestamp, close() {}});
+    pub.encoder = {state:'configured', encodeQueueSize:0, encode(frame) {
+        stamps.push(frame.timestamp);
+        if (stamps.length === 4) {
+            pub._onChunk({timestamp:stamps[0], type:'key', byteLength:1, copyTo() {}});
+        }
+    }};
+    for (; now <= 1150; now += 10) pub._tick();
+    assert.equal(stamps.length, 4);
+    assert.equal(pub.pendingTimestamps.length, 3);
+    assert.equal(pub.encoderWarm, true);
+    assert.equal(pub.encoderRestarts, 0);
+});
+
+test('a delayed encoder releases its tail before the restart deadline', async () => {
+    const pub = publisher();
+    pub.encoderWarm = true;
+    pub.waitingSince = 4200;
+    pub.pendingTimestamps.push(4200000);
+    pub.encoder = {state:'configured', encodeQueueSize:0, async flush() {
+        pub._onChunk({timestamp:4200000, type:'key', byteLength:1, copyTo() {}});
+    }};
+    pub._tick();
+    await Promise.resolve();
+    assert.equal(pub.waitingSince, null);
+    assert.equal(pub.forceKeyframe, true);
+    assert.equal(pub.encoderRestarts, 0);
+});
+
+test('a hung flush cannot block live recovery or reset the audio clock', async () => {
+    let now = 4700;
+    let finish;
+    const pub = publisher({VideoEncoder:class {
+        constructor(callbacks) { this.callbacks = callbacks; }
+        configure() { this.state = 'configured'; }
+    }}, () => now);
+    pub.encoderConfig = {hardwareAcceleration:'prefer-hardware'};
+    pub.encoder = {state:'configured', close() {}, flush() { return new Promise(r => {finish = r;}); }};
+    pub.startedAt = 1000;
+    pub.audioOpen = pub.audioEnabled = pub.encoderWarm = true;
+    pub.audioOriginUs = 1234;
+    pub.waitingSince = 4000;
+    pub._fail = assert.fail;
+    pub._tick();
+    assert.equal(pub.drainPending, true);
+    now = 5500;
+    pub._tick();
+    assert.equal(pub.encoderRestarts, 1);
+    assert.equal(pub.drainPending, false);
+    assert.equal(pub.audioOriginUs, 1234);
+    assert.equal(pub.startedAt, 1000);
+    assert.equal(pub.audioOpen, true);
+    assert.equal(pub.forceKeyframe, true);
+    pub.encoder.callbacks.output({timestamp:4500001,type:'delta',byteLength:1,copyTo:assert.fail});
+    assert.equal(pub.queue.length, 0);
+    pub.encoder.callbacks.output({timestamp:4516668,type:'key',byteLength:1,copyTo() {}});
+    assert.equal(pub.queue.length, 1);
+    pub.forceKeyframe = false;
+    finish();
+    await Promise.resolve();
+    assert.equal(pub.forceKeyframe, false);
+});
+
+test('silent encoder switches devices, ignores obsolete callbacks and bounds retries', () => {
     const instances = [];
     const pub = publisher({VideoEncoder: class {
         constructor(callbacks) { this.callbacks = callbacks; instances.push(this); }
         configure(config) { this.config = config; this.state = 'configured'; }
         close() { this.state = 'closed'; }
     }});
-    pub.encoderConfig = {bitrate: 4000000};
+    pub.bitrate = 4000000;
+    pub.encoderConfig = {bitrate: pub.bitrate, hardwareAcceleration:'prefer-hardware'};
+    pub.audioOriginUs = 100;
+    pub.audioPreroll.push({timestamp:200});
     pub._openEncoder(pub.encoderConfig);
     pub.forceKeyframe = false;
     pub.waitingSince = 1000;
@@ -411,6 +483,11 @@ test('silent encoder restarts once, ignores obsolete callbacks and fails on repe
     pub._tick();
     assert.equal(instances[0].state, 'closed');
     assert.equal(instances[1].config, pub.encoderConfig);
+    assert.equal(pub.encoderConfig.hardwareAcceleration, 'prefer-software');
+    assert.equal(pub.encoderConfig.bitrate, 4000000);
+    assert.equal(pub.audioPreroll.length, 0);
+    assert.equal(pub.audioOriginUs, null);
+    assert.equal(pub.canvasOnly, true);
     assert.equal(pub.pendingTimestamps.length, 0);
     assert.equal(pub.forceKeyframe, true);
     instances[0].callbacks.error(Error('old codec'));
@@ -419,8 +496,12 @@ test('silent encoder restarts once, ignores obsolete callbacks and fails on repe
     let failure;
     pub._fail = message => { failure = message; };
     pub._tick();
-    assert.match(failure, /stalled again/);
-    assert.equal(instances.length, 2);
+    assert.equal(failure, undefined);
+    assert.equal(instances[2].config.hardwareAcceleration, 'no-preference');
+    pub.waitingSince = 1000;
+    pub._tick();
+    assert.match(failure, /H.264 could not resume/);
+    assert.equal(instances.length, 3);
 });
 
 test('healthy upload traffic cannot mask a blocked video or audio pipe', () => {
@@ -633,14 +714,14 @@ test('warm recovery deadline respects cold start and prior encode latency', () =
 test('an isolated later stall is recoverable only after sustained output', () => {
     let now = 1000;
     const pub = publisher({},() => now);
-    pub.restartLocked = true;
+    pub.recoveryStep = 2;
     const deliver = () => pub._onChunk({type:'key', timestamp:now*1000,byteLength:1,copyTo() {}});
     deliver();
     now += 65000;
     for (let i=0;i<60;i++,now+=1000) deliver();
-    assert.equal(pub.restartLocked,true);
+    assert.equal(pub.recoveryStep,2);
     deliver();
-    assert.equal(pub.restartLocked,false);
+    assert.equal(pub.recoveryStep,0);
 });
 
 test('a stale Studio process cannot reclaim an active foreign path', () => {

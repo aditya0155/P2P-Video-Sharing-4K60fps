@@ -336,7 +336,10 @@ document.addEventListener('DOMContentLoaded', () => {
         if (meterBitrate) meterBitrate.textContent = '0 kbps';
         if (meterFps) meterFps.textContent = '0';
         if (meterResolution) meterResolution.textContent = '—';
-        if (meterCodec) meterCodec.textContent = '—';
+        if (meterCodec) {
+            meterCodec.textContent = '—';
+            meterCodec.title = '';
+        }
         if (meterDropped) {
             meterDropped.textContent = '0';
             meterDropped.title = '';
@@ -1070,6 +1073,10 @@ document.addEventListener('DOMContentLoaded', () => {
                         handlePublisherError(detail.message || 'The broadcast failed.');
                     } else if (type === 'audio-unavailable') {
                         audioTapFailed = true;
+                    } else if (type === 'encoder-recovery') {
+                        showToast(detail.hardwareAcceleration === 'prefer-software'
+                            ? 'Video encoder stopped responding. Trying software encoding…'
+                            : 'Trying a different H.264 encoder…', 'info');
                     } else if (type === 'relay-live') {
                         relayLiveResolve(true);
                     }
@@ -1287,7 +1294,12 @@ document.addEventListener('DOMContentLoaded', () => {
         if (meterBitrate) meterBitrate.textContent = formatBitrate(stats.bitrate);
         if (meterFps) meterFps.textContent = String(Math.round(stats.fps));
         if (meterResolution) meterResolution.textContent = `${stats.width}×${stats.height}`;
-        if (meterCodec) meterCodec.textContent = 'H.264';
+        if (meterCodec) {
+            meterCodec.textContent = stats.config?.hardwareAcceleration === 'prefer-software'
+                ? 'H.264 (SW)' : 'H.264';
+            meterCodec.title = stats.encoderRestarts
+                ? `Encoder recovery attempts: ${stats.encoderRestarts}` : '';
+        }
 
         const dropped = (stats.droppedVideo || 0) + (stats.serverDropped || 0)
             + (stats.encoderSkipped || 0);

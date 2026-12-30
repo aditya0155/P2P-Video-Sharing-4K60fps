@@ -569,7 +569,9 @@
             this.lastOutputAt = 0;
             this.waitingSince = null;
             this.encoderRestarts = 0;
-            this.restartLocked = false;
+            this.recoveryStep = 0;
+            this.drainPending = false;
+            this.drainAttemptAt = -Infinity;
             this.recoveryHealthySince = null;
             this.recoveryFrames = 0;
             this.serverDropped = 0;
@@ -659,7 +661,7 @@
             this.encodeDelayMs += (age - this.encodeDelayMs) * 0.2;
             if (this.encodeDelayMs > 180) this.overloaded = true;
             if (this.encodeDelayMs < 70) this.overloaded = false;
-            if (this.restartLocked) {
+            if (this.recoveryStep) {
                 // Re-arm after a sustained minute of successful output, not
                 // just a single callback between consecutive device hangs.
                 if (this.recoveryHealthySince === null || this.lastOutputAt - this.recoveryLastAt > 1500) {
@@ -668,7 +670,7 @@
                 }
                 this.recoveryLastAt = this.lastOutputAt;
                 if (++this.recoveryFrames >= 60 && this.lastOutputAt - this.recoveryHealthySince >= 60000) {
-                    this.restartLocked = false;
+                    this.recoveryStep = 0;
                 }
             }
             this.encoderWarm = true;
@@ -697,8 +699,8 @@
         }
 
         _onEncoderError(err) {
-            const message = (err && err.message) || String(err);
-            this._fail(`The H.264 encoder failed: ${message}`);
+            if (this.stopping) return;
+            this._recoverEncoder((err && err.message) || String(err));
         }
 
         // A matching native surface needs no staging buffer. Allocate the
@@ -706,7 +708,9 @@
         _ensureCanvas() {
             if (this.context2d) return;
             this.canvas = new global.OffscreenCanvas(this.width, this.height);
-            this.context2d = this.canvas.getContext('2d', { alpha: false, desynchronized: true });
+            this.context2d = this.canvas.getContext('2d', {
+                alpha: false, desynchronized: true, willReadFrequently: Boolean(this.cpuSurface)
+            });
             if (!this.context2d) {
                 throw new Error('Could not create the video canvas.');
             }
@@ -783,24 +787,81 @@
             encoder.configure(config);
         }
 
-        // A wedged hardware codec can accept requests indefinitely without
-        // delivering output. Recovery probes must not extend this deadline.
-        _recoverEncoder() {
-            if (this.restartLocked) {
-                this._fail('H.264 output stalled again after restarting the encoder.');
+        // A codec can buffer a short tail internally even when encodeQueueSize
+        // is zero. Ask it to release that tail once before replacing it. Never
+        // await a hardware operation in the heartbeat or reset the stall clock.
+        _drainEncoder(encoder, now) {
+            if (this.drainPending || typeof encoder.flush !== 'function' ||
+                    now - this.drainAttemptAt < 1500) return;
+            this.drainAttemptAt = now;
+            this.drainPending = true;
+            const lastSubmitted = this.pendingTimestamps.at(-1);
+            const done = drained => {
+                if (encoder !== this.encoder || this.stopping) return;
+                this.drainPending = false;
+                // A completed flush can include discarded input. Free those
+                // slots for the next keyframe, but only output resets the
+                // watchdog. Never retire frames submitted after this flush.
+                if (drained && lastSubmitted !== undefined) {
+                    while (this.pendingTimestamps.length && this.pendingTimestamps[0] <= lastSubmitted) {
+                        this.pendingTimestamps.shift();
+                    }
+                }
+                this.forceKeyframe = true;
+            };
+            try {
+                encoder.flush().then(() => done(true), () => done(false));
+            } catch (_) {
+                done(false);
+            }
+        }
+
+        // Preserve the relay session, media clock and already-live audio.
+        // Avoid retrying the same codec/device and input surface on a hang.
+        _recoverEncoder(reason = 'no encoded frames returned') {
+            if (this.stopping) return;
+            if (this.recoveryStep >= 2 || !this.encoderConfig) {
+                this._fail(`H.264 could not resume at ${this.width}×${this.height} ${this.fps} fps (${reason}). Try 720p at 30 fps or close other apps encoding video.`);
                 return;
             }
             this.encoderRestarts++;
-            this.restartLocked = true;
+            this.recoveryStep++;
             this.recoveryHealthySince = null;
             this.pendingRate = null;
             const old = this.encoder;
             this.encoder = null;
-            try { old.close(); } catch (_) { /* already closed */ }
+            try { old?.close(); } catch (_) { /* already closed */ }
+            this.drainPending = false;
+            this.drainAttemptAt = -Infinity;
             this.pendingTimestamps.length = 0;
             this.waitingSince = null;
             this.encoderWarm = false;
+            this.overloaded = false;
+            this.encodeDelayMs = 0;
             this.forceKeyframe = true;
+            this.awaitingKey = true;
+            if (!this.audioOpen) {
+                // The abandoned first picture will never be sent. Align the
+                // start of PCM to the first capture on the new encoder.
+                this.audioPreroll.length = 0;
+                this.audioOriginUs = null;
+                this.lastPcmAt = null;
+            }
+            const software = this.encoderConfig.hardwareAcceleration !== 'prefer-software';
+            const hardwareAcceleration = software ? 'prefer-software' : 'no-preference';
+            this.encoderConfig = {
+                ...this.encoderConfig, hardwareAcceleration,
+                codec: h264CodecCandidates(this.width, this.height, this.fps)[0],
+                bitrate: this.bitrate, latencyMode: 'realtime', avc: {format: 'annexb'}
+            };
+            // Rebuild from a fresh canvas rather than passing the old native
+            // GPU surface back into a potentially wedged graphics pipeline.
+            this.canvasOnly = true;
+            this.cpuSurface = software;
+            this.canvas = this.context2d = null;
+            console.warn('[StudioIngest] Recovering H.264:', reason, hardwareAcceleration);
+            this.emit('encoder-recovery', {hardwareAcceleration, reason});
+            if (this.stopping) return;
             try {
                 this._openEncoder(this.encoderConfig);
             } catch (err) {
@@ -822,8 +883,7 @@
                 this._fail('Audio capture stopped. Restart the broadcast or select video only.');
                 return;
             }
-            // Give a warm codec two 750 ms probe windows. Preserve the
-            // cold-start allowance for slow devices and growing encode lag.
+            // A flush must never postpone replacement of an unresponsive codec.
             const stallMs = this.encoderWarm
                 ? Math.min(3000, Math.max(1500, 6 * this.encodeDelayMs)) : 3000;
             if (this.waitingSince !== null && now - this.waitingSince >= stallMs) {
@@ -832,6 +892,10 @@
             }
             const encoder = this.encoder;
             if (!encoder || encoder.state !== 'configured') return;
+            if (this.waitingSince !== null && now - this.waitingSince >= 600) {
+                this._drainEncoder(encoder, now);
+                if (this.drainPending) return;
+            }
             this.lastVideoSlot = latestSlot;
             if (this.pendingRate) {
                 const {target, until} = this.pendingRate;
@@ -852,16 +916,17 @@
             }
             // encodeQueueSize counts requests awaiting submission, excluding
             // the codec's internal pipeline. Bound the latter by output PTS.
-            // A lost callback must not deadlock the gate: periodically allow
-            // one recovery key and retire unacknowledged timestamps.
-            const pendingLimit = !this.encoderWarm ? 1 : (this.overloaded ? 2 : ENCODER_QUEUE_LIMIT + 2);
+            // Some encoders need several inputs before returning the first
+            // picture. Keep the fast single-frame start, then feed a bounded
+            // pipeline as the driver consumes requests. Never erase outstanding
+            // timestamps just because a callback is slow.
+            const waiting = this.waitingSince === null ? 0 : now - this.waitingSince;
+            const priming = Math.min(8, 1 + Math.floor(waiting / 50));
+            const pendingLimit = !this.encoderWarm ? priming
+                : (this.overloaded ? Math.max(2, priming) : ENCODER_QUEUE_LIMIT + 2);
             if (this.pendingTimestamps.length >= pendingLimit) {
-                if (now - this.lastOutputAt < 750) {
-                    this.encoderSkipped += elapsedSlots;
-                    return;
-                }
-                this.forceKeyframe = true;
-                this.pendingTimestamps.length = 0;
+                if (this.encoderWarm) this.encoderSkipped += elapsedSlots;
+                return;
             }
 
             // Shed work BEFORE encoding. Skipping an input preserves the
@@ -920,7 +985,8 @@
                     this.pendingTimestamps.push(timestamp);
                     encoder.encode(frame, { keyFrame });
                 } catch (err) {
-                    this._fail(`Could not encode a frame: ${(err && err.message) || err}`);
+                    this._onEncoderError(err);
+                    return;
                 } finally {
                     frame.close();
                 }
