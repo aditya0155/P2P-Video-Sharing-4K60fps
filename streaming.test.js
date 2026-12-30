@@ -1369,3 +1369,34 @@ test('sustained PCM pressure evicts only whole oldest blocks and ignores drain a
     assert.deepEqual(sent, [0,1200-limit]);
     assert.equal(session.pendingAudioBytes, 0);
 });
+
+test('sender diagnostics sample track, submission and output together without inventing fallback FPS', () => {
+    let now = 1000;
+    const pub = publisher({}, () => now);
+    const requested = pub.bitrate;
+    Object.assign(pub, {
+        captureReader: {}, captureFrames: 120, frameIndex: 110, videoChunks: 105,
+        pendingAck: {startedAt: 940}, encoderConfig: {},
+        encoder: {state:'configured', encodeQueueSize:1, configure() {}}
+    });
+    assert.equal(pub._setEncoderBitrate(4000000), false);
+    const first = pub.getStats();
+    assert.deepEqual([first.captureFps, first.submittedFps, first.fps], [120, 110, 105]);
+    assert.equal(first.pendingAckMs, 60);
+    assert.equal(first.bitrateChanges, 0);
+    now += 500;
+    pub.encoder.encodeQueueSize = 0;
+    pub.pendingAck = null;
+    pub.frameIndex += 3;
+    pub.videoChunks += 8;
+    assert.equal(pub._setEncoderBitrate(4000000), true);
+    const second = pub.getStats();
+    assert.deepEqual([second.captureFps, second.submittedFps, second.fps], [0, 6, 16]);
+    assert.equal(second.pendingAckMs, null);
+    assert.equal(second.requestedBitrate, requested);
+    assert.equal(second.targetBitrate, 4000000);
+    assert.equal(second.bitrateChanges, 1);
+    pub.captureReader = null;
+    now += 500;
+    assert.equal(pub.getStats().captureFps, null);
+});

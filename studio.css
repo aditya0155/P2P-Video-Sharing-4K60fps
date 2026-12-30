@@ -616,6 +616,25 @@ body {
     background: rgba(8, 6, 16, 0.4);
 }
 
+#sender-diagnostics {
+    padding: 12px 16px;
+    border-top: 1px solid var(--border-subtle);
+    font-size: 13px;
+    line-height: 1.65;
+}
+
+#sender-diagnostics summary {
+    cursor: pointer;
+    font-weight: 600;
+}
+
+#sender-snapshot {
+    margin-top: 8px;
+    white-space: pre-line;
+    overflow-wrap: anywhere;
+    font-variant-numeric: tabular-nums;
+}
+
 .studio-transport-note {
     font-size: 11px;
     color: var(--text-muted);
