@@ -10,7 +10,7 @@ const relay = require('./studio_ingest');
 async function replay(fps, latency, link) {
     // Remote cases include transfer time and an independent ACK delay.
     // The original codec cases deliver whole batches on a fixed trace.
-    const seconds = link ? 10 : 6;
+    const seconds = link?.seconds || (link ? 10 : 6);
     const bitrate = 12000000;
     let now = 1000, upload, posts = 0;
     const pictures = new Set(), changes = [];
@@ -36,7 +36,9 @@ async function replay(fps, latency, link) {
         const delays = link ? link.ack : [6, 11, 8, 24, 9, 14, 40, 7];
         const delay = delays[batch % delays.length];
         const before = parsed.length + audio.length;
-        const bytesPerMs = link ? link.mbps * 125 : 0;
+        // Apply a bandwidth transition at the next POST boundary.
+        const mbps = link && now - pub.startedAt >= link.recoverAt ? link.recoverMbps : link?.mbps;
+        const bytesPerMs = link ? mbps * 125 : 0;
         const transferMs = link ? body.size / bytesPerMs : 0;
         peakBatch = Math.max(peakBatch, body.size);
         peakResidual = Math.max(peakResidual, pub.queue.bytes);
@@ -75,7 +77,7 @@ async function replay(fps, latency, link) {
     pub._fail = assert.fail;
     pub._frameForEncode = timestamp => ({timestamp, close() {}});
     pub.encoder = {state:'configured', encodeQueueSize:0,
-        configure(config) { changes.push(config.bitrate); },
+        configure(config) { changes.push([now - pub.startedAt, config.bitrate]); },
         encode(frame, options) {
             pictures.add(pub.captureFrames);
             submitted.push(frame.timestamp);
@@ -145,8 +147,23 @@ async function replay(fps, latency, link) {
         assert.ok(peakBytes < 2 * 1024 * 1024);
         if (link.mbps < bitrate / 1e6) {
             assert.ok(peakResidual > 0);
-            assert.ok(changes.length > 0 && pub.bitrate < link.mbps * 1e6);
-            assert.ok(pub.uploadSkipped > 0);
+            assert.ok(changes.length > 0 && changes[0][1] < link.mbps * 1e6);
+            assert.ok(changes[0][0] < 1800);
+            assert.ok(peakBytes < 1024 * 1024);
+            assert.ok(p95(delivery) < 900);
+            if (link.recoverAt) {
+                for (let i = 1; i < changes.length; ++i) {
+                    assert.ok(changes[i][0] > link.recoverAt);
+                    assert.ok(changes[i][0] - changes[i-1][0] >= 5000);
+                    assert.ok(changes[i][1] > changes[i-1][1]);
+                }
+                assert.equal(pub.bitrate, bitrate);
+                assert.ok(pub.uploadSkipped <= 48);
+            } else {
+                assert.equal(changes.length, 1);
+                assert.ok(pub.bitrate >= 4000000);
+                assert.ok(pub.uploadSkipped > 0 && pub.uploadSkipped <= 10);
+            }
         } else {
             assert.equal(peakResidual, 0);
             assert.deepEqual(changes, []);
@@ -172,3 +189,10 @@ test('sustained encoder pressure still sheds input and drains audio', () => repl
 for (const mbps of [60, 24, 10]) {
     test('remote Studio at ' + mbps + ' Mbps', () => replay(240, 24, {mbps, ack:[135, 150, 115, 140, 120]}));
 }
+
+test('remote Studio recovers after bandwidth returns', () => replay(240, 24, {
+    mbps:10, recoverAt:6000, recoverMbps:60, seconds:40, ack:[135, 150, 115, 140, 120]
+}));
+
+test('low RTT alone does not trigger repeated bitrate probes on a constrained link', () =>
+    replay(240, 24, {mbps:10, seconds:18, ack:[10, 20, 15, 12, 23]}));
