@@ -696,6 +696,8 @@
             this.uploadWindowPeakMs = 0;
             this.uploadWindowMinMs = Infinity;
             this.recoveryPostMs = 0;
+            this.recoveryHint = null;
+            this.previousPost = null;
             this.uploadRetries = 0;
             this.recoveredAcks = 0;
             this.idleRetries = 0;
@@ -1492,6 +1494,18 @@
             this.uploadWindowPeakMs = Math.max(this.uploadWindowPeakMs, elapsedMs);
             this.uploadWindowMinMs = Math.min(this.uploadWindowMinMs, elapsedMs);
             this.uploadSamples += 1;
+            // A recovery can straddle two windows while the queue drains.
+            // Compare consecutive large POSTs. Discount smaller payloads
+            // proportionally and require a gain over the smoothed rate too.
+            if (this.remote && this.bitrate < this.requestedBitrate && this.fps > 60) {
+                const prior = this.previousPost;
+                if (prior && bytes >= BATCH_MIN_BYTES && this.uploadRate
+                        && bytes * 1000 / elapsedMs > this.uploadRate * 1.25) {
+                    const expectedMs = prior.elapsedMs * Math.min(1, bytes / prior.bytes);
+                    if (elapsedMs <= expectedMs * 0.6) this.recoveryHint = {at:now, expectedMs};
+                }
+                this.previousPost = bytes >= BATCH_MIN_BYTES ? {bytes, elapsedMs} : null;
+            }
             // On a remote page one round trip can produce over 150 ms of
             // media. If every POST empties the queue, its measured rate is
             // often just the media rate. Still react to a batch nearing its
@@ -1526,6 +1540,25 @@
             // whole window of slow, queue-clearing POSTs at reduced quality.
             if (this.remote && !backlog && this.bitrate < this.requestedBitrate) {
                 this.recoveryPostMs = Math.max(this.recoveryPostMs, this.uploadWindowMinMs);
+            }
+            // One fast ACK cannot trigger an increase. Require a subsequent
+            // full window of fast, queue-clearing transfers.
+            const hint = this.recoveryHint;
+            if (hint && hint.waitingForWindow) {
+                // Only add a recovery opportunity if the capture FIFO can
+                // cover the rate drain without exceeding its pixel budget.
+                const capture = this.latestCapture;
+                const pixels = (capture?.codedWidth || this.width) * (capture?.codedHeight || this.height);
+                const frames = Math.min(ENCODER_QUEUE_LIMIT, Math.ceil(this.fps * RATE_DRAIN_MS / 1000));
+                if (!backlog && now - hint.at <= 3 * ADAPT_MIN_WINDOW_MS
+                        && peakMs <= Math.min(200, hint.expectedMs * 0.6)
+                        && this.captureReader && capture && !this.canvasOnly && now - this.captureAt < 250
+                        && pixels * frames <= RATE_FRAME_PIXELS) {
+                    this.recoveryPostMs = Math.max(this.recoveryPostMs, hint.expectedMs);
+                }
+                this.recoveryHint = null;
+            } else if (hint) {
+                hint.waitingForWindow = true;
             }
             this.uploadWindowMinMs = Infinity;
             this.uploadWindowPeakMs = 0;
@@ -1578,6 +1611,8 @@
             const lowering = next < this.bitrate;
             if (!this._setEncoderBitrate(next)) return;
             if (lowering) this.recoveryPostMs = 0;
+            this.recoveryHint = null;
+            this.previousPost = null;
             this.lastAdaptAt = now;
             // A raise is paced from the last change, so a brief high sample
             // cannot walk the encoder back up in a single second.
@@ -2138,6 +2173,8 @@
             this.uploadWindowPeakMs = 0;
             this.uploadWindowMinMs = Infinity;
             this.recoveryPostMs = 0;
+            this.recoveryHint = null;
+            this.previousPost = null;
             this.pendingRate = null;
             this.lastAdaptAt = 0;
             this.lastRaiseAt = 0;

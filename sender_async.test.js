@@ -12,7 +12,7 @@ async function replay(fps, latency, link) {
     // The original codec cases deliver whole batches on a fixed trace.
     const seconds = link?.seconds || (link ? 10 : 6);
     const bitrate = 12000000;
-    let now = 1000, upload, posts = 0;
+    let now = 1000, upload, posts = 0, burstSent = false;
     const pictures = new Set(), changes = [];
     let peakBatch = 0, peakResidual = 0;
     const submitted = [], parsed = [], audio = [], pending = [];
@@ -37,7 +37,10 @@ async function replay(fps, latency, link) {
         const delay = delays[batch % delays.length];
         const before = parsed.length + audio.length;
         // Apply a bandwidth transition at the next POST boundary.
-        const mbps = link && now - pub.startedAt >= link.recoverAt ? link.recoverMbps : link?.mbps;
+        const elapsedMs = now - pub.startedAt;
+        const burst = link && !burstSent && elapsedMs >= link.burstAt;
+        if (burst) burstSent = true;
+        const mbps = link && (burst || elapsedMs >= link.recoverAt) ? link.recoverMbps : link?.mbps;
         const bytesPerMs = link ? mbps * 125 : 0;
         const transferMs = link ? body.size / bytesPerMs : 0;
         peakBatch = Math.max(peakBatch, body.size);
@@ -68,7 +71,7 @@ async function replay(fps, latency, link) {
     pub.running = true;
     pub.startedAt = now;
     pub.captureReader = {};
-    pub.latestCapture = {};
+    pub.latestCapture = {codedWidth:link?.uhd ? 3840 : 1920, codedHeight:link?.uhd ? 2160 : 1080};
     pub.heartbeat = {postMessage() {}};
     pub.session = {ingestUrl:'fixture', sequenced:Boolean(link)};
     pub.batchBytes = pub._batchLimit();
@@ -190,6 +193,7 @@ async function replay(fps, latency, link) {
                     assert.equal(pub.encoderSkipped, changes[0][2]);
                 }
             } else {
+                if (link.burstAt) assert.ok(burstSent);
                 assert.equal(changes.length, 1);
                 assert.ok(pub.bitrate >= 4000000);
                 assert.ok(pub.uploadSkipped > 0 && pub.uploadSkipped <= 10);
@@ -227,6 +231,20 @@ for (const delay of [8, 24, 32]) {
         seconds:delay === 32 ? 48 : 40, ack:[135, 150, 115, 140, 120]
     }));
 }
+
+// The bandwidth change can arrive before a full window of low-rate
+// uploads clears the queue. Keep the later recovery control above.
+for (const [delay, recoverAt, ack] of [
+    [32, 6000, [135, 150, 115, 140, 120]],
+    [28, 7400, [135, 150, 115, 140, 120]],
+    [32, 4200, [100, 125, 135, 145, 130]]
+]) {
+    test('early recovery at ' + recoverAt + ' ms with ' + delay + ' ms codec latency', () =>
+        replay(240, delay, {mbps:10, recoverAt, recoverMbps:60, seconds:40, ack}));
+}
+
+test('one fast POST during a constrained upload does not establish recovery', () =>
+    replay(240, 32, {mbps:10, burstAt:6000, recoverMbps:60, seconds:40, ack:[135, 150, 115, 140, 120]}));
 
 test('remote Studio recovery respects the UHD pixel budget', () => replay(240, 24, {
     mbps:10, recoverAt:6000, recoverMbps:60, seconds:40, uhd:true, ack:[135, 150, 115, 140, 120]
