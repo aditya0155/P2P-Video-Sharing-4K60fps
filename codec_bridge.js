@@ -863,7 +863,7 @@ function buildFfmpegArgs(plan, ports = {}, decodeArgs = []) {
         args.push(
             ...out.videoArgs,
             ...out.audioArgs,
-            // Bound the FLV muxer's interleave buffering. `0` does NOT mean
+            // Bound the output muxer's interleave buffering. `0` does NOT mean
             // "interleaving off": the ffmpeg formats documentation defines it
             // as buffering until a packet for every stream exists regardless
             // of timestamp difference, i.e. the muxer can wait indefinitely
@@ -872,9 +872,16 @@ function buildFfmpegArgs(plan, ports = {}, decodeArgs = []) {
             // audio/video interleaved without letting either stream hold the
             // publish past MediaMTX's 10s publisher timeout.
             '-max_interleave_delta', '200000',
-            '-f', 'flv',
-            `rtmp://127.0.0.1:${rtmpPort}/${out.target}`,
         );
+        // Older FLV muxers reject Opus entirely. For the H.264 audio
+        // rescue use the same TCP transport as Studio, preserving the
+        // source's 90 kHz timeline through the video-copy path.
+        if (plan.decode === false && out.target === 'live-h264') {
+            args.push('-f', 'rtsp', '-rtsp_transport', 'tcp', '-pkt_size', '1400',
+                `rtsp://127.0.0.1:${rtspPort}/${out.target}`);
+        } else {
+            args.push('-f', 'flv', `rtmp://127.0.0.1:${rtmpPort}/${out.target}`);
+        }
     }
     return args;
 }

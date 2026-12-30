@@ -551,6 +551,7 @@ function makePollSandbox(options = {}) {
     const sandbox = {
         isConnected: Boolean(options.isConnected),
         isConnecting: Boolean(options.isConnecting),
+        connectionAttemptId: 0,
         reconnectAttempts: options.reconnectAttempts ?? 0,
         renditionWaitPolls: 0,
         renditionWaitWarned: false,
@@ -595,7 +596,8 @@ function makePollSandbox(options = {}) {
     sandbox.browserSupportsH265 = compileFunction('browserSupportsH265', rtcSandbox).fn;
     // The Media Capabilities probe runs on the real navigator in a browser;
     // scenarios pin the outcome (null keeps the capability-list behavior).
-    sandbox.probeAv1DecodeSmooth = async () => (options.av1Smooth === undefined ? null : options.av1Smooth);
+    sandbox.probeAv1DecodeSmooth = options.av1Probe
+        || (async () => (options.av1Smooth === undefined ? null : options.av1Smooth));
     const { fn, sandbox: context } = compileFunction('pollStreamStatus', sandbox);
     return { run: () => fn(), calls, context };
 }
@@ -3597,6 +3599,7 @@ Object.assign(cases, {
             stopTelemetry() {},
             updateUIState() {},
             connectStream: async () => {},
+            expireRenditionSeam() {},
             setTimeout(fn, ms) {
                 // Real timers so the `await new Promise(r => setTimeout(r, 200))`
                 // inside switchRendition actually resolves; the handle is tagged
@@ -3616,6 +3619,7 @@ Object.assign(cases, {
             // Session state a connected, non-paused viewer is in.
             switchSeamPending: false,
             switchSeamTimer: null,
+            connectionAttemptId: 0,
             isConnected: true,
             isConnecting: false,
             activeStreamPath: 'live',
@@ -5910,9 +5914,7 @@ Object.assign(cases, {
         pub.running = true;
         pub.encoderWarm = true;
         pub.startedAt = 0;
-        pub.lastTickAt = 0;
-        pub.frameBudget = 0;
-        pub.lastTimestampUs = 0;
+        pub.lastVideoSlot = 0;
         pub.frameIndex = 1;        // skip the first-frame IDR branch
         pub.lastKeyAt = 0;
         pub.forceKeyframe = false;
@@ -5941,7 +5943,239 @@ Object.assign(cases, {
         const gap = timestamps[2] - timestamps[1];
         assert(Math.abs(gap - (1000000 / 60)) < 2,
             `catch-up frames must be spaced by a frame interval, got ${gap}us`);
+        assertEqual(timestamps, [16668, 33334, 50001],
+            'late timer wakeups must not shift media timestamps off the frame grid');
+
+        nowMs = 150;
+        pub._tick();
+        assertEqual(timestamps.slice(-2), [133334, 150001],
+            'after a stall, skip old slots and encode only the latest two');
+        assertEqual(pub.encoderSkipped, 4, 'count all four skipped slots');
     },
+});
+
+Object.assign(cases, {
+    'studio-match-source-clears-the-existing-resolution-cap': async () => {
+        const source = fs.readFileSync(path.join(__dirname, 'studio.js'), 'utf8');
+        const applied = [];
+        const select = { value: '720' };
+        const track = { async applyConstraints(constraints) { applied.push(constraints); } };
+        const context = vm.createContext({
+            console: quietConsole(),
+            resolutionSelect: select,
+            framerateSelect: { value: '60' },
+            RESOLUTION_MAP: { 720: { width: 1280, height: 720 } },
+            displayStream: { getVideoTracks: () => [track] },
+            showToast() { throw new Error('valid capture constraints were rejected'); }
+        });
+        vm.runInContext(extractFunction('captureConstraints', source), context);
+        const apply = vm.runInContext(`(${extractFunction('applyResolution', source)})`, context);
+        await apply();
+        select.value = '0';
+        await apply();
+        assertEqual(applied, [
+            { frameRate: { ideal: 60, max: 60 }, width: { ideal: 1280, max: 1280 },
+                height: { ideal: 720, max: 720 } },
+            { frameRate: { ideal: 60, max: 60 } }
+        ], 'Match source must replace the previous size cap and preserve the selected FPS');
+    },
+
+    'teardown-during-ice-config-cannot-create-a-peer': async () => {
+        let releaseIce;
+        const ice = new Promise((resolve) => { releaseIce = resolve; });
+        let peerCreates = 0;
+        const { fn, sandbox } = compileFunction('connectStream', {
+            console: quietConsole(),
+            isConnected: false, isConnecting: false, peerConnection: null,
+            connectionAttemptId: 0, connectTimeout: null,
+            updateUIState() {}, fetchIceServers: () => ice,
+            setTimeout: () => 1, clearTimeout() {},
+            RTCPeerConnection: function () { peerCreates++; }
+        });
+        const pending = fn();
+        assertEqual(sandbox.isConnecting, true, 'the initial attempt owns the connecting slot');
+        assert(extractFunction('cleanupConnection').includes('connectionAttemptId += 1'),
+            'teardown must invalidate attempts even before a peer exists');
+        sandbox.connectionAttemptId += 1;
+        sandbox.isConnecting = false;
+        releaseIce([]);
+        await pending;
+        assertEqual(peerCreates, 0, 'a torn-down ICE-config wait must not create a new peer');
+        assertEqual(sandbox.peerConnection, null, 'the old attempt must not claim the live peer slot');
+    },
+
+    'status-probe-cannot-overwrite-a-newer-connection': async () => {
+        let releaseProbe;
+        let probeEntered;
+        const entered = new Promise((resolve) => { probeEntered = resolve; });
+        const probe = new Promise((resolve) => { releaseProbe = resolve; });
+        const { run, calls, context } = makePollSandbox({
+            replies: [{ status: 200, ok: true, payload: {
+                items: [{ name: 'live', ready: true, tracks: ['H264', 'Opus'] }]
+            } }],
+            av1Probe() { probeEntered(); return probe; }
+        });
+        const pending = run();
+        await entered;
+        // Another attempt started and ended while codec detection was pending.
+        // Both flags are false again, so only the generation can reject this probe.
+        context.connectionAttemptId = 2;
+        context.activeStreamPath = 'live-h264';
+        releaseProbe(false);
+        await pending;
+        assertEqual(calls.connect, 0, 'the stale probe must not start another connection');
+        assertEqual(context.activeStreamPath, 'live-h264',
+            'the stale probe must not change the newer session’s selected path');
+    },
+
+    'av1-decode-probe-shares-its-pending-result': async () => {
+        let resolveDecode;
+        const pendingDecode = new Promise((resolve) => { resolveDecode = resolve; });
+        let calls = 0;
+        const { fn, sandbox } = compileFunction('probeAv1DecodeSmooth', {
+            av1DecodeSmooth: null, av1DecodeProbed: false, av1DecodeProbePromise: null,
+            navigator: { mediaCapabilities: { decodingInfo() { calls++; return pendingDecode; } } },
+            setTimeout, clearTimeout,
+            console: quietConsole()
+        });
+        const first = fn();
+        const second = fn();
+        resolveDecode({ supported: true, smooth: false, powerEfficient: false });
+        assertEqual(await Promise.all([first, second]), [false, false],
+            'concurrent callers must receive the same decoder verdict');
+        assertEqual(calls, 1, 'codec detection must run only once while pending');
+        assertEqual(sandbox.av1DecodeProbed, true, 'the resolved verdict must be cached');
+    },
+
+    'av1-decode-probe-cannot-hang-the-status-poll': async () => {
+        let timeoutCallback = null;
+        const { fn, sandbox } = compileFunction('probeAv1DecodeSmooth', {
+            av1DecodeSmooth: null, av1DecodeProbed: false, av1DecodeProbePromise: null,
+            navigator: { mediaCapabilities: {
+                decodingInfo: () => new Promise(() => {})
+            } },
+            setTimeout(callback, ms) {
+                assertEqual(ms, 2000, 'codec detection must have a short bound');
+                timeoutCallback = callback;
+                return 1;
+            },
+            clearTimeout() {}, console: quietConsole()
+        });
+        const pending = fn();
+        assert(timeoutCallback, 'a stalled device probe must be bounded');
+        timeoutCallback();
+        assertEqual(await pending, null, 'a timeout falls back to capability-based routing');
+        assertEqual(sandbox.av1DecodeProbed, true, 'the timeout verdict is final for this page');
+    },
+
+    'audio-first-switch-keeps-the-old-picture': () => {
+        const anchor = APP_SOURCE.indexOf('peerConnection.ontrack = (event) => {');
+        assert(anchor >= 0, 'the receiver track handler was not found');
+        const open = APP_SOURCE.indexOf('{', anchor);
+        const body = APP_SOURCE.slice(open, matchingBrace(APP_SOURCE, open) + 1);
+        class FakeMediaStream {
+            constructor(tracks) { this.tracks = tracks; }
+            getVideoTracks() { return this.tracks.filter((track) => track.kind === 'video'); }
+        }
+        const oldStream = new FakeMediaStream([{ kind: 'video', id: 'old' }]);
+        let plays = 0;
+        const sandbox = {
+            console: quietConsole(), MediaStream: FakeMediaStream,
+            switchSeamPending: true, player: { srcObject: oldStream, play() { plays++; } },
+            applyPlayoutDelay() {}, freshSessionBufferTargetMs: () => 350
+        };
+        const handler = vm.runInNewContext(`(function ontrack(event) ${body})`, sandbox);
+        handler({ track: { kind: 'audio', id: 'new-audio' }, streams: [], receiver: {} });
+        assertEqual(sandbox.player.srcObject, oldStream,
+            'audio arriving first must leave the old video frame on screen');
+        assertEqual(sandbox.switchSeamPending, true,
+            'audio must not disarm the safety net before video arrives');
+        assertEqual(plays, 0, 'audio alone must not restart the media element');
+    },
+
+    'seam-timeout-waits-for-the-handshake': () => {
+        let timer = null;
+        let cleanup = 0;
+        let reconnect = 0;
+        const { fn, sandbox } = compileFunction('expireRenditionSeam', {
+            switchSeamPending: true, switchSeamTimer: {},
+            isConnecting: true, isConnected: false,
+            player: { srcObject: null }, viewerPausedByChoice: true,
+            console: quietConsole(),
+            setTimeout(callback, ms) { timer = { callback, ms }; return timer; },
+            stopFreezeWatchdog() {}, stopTelemetry() {},
+            cleanupConnection() { cleanup++; }, connectStream() { reconnect++; }
+        });
+        sandbox.expireRenditionSeam = fn;
+        fn();
+        assertEqual(cleanup, 0, 'the safety net must not kill an active handshake');
+        assertEqual(timer.ms, 12000, 'the timer should check again while connecting');
+        sandbox.isConnecting = false;
+        sandbox.isConnected = true;
+        timer.callback();
+        assertEqual(cleanup, 1, 'a connected session with no video must be renewed');
+        assertEqual(reconnect, 1, 'the renewal must actually start a new connection');
+        assertEqual(sandbox.viewerPausedByChoice, true,
+            'a failed switch must preserve a viewer’s pause choice');
+    },
+
+    'stale-play-rejection-cannot-mute-a-new-session': async () => {
+        let rejectPlay;
+        const pendingPlay = new Promise((resolve, reject) => { rejectPlay = reject; });
+        let plays = 0;
+        const firstPeer = {};
+        const player = {
+            srcObject: {}, paused: false, muted: false,
+            play() { plays++; return pendingPlay; }
+        };
+        const { fn, sandbox } = compileFunction('handleConnected', {
+            console: quietConsole(), performance: { now: () => 1000 },
+            isConnected: false, isConnecting: true, connectTimeout: null,
+            switchSeamPending: false, peerConnection: firstPeer,
+            connectionStartTime: 0, healthyPlaybackSeconds: 0,
+            reconnectAttempts: 0, viewerPausedByChoice: false,
+            player, updateUIState() {}, startTelemetry() {},
+            startFreezeWatchdog() {}, startRenditionPathsPoll() {},
+            playSfx() {}, addSystemMessage() {},
+            initAudioContext() {}, connectPlayerToAudioNodes() {}
+        });
+        fn();
+        sandbox.peerConnection = {};
+        rejectPlay(new Error('old session blocked'));
+        await new Promise((resolve) => setImmediate(resolve));
+        assertEqual(player.muted, false, 'an old play() failure must not mute the new session');
+        assertEqual(plays, 1, 'the old session must not start a fallback play on the new element');
+    },
+
+    'pause-during-play-cannot-trigger-autoplay-fallback': async () => {
+        let rejectPlay;
+        let plays = 0;
+        const player = {
+            srcObject: {}, paused: false, muted: false,
+            play() {
+                plays++;
+                return new Promise((resolve, reject) => { rejectPlay = reject; });
+            }
+        };
+        const { fn, sandbox } = compileFunction('handleConnected', {
+            console: quietConsole(), performance: { now: () => 1000 },
+            isConnected: false, isConnecting: true, connectTimeout: null,
+            switchSeamPending: false, peerConnection: {},
+            connectionStartTime: 0, healthyPlaybackSeconds: 0,
+            reconnectAttempts: 0, viewerPausedByChoice: false,
+            player, updateUIState() {}, startTelemetry() {},
+            startFreezeWatchdog() {}, startRenditionPathsPoll() {},
+            playSfx() {}, addSystemMessage() {},
+            initAudioContext() {}, connectPlayerToAudioNodes() {}
+        });
+        fn();
+        sandbox.viewerPausedByChoice = true;
+        player.paused = true;
+        rejectPlay(new Error('play interrupted by pause'));
+        await new Promise((resolve) => setImmediate(resolve));
+        assertEqual(player.muted, false, 'the pause must not mute playback');
+        assertEqual(plays, 1, 'the rejected play must not start a muted fallback');
+    }
 });
 
 

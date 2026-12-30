@@ -162,6 +162,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     let displayStream = null;
     let micStream = null;
+    let cancelMicWait = null;
 
     // Tracks a deliberate operator choice, not the automatic mute that happens
     // when a pick returns no display audio. Without this, re-picking a source
@@ -177,10 +178,11 @@ document.addEventListener('DOMContentLoaded', () => {
     let masterGainNode = null;
     let meterSink = null;
     let outgoingAnalyser = null;
-    let levelRafId = null;
+    let levelTimer = null;
     let levelData = null;
 
     let publisher = null;
+    let cancelRelayWait = null;
     let statsTimer = null;
 
     let selectedMode = 'monitor';
@@ -506,7 +508,10 @@ document.addEventListener('DOMContentLoaded', () => {
             // the video for the whole broadcast.
             audioContext = new (window.AudioContext || window.webkitAudioContext)({
                 sampleRate: 48000,
-                latencyHint: 'interactive'
+                // This graph feeds a muted sink, not a local monitor. A
+                // 50 ms render buffer tolerates video encode/GC preemption
+                // without starving the PCM clock. Worklet packets stay 10 ms.
+                latencyHint: 0.05
             });
         } catch (err) {
             try {
@@ -618,6 +623,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // Drives the outgoing level bar from the mixed graph.
     function startLevelMeter() {
         stopLevelMeter();
+        let lastPercent = -1;
         const tick = () => {
             if (!outgoingAnalyser || !levelData) return;
             outgoingAnalyser.getByteTimeDomainData(levelData);
@@ -626,18 +632,19 @@ document.addEventListener('DOMContentLoaded', () => {
                 const amplitude = Math.abs(levelData[i] - 128) / 128;
                 if (amplitude > peak) peak = amplitude;
             }
-            if (outgoingLevel) {
-                outgoingLevel.style.width = `${Math.min(100, peak * 100)}%`;
+            const percent = Math.round(peak * 100);
+            if (outgoingLevel && percent !== lastPercent) {
+                outgoingLevel.style.width = `${percent}%`;
+                lastPercent = percent;
             }
-            levelRafId = requestAnimationFrame(tick);
         };
-        levelRafId = requestAnimationFrame(tick);
+        levelTimer = setInterval(tick, 80);
     }
 
     function stopLevelMeter() {
-        if (levelRafId) {
-            cancelAnimationFrame(levelRafId);
-            levelRafId = null;
+        if (levelTimer !== null) {
+            clearInterval(levelTimer);
+            levelTimer = null;
         }
         if (outgoingLevel) outgoingLevel.style.width = '0%';
     }
@@ -751,6 +758,9 @@ document.addEventListener('DOMContentLoaded', () => {
         // back on.
         stream.getAudioTracks().forEach((track) => {
             if ('contentHint' in track) track.contentHint = 'music';
+            track.addEventListener('ended', () => {
+                if (displayStream === stream) syncAudioAvailability();
+            }, { once: true });
         });
 
         // The user can end the share from the browser's own bar without ever
@@ -902,6 +912,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const mic = Boolean(micCheckbox && micCheckbox.checked);
         if (hasDisplayAudio) {
             const source = selectedMode === 'browser' ? 'Tab audio' : 'System audio';
+            if (systemAudioCheckbox && !systemAudioCheckbox.checked) return `${source} is muted.`;
             return mic
                 ? `${source} is being captured and mixed with the microphone.`
                 : `${source} is being captured. The microphone is off.`;
@@ -984,6 +995,7 @@ document.addEventListener('DOMContentLoaded', () => {
             throw new Error('Another publisher is live. Stop OBS (or whatever is publishing) to broadcast from here.');
         }
 
+        if (!hasSource()) return;
         let dims = resolveDimensions();
         const fps = Number(framerateSelect ? framerateSelect.value : 24) || 24;
         const bitrateKbps = Number(bitrateSlider ? bitrateSlider.value : 4000) || 4000;
@@ -1017,6 +1029,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     ]);
                 } catch (err) { /* checked below */ }
             }
+            if (!hasSource()) return;
             if (audioContext.state === 'running') {
                 audioInput = master;
                 audioIsSilent = false;
@@ -1052,6 +1065,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 audioContext: tapContext,
                 audioInput,
                 onEvent: (type, detail) => {
+                    if (!localPublisher || publisher !== localPublisher) return;
                     if (type === 'error') {
                         handlePublisherError(detail.message || 'The broadcast failed.');
                     } else if (type === 'audio-unavailable') {
@@ -1104,10 +1118,16 @@ document.addEventListener('DOMContentLoaded', () => {
         // Wait for the first accepted frame, but do not fail the broadcast if
         // it takes longer than this window: the pump is still running and the
         // later resolution below turns the badge Live when it arrives.
-        const confirmed = await Promise.race([
-            relayLive.then(() => true),
-            new Promise((resolve) => setTimeout(() => resolve(false), 12000))
-        ]);
+        // Stop and upload failure must unblock Start immediately, even when
+        // the old relay will never acknowledge a frame.
+        let timer;
+        const cancelled = new Promise(resolve => {
+            cancelRelayWait = () => resolve(false);
+            timer = setTimeout(cancelRelayWait, 12000);
+        });
+        const confirmed = await Promise.race([relayLive, cancelled]);
+        clearTimeout(timer);
+        cancelRelayWait = null;
         if (publisher !== localPublisher || !localPublisher.running) return;
         relayLive.then(() => {
             if (publisher === localPublisher && localPublisher.running) {
@@ -1165,6 +1185,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const keepSource = Boolean(options && options.keepSource);
         if (isTearingDown) return;
         isTearingDown = true;
+        if (cancelRelayWait) cancelRelayWait();
 
         try {
             stopStatsLoop();
@@ -1182,7 +1203,9 @@ document.addEventListener('DOMContentLoaded', () => {
 
             isPublishing = false;
             teardownAudioGraph();
-            if (!keepSource) {
+            if (keepSource) {
+                stopMicrophone();
+            } else {
                 teardownCapture();
                 updateSourceUi();
             }
@@ -1200,6 +1223,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // stopped here too: leaving it live would show a recording indicator after
     // the broadcast ended.
     function teardownCapture() {
+        if (cancelMicWait) cancelMicWait();
         if (displayStream) {
             displayStream.getTracks().forEach((track) => {
                 track.onended = null;
@@ -1207,6 +1231,12 @@ document.addEventListener('DOMContentLoaded', () => {
             });
             displayStream = null;
         }
+        stopMicrophone();
+    }
+
+    // Release the device independently of the preview and keep the operator's
+    // checkbox preference for a retry.
+    function stopMicrophone() {
         if (micStream) {
             micStream.getTracks().forEach((track) => {
                 try { track.stop(); } catch (err) { /* already stopped */ }
@@ -1304,6 +1334,7 @@ document.addEventListener('DOMContentLoaded', () => {
             setBusy(true, 'Starting the encoder… Allow microphone access if prompted.');
         }
 
+        const source = displayStream;
         const pending = navigator.mediaDevices.getUserMedia({
             audio: {
                 echoCancellation: false,
@@ -1321,10 +1352,12 @@ document.addEventListener('DOMContentLoaded', () => {
             stream = await Promise.race([
                 pending,
                 new Promise((resolve) => {
-                    timer = setTimeout(() => resolve(null), MIC_PERMISSION_TIMEOUT_MS);
+                    cancelMicWait = () => resolve(null);
+                    timer = setTimeout(cancelMicWait, MIC_PERMISSION_TIMEOUT_MS);
                 })
             ]);
         } catch (err) {
+            if (displayStream !== source || !hasSource()) return null;
             const name = (err && err.name) || '';
             if (name === 'NotAllowedError' || name === 'SecurityError') {
                 releaseMicrophone('Microphone permission was denied. The stream will publish without a mic.');
@@ -1336,6 +1369,7 @@ document.addEventListener('DOMContentLoaded', () => {
             return null;
         } finally {
             if (timer) clearTimeout(timer);
+            cancelMicWait = null;
             if (busy && !busy.hidden) setBusy(true, 'Starting the encoder…');
         }
 
@@ -1347,10 +1381,15 @@ document.addEventListener('DOMContentLoaded', () => {
             pending.then((late) => {
                 late.getTracks().forEach((track) => track.stop());
             }).catch(() => { /* denied late; nothing to stop */ });
+            if (displayStream !== source || !hasSource()) return null;
             releaseMicrophone('Microphone permission was not answered in time. Starting without a microphone; tick Microphone and start again to include audio.');
             return null;
         }
 
+        if (displayStream !== source || !hasSource()) {
+            stream.getTracks().forEach(track => track.stop());
+            return null;
+        }
         micStream = stream;
         return micStream;
     }
@@ -1455,14 +1494,15 @@ document.addEventListener('DOMContentLoaded', () => {
         const track = displayStream.getVideoTracks()[0];
         if (!track) return;
         const entry = RESOLUTION_MAP[resolutionSelect ? resolutionSelect.value : '1080'];
-        if (!entry) return; // "Match source" leaves the track alone.
-
         try {
             const fps = Number(framerateSelect ? framerateSelect.value : 24) || 24;
+            // Match source has no size constraints. Reapply the set to clear
+            // any cap left by the previous preset while keeping the FPS cap.
             await track.applyConstraints(captureConstraints(fps));
         } catch (err) {
             console.warn('[Studio] Could not apply the resolution constraint:', err);
-            showToast(`This source could not be forced to ${entry.width}×${entry.height}; it stays at the size the system chose.`, 'warning');
+            const size = entry ? `${entry.width}×${entry.height}` : 'its native size';
+            showToast(`The browser could not change this source to ${size}.`, 'warning');
         }
     }
 
@@ -1492,10 +1532,8 @@ document.addEventListener('DOMContentLoaded', () => {
         if (systemAudioCheckbox) {
             systemAudioCheckbox.addEventListener('change', () => {
                 systemAudioUserMuted = !systemAudioCheckbox.checked;
-                if (isPublishing) {
-                    showToast('System audio changes apply on the next broadcast; the level is live.', 'info');
-                }
                 applyGainValues();
+                refreshAudioHint();
             });
         }
     }
@@ -1549,9 +1587,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
                 try {
                     await requestMicrophone();
-                    if (!hasSource()) {
-                        throw new Error('The screen capture ended before the broadcast started.');
-                    }
+                    if (!hasSource()) return;
                     await startPublishing();
                 } catch (err) {
                     console.error('[Studio] Failed to start broadcasting:', err);
@@ -1561,6 +1597,7 @@ document.addEventListener('DOMContentLoaded', () => {
                         try { await active.stop(); } catch (stopErr) { /* already gone */ }
                     }
                     teardownAudioGraph();
+                    stopMicrophone();
                     isPublishing = false;
                     setBusy(false);
                     setStatus('error', 'Failed');
@@ -1569,7 +1606,9 @@ document.addEventListener('DOMContentLoaded', () => {
                     showToast(describeStartError(err), 'error');
                 } finally {
                     isStarting = false;
-                    refreshTransport();
+                    // Unlock controls without overwriting a relay wait or
+                    // failure message with the generic Live/Ready note.
+                    refreshTransport(transportNote && transportNote.textContent);
                 }
             });
         }
@@ -1613,6 +1652,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // than beforeunload because it fires on mobile and bfcache navigations.
 
     window.addEventListener('pagehide', () => {
+        if (cancelRelayWait) cancelRelayWait();
         // Best-effort and synchronous: an await here would not complete during
         // unload. The client's DELETE uses keepalive, and the relay also frees
         // the session when the upload socket closes.

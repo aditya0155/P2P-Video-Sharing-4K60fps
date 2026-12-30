@@ -14,7 +14,7 @@
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Orbitron:wght@500;600;700&family=Fira+Code:wght@400;500&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
-    <link rel="stylesheet" href="/streaming/studio.css?v=3.0.6">
+    <link rel="stylesheet" href="/streaming/studio.css?v=3.0.11">
 </head>
 <body>
     <div class="ambient-bg" aria-hidden="true">
@@ -177,9 +177,7 @@
                     </div>
 
                     <div class="studio-meter-bar-wrap">
-                        <!-- aria-hidden: studio.js rewrites the fill width every
-                             animation frame, so exposing it as a live value would
-                             flood assistive technology. -->
+                        <!-- Keep rapid meter updates out of screen-reader announcements. -->
                         <div class="studio-meter-bar" aria-hidden="true"><div class="studio-meter-bar-fill" id="outgoing-level" style="width:0%"></div></div>
                         <div class="studio-meter-scale" aria-hidden="true"><i></i><i></i><i></i></div>
                         <span class="studio-meter-bar-label">Outgoing mix</span>
@@ -291,7 +289,7 @@
 
     <!-- The ingest client defines window.StudioIngest, which studio.js uses.
          Classic scripts execute in order, so this must stay before studio.js. -->
-    <script src="/streaming/studio_ingest_client.js?v=3.0.6"></script>
-    <script src="/streaming/studio.js?v=3.0.6"></script>
+    <script src="/streaming/studio_ingest_client.js?v=3.0.11"></script>
+    <script src="/streaming/studio.js?v=3.0.11"></script>
 </body>
 </html>

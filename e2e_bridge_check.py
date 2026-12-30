@@ -12,9 +12,13 @@ With runOnAvailableRestart: false MediaMTX may never re-run the hook, which
 would silently lose all renditions for the second broadcast — a critical bug
 if real.
 """
+import array
 import json
+import math
 import os
 import socket
+import signal
+import tempfile
 import subprocess
 import sys
 import threading
@@ -35,6 +39,10 @@ FFMPEG = os.path.join(ROOT, "ffmpeg_win", "ffmpeg-n8.1-latest-win64-gpl-shared-8
 MEDIAMTX = os.path.join(ROOT, "mediamtx_win", "mediamtx.exe")
 
 
+FFMPEG = os.getenv("TEST_FFMPEG", FFMPEG)
+MEDIAMTX = os.getenv("TEST_MEDIAMTX", MEDIAMTX)
+
+
 def free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -42,22 +50,26 @@ def free_port():
 
 
 def kill_tree(pid):
+    if os.name != "nt":
+        # Each process below owns a fresh session including its hook children.
+        os.killpg(pid, signal.SIGTERM)
+        return
     subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
                    capture_output=True, timeout=15)
 
 
-def start_publisher(rtmp, duration=None):
+def start_publisher(rtmp, frequency, duration=None):
     args = [FFMPEG, "-hide_banner", "-loglevel", "warning",
          "-re", "-f", "lavfi", "-i", "testsrc2=size=640x480:rate=30",
-         "-f", "lavfi", "-i", "sine=frequency=1000:sample_rate=44100",
+         "-f", "lavfi", "-i", f"sine=frequency={frequency}:sample_rate=44100",
          "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
          "-pix_fmt", "yuv420p", "-g", "30", "-b:v", "2000k",
          "-c:a", "aac", "-b:a", "128k",
-         "-f", "flv", f"rtmp://127.0.0.1:{rtmp}/live",
-         *(["-t", str(duration)] if duration else [])]
+         *(["-t", str(duration)] if duration else []),
+         "-f", "flv", f"rtmp://127.0.0.1:{rtmp}/live"]
     return subprocess.Popen(
         args,
-        cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        cwd=ROOT, start_new_session=os.name != "nt", stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 LAST_API_ERROR = None
@@ -118,6 +130,29 @@ def wait_renditions(api, timeout_s, label, mtx=None, publisher=None):
     return False
 
 
+def verify_decoding(port, frequency, directory):
+    # Decode independently. A different tone for each reconnect rules out
+    # stale audio and a path which advertises Opus but carries silence.
+    audio = os.path.join(directory, f"decoded-{frequency}.pcm")
+    result = subprocess.run([
+        FFMPEG, "-hide_banner", "-loglevel", "error", "-rtsp_transport", "tcp",
+        "-analyzeduration", "500000", "-i", f"rtsp://127.0.0.1:{port}/live-h264",
+        "-map", "0:v:0", "-t", "2", "-f", "framecrc", "pipe:1",
+        "-map", "0:a:0", "-t", "2", "-ac", "1", "-ar", "48000", "-f", "s16le", audio,
+    ], capture_output=True, text=True, timeout=12, check=True)
+    frames = sum(line.startswith("0,") for line in result.stdout.splitlines())
+    with open(audio, "rb") as fp:
+        samples = array.array("h", fp.read())
+    if frames < 10 or len(samples) < 48000:
+        raise RuntimeError("missing audio or video from live-h264")
+    rms = math.sqrt(sum(n*n for n in samples) / len(samples))
+    hz = sum(x <= 0 < y for x, y in zip(samples, samples[1:])) * 48000 / len(samples)
+    print(f"[e2e] decoded {frames} video frames and {len(samples)} samples, "
+          f"tone {hz:.1f} Hz, RMS {rms:.0f}")
+    if rms < 100 or abs(hz - frequency) > frequency * .06:
+        raise RuntimeError("missing or incorrect test tone")
+
+
 def main():
     if not (os.path.isfile(FFMPEG) and os.path.isfile(MEDIAMTX)):
         print("SKIP: bundled binaries missing")
@@ -126,6 +161,7 @@ def main():
     assert node, "node required"
 
     rtsp, rtmp, api, srt = (free_port() for _ in range(4))
+    temp = tempfile.TemporaryDirectory()
     env = os.environ.copy()
     env.update({
         "MTX_APIADDRESS": f"127.0.0.1:{api}",
@@ -139,13 +175,15 @@ def main():
         "MTX_WEBRTC": "no",
         "MTX_RTSPTRANSPORTS": "tcp",
         # Bridge env (inherited by the runOnAvailable hook):
+        "BRIDGE_PID_FILE": os.path.join(temp.name, "bridge.pid"),
+        "BRIDGE_FFMPEG": FFMPEG,
         "RTSP_PORT": str(rtsp),
         "BRIDGE_RTMP_PORT": str(rtmp),
         "BRIDGE_API_BASE": f"http://127.0.0.1:{api}",
     })
 
     print(f"[e2e] starting MediaMTX (api={api} rtsp={rtsp} rtmp={rtmp})")
-    mtx = subprocess.Popen([MEDIAMTX, "mediamtx.yml"], cwd=ROOT, env=env,
+    mtx = subprocess.Popen([MEDIAMTX, "mediamtx.yml"], cwd=ROOT, env=env, start_new_session=os.name != "nt",
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     mtx_log = []
     threading.Thread(target=drain, args=(mtx.stdout, mtx_log), daemon=True).start()
@@ -162,37 +200,33 @@ def main():
             print("FAIL: MediaMTX API never came up")
             return 1
 
-        # --- Phase 1: first broadcast ---
-        print("[e2e] phase 1: publishing testsrc2 H264 + AAC to RTMP live")
-        publisher = start_publisher(rtmp, duration=9)
-        if not wait_renditions(api, 50, "phase 1", mtx=mtx, publisher=publisher):
-            return 1
-
-        # --- Phase 2: OBS stop, then start again ---
-        print("[e2e] phase 2: waiting for the graceful publish to end (OBS stop)")
-        try:
-            publisher.wait(timeout=20)
-        except subprocess.TimeoutExpired:
-            kill_tree(publisher.pid)
-        publisher = None
-        deadline = time.time() + 20
-        while time.time() < deadline:
-            snapshot = paths_snapshot(api)
-            live = snapshot.get("live", {})
-            if not (live.get("ready") or live.get("online")):
+        for cycle, frequency in enumerate((600, 1000, 1400), 1):
+            print(f"[e2e] broadcast {cycle} H264 + AAC, {frequency} Hz")
+            start = len(mtx_log)
+            publisher = start_publisher(rtmp, frequency, duration=12)
+            if not wait_renditions(api, 40, f"broadcast {cycle}", mtx=mtx, publisher=publisher):
+                for line in mtx_log[-40:]:
+                    print(line.decode("utf-8", "replace").rstrip())
+                return 1
+            verify_decoding(rtsp, frequency, temp.name)
+            commands = [line for line in mtx_log[start:] if b"[codec_bridge] starting:" in line]
+            if len(commands) != 1 or b"-c:v copy" not in commands[0]:
+                raise RuntimeError(f"unexpected bridge invocation: {commands}")
+            if cycle == 3:
                 break
-            time.sleep(0.5)
-        else:
-            print("WARN: live path never went offline; continuing anyway")
-        print("[e2e] phase 2: republishing (OBS start)")
-        publisher = start_publisher(rtmp)
-        ok = wait_renditions(api, 40, "phase 2 (second broadcast)", mtx=mtx, publisher=publisher)
-        if not ok:
-            print("E2E FAIL — the second broadcast lost its renditions")
-            print("=== MediaMTX output tail ===")
-            for line in mtx_log[-40:]:
-                print(line.decode("utf-8", "replace").rstrip())
-            return 1
+            if publisher.wait(timeout=20) != 0:
+                raise RuntimeError("synthetic publisher failed")
+            publisher = None
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                paths = paths_snapshot(api)
+                if paths and not any(paths.get(name, {}).get(flag)
+                                     for name in ("live", "live-h264")
+                                     for flag in ("ready", "online")):
+                    break
+                time.sleep(.25)
+            else:
+                raise RuntimeError("source or rendition remained live after stop")
         print("E2E OK — video-copy audio rescue verified end to end, no AV1 "
               "transcode, and the bridge re-fires across OBS stop/start")
         return 0
@@ -201,8 +235,13 @@ def main():
             if proc and proc.poll() is None:
                 try:
                     kill_tree(proc.pid)
-                except Exception:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                except ProcessLookupError:
                     pass
+        temp.cleanup()
 
 
 if __name__ == "__main__":

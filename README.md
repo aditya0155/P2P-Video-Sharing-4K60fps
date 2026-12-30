@@ -34,11 +34,20 @@ the same page through the tunnel: the browser encodes locally and posts the
 frames to the relay on the host, so a remote operator uploads the encoded stream
 instead of raw screen frames.
 
-The studio captures a screen, window or tab, encodes H.264 on the GPU with
-WebCodecs, and posts the encoded frames to the relay on the machine serving the
-page. The relay hands them to a bundled ffmpeg, which copies the video (no
-second encode), encodes the mixed system + microphone audio to Opus, and
-publishes RTSP to the same `live` path OBS uses. Defaults match the OBS profile:
+Studio captures a screen, window or tab and sends H.264 frames and 48 kHz
+stereo PCM to the host. FFmpeg converts the mixed audio to Opus and publishes
+to the same `live` path OBS uses. By default the relay encodes video again to
+enforce the selected bitrate when the browser ignores it.
+
+On a CPU-limited host with a reliable browser encoder, set
+`$env:STUDIO_VIDEO_MODE = "copy"` in PowerShell before running
+`.\start_host.ps1` to pass H.264 through unchanged. This saves one decode and
+encode but leaves bitrate control to the browser. Check the receiver bitrate
+and available uplink before using it. Remove the variable and restart the
+host to restore rate enforcement. This setting only affects browser Studio.
+Raw audio alone needs about 1.55 Mbps of upload bandwidth from remote Studio.
+
+Defaults match the OBS profile at
 1920x1080, 24 fps, CBR 4 Mbps, 1 s keyframes. The local preview is the raw capture, so watch the FPS and
 dropped-frame meters, not the preview. Encoding keeps running when you switch
 away from the studio tab. The ingest client drives its encoder from a tiny
@@ -155,6 +164,40 @@ SRT and WHIP ingest entries in the page are optional alternatives for OBS runnin
 The **studio relay is deliberately open to remote browsers**, but only to the studio page itself. A studio request must be same-origin (or a non-browser client that sends no `Origin` and no cross-site fetch marker) and must arrive either over loopback or through a proxy that adds a forwarded header. Cloudflare and Tailscale both add one; a DNS-rebinding page hits loopback with none, and its `Host`/`Origin` do not match, so it cannot borrow the remote allowance. Session creation is limited to three starts per client per ten seconds, and every frame batch and stop call still needs the random per-session token. `/stream-api/studio/capabilities` tells the page whether broadcasting is available and whether it is the host, without disclosing the checkout; `/stream-api/host-info` and the `X-Rydius-Served-From` diagnostic header remain host-only.
 
 ## Local checks
+
+Run `node --test streaming.test.js` for the queue, clock, transport and
+recovery regressions. For loopback measurements, use Chromium, Python with
+Playwright and aiortc, FFmpeg and MediaMTX 1.21.1 on PATH. Set
+`TEST_MEDIAMTX`, `TEST_FFMPEG` or `TEST_CHROME` to select local binaries.
+The bridge check defaults to the bundled Windows binaries, so set both
+media paths on other platforms. The following commands use a POSIX shell
+and create only synthetic media and temporary loopback services.
+
+```sh
+TEST_FFMPEG="$(command -v ffmpeg)" TEST_MEDIAMTX="$(command -v mediamtx)" python e2e_bridge_check.py
+python e2e_studio_synthetic.py --height 720 --seconds 15 --sync
+python e2e_studio_synthetic.py --height 2160 --seconds 15 --sync
+python e2e_studio_synthetic.py --height 720 --seconds 12 --faults
+python e2e_studio_synthetic.py --height 720 --seconds 14 --disrupt
+STUDIO_VIDEO_MODE=copy python e2e_studio_synthetic.py --height 2160 --seconds 20 --replay 18
+```
+
+Compare runs sequentially with the same host, settings and source.
+The live test drives Studio controls and counts WebCodecs callbacks and
+independently decoded WHEP frames. Receiver arrival times include jitter
+buffering and decode. A positive marker delta means the visual marker
+arrived after its tone. Check the number of matches before interpreting
+the span. These checks cannot establish physical speaker or display sync.
+Replay sends a repeated pre-encoded GOP in bursts and bypasses capture.
+The fault check loses a request, resets a completed POST and holds another
+response open and black-holes a POST before it reaches the server. The disruption check resizes the source and suppresses
+encoder callbacks to exercise recovery.
+
+Studio requests a 50 ms audio render buffer to protect PCM timing during
+video load. The browser chooses the actual latency. The local audio graph
+is muted and still sends 10 ms PCM packets. On hosts reporting one or two
+available CPUs, the x264 path limits parallel decoding and filtering to
+one thread each to avoid extra frame buffering.
 
 Run `python run_tests.py` from this folder (Node.js must be on PATH). The suite covers:
 

@@ -1,0 +1,148 @@
+"""Studio UI with synthetic tracks and a controllable publisher. Requires Playwright."""
+import os
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from playwright.sync_api import sync_playwright, expect
+
+ROOT = Path(__file__).resolve().parent
+URL = 'http://127.0.0.1/streaming/studio'
+
+
+def serve(route):
+    path = urlsplit(route.request.url).path
+    if not route.request.url.startswith('http://127.0.0.1/'):
+        return route.abort()
+    if path == '/stream-api/studio/capabilities':
+        return route.fulfill(json={'broadcast': True, 'host': True})
+    if path == '/stream-api/v3/paths/list':
+        return route.fulfill(json={'items': []})
+    if path == '/streaming/studio':
+        return route.fulfill(path=ROOT / 'studio.html')
+    if path in ['/streaming/' + f for f in ('studio.js', 'studio.css', 'studio_ingest_client.js')]:
+        return route.fulfill(path=ROOT / path.split('/')[-1])
+    return route.abort()
+
+
+SETUP = """() => {
+    window.pubs = [];
+    navigator.mediaDevices.getDisplayMedia = async () => {
+        const canvas = document.createElement('canvas');
+        canvas.getContext('2d').fillRect(0,0,30,30);
+        window.source = canvas.captureStream(30).getVideoTracks()[0];
+        return new MediaStream([source]);
+    };
+    navigator.mediaDevices.getUserMedia = async () => {
+        window.mic = new AudioContext().createMediaStreamDestination().stream.getAudioTracks()[0];
+        if (window.delayMic) await new Promise(resolve => { window.grant = resolve; });
+        return new MediaStream([mic]);
+    };
+    StudioIngest.createPublisher = opts => {
+        const pub = {opts, stops:0, running:false, audioEnabled:false,
+            async start() {
+                if (window.rejectStart) throw new Error('Synthetic encoder refusal');
+                this.running = true;
+            },
+            async stop() { this.running = false; this.stops++; },
+            getStats() { return {}; }
+        };
+        pubs.push(pub);
+        return pub;
+    };
+}"""
+
+
+def main():
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(executable_path=os.getenv('CHROMIUM_PATH'))
+        page = browser.new_page()
+        page.set_default_timeout(3000)
+        errors = []
+        page.on('pageerror', lambda error: errors.append(str(error)))
+        page.route('**/*', serve)
+        page.goto(URL)
+        page.evaluate(SETUP)
+        start = page.locator('#btn-start')
+        pick = page.locator('#btn-pick-source')
+        stop = page.locator('#btn-stop')
+        badge = page.locator('#studio-status-text')
+        mic = page.locator('#chk-mic')
+        page.locator('#sel-framerate').select_option('30')
+        pick.click()
+        start.click()
+        expect(stop).to_be_visible()
+        page.evaluate("pubs[0].opts.onEvent('error',{message:'Upload interrupted'})")
+        expect(badge).to_have_text('Failed')
+        expect(start).to_be_enabled(timeout=1000)
+        assert page.evaluate("mic.readyState === 'ended' && source.readyState === 'live'")
+        expect(mic).to_be_checked()
+        expect(page.locator('#sel-framerate')).to_have_value('30')
+        expect(page.locator('#studio-toast-text')).to_have_text('Upload interrupted')
+        start.click()
+        expect(stop).to_be_visible()
+        page.evaluate("""() => {
+            pubs[0].opts.onEvent('relay-live');
+            pubs[0].opts.onEvent('error',{message:'obsolete'});
+            pubs[1].opts.onEvent('relay-live');
+        }""")
+        expect(badge).to_have_text('Live', timeout=1000)
+        assert page.evaluate('pubs.map(p=>p.stops)') == [1, 0]
+        stop.click()
+        expect(pick).to_be_enabled(timeout=1000)
+        expect(badge).to_have_text('Stopped')
+        pick.click()
+        start.click()
+        expect(stop).to_be_visible()
+        end = "source.stop(); source.dispatchEvent(new Event('ended'))"
+        page.evaluate(end)
+        expect(pick).to_be_enabled(timeout=1000)
+        expect(badge).to_have_text('Stopped')
+        expect(start).to_be_disabled()
+        pick.click()
+        page.evaluate('window.delayMic = true')
+        start.click()
+        page.wait_for_function('!!window.grant', timeout=2000)
+        page.evaluate(end)
+        expect(pick).to_be_enabled(timeout=1000)
+        page.evaluate('grant()')
+        page.wait_for_function("mic.readyState === 'ended'", timeout=1000)
+        expect(badge).to_have_text('Stopped')
+        expect(mic).to_be_checked()
+        assert page.evaluate('pubs.map(p=>p.stops)') == [1, 1, 1]
+        page.evaluate('window.delayMic = false; window.rejectStart = true')
+        pick.click()
+        start.click()
+        expect(badge).to_have_text('Failed')
+        expect(start).to_be_enabled()
+        expect(mic).to_be_checked()
+        assert page.evaluate("mic.readyState === 'ended' && source.readyState === 'live'")
+        page.evaluate('window.rejectStart = false')
+        start.click()
+        expect(stop).to_be_visible()
+        expect(badge).to_have_text('Connecting')
+        page.evaluate("pubs[4].opts.onEvent('relay-live')")
+        expect(badge).to_have_text('Live')
+        stop.click()
+        expect(badge).to_have_text('Stopped')
+        assert page.evaluate('pubs.map(p=>p.stops)') == [1, 1, 1, 1, 1]
+        assert page.evaluate('pubs.every(p=>p.opts.fps === 30)')
+        # Trigger only the first-frame deadline. A delayed ACK must still work.
+        page.evaluate('''() => {
+            const schedule = window.setTimeout;
+            window.setTimeout = (fn, ms, ...args) => schedule(fn, ms === 12000 ? 25 : ms, ...args);
+        }''')
+        pick.click()
+        start.click()
+        expect(badge).to_have_text('Waiting for relay')
+        expect(page.locator('#transport-note')).to_contain_text('has not received frames', timeout=500)
+        page.evaluate("pubs[5].opts.onEvent('relay-live')")
+        expect(badge).to_have_text('Live')
+        stop.click()
+        expect(badge).to_have_text('Stopped')
+        assert not errors, errors
+        browser.close()
+        print('Studio failure, immediate retry, stale events, stop and capture loss passed')
+
+
+if __name__ == '__main__':
+    main()

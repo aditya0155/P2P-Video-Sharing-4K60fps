@@ -56,6 +56,9 @@
     const AUDIO_CHANNELS = 2;
     const AUDIO_FRAME_SAMPLES = 480;       // 10 ms, the Opus frame size
     const AUDIO_FRAME_BYTES = AUDIO_FRAME_SAMPLES * AUDIO_CHANNELS * 2;
+    // The uplink carries stereo PCM plus framing. Opus compression happens
+    // on the host and cannot pay for these bytes on a remote connection.
+    const PCM_BYTES_PER_SEC = (AUDIO_FRAME_BYTES + HEADER_BYTES) * AUDIO_RATE / AUDIO_FRAME_SAMPLES;
 
     const KEYFRAME_INTERVAL_MS = 1000;
     // One queued chunk is already ~100 ms of latency at a keyframe. Dropping
@@ -268,9 +271,10 @@
         return uploadBytesPerSec * 8 * 0.75;
     }
 
-    function adaptiveEncoderBitrate(requestedBitrate, currentBitrate, uploadBytesPerSec) {
-        const cap = sustainableBitrate(uploadBytesPerSec);
-        if (cap <= 0) return currentBitrate;
+    function adaptiveEncoderBitrate(requestedBitrate, currentBitrate, uploadBytesPerSec, audio = false) {
+        const total = sustainableBitrate(uploadBytesPerSec);
+        if (total <= 0) return currentBitrate;
+        const cap = total - (audio ? PCM_BYTES_PER_SEC * 8 : 0);
         if (cap < currentBitrate) {
             // Never let a "lowering" RAISE the bitrate. The shared
             // MIN_ENCODER_BITRATE floor (500 kbps) is above a legitimately
@@ -458,7 +462,9 @@
             async takeBatch(maxBytes, delayMs, wait) {
                 const first = await this.shift();
                 if (!first) return null;
-                if (delayMs > 0) {
+                // Coalesce only an empty pipeline. Another frame already
+                // waiting means the last POST supplied the batching delay.
+                if (delayMs > 0 && !items.length && first.data.byteLength < maxBytes && !closed) {
                     if (typeof wait === 'function') {
                         await wait(delayMs);
                     } else {
@@ -511,6 +517,9 @@
             this.encoder = null;
             this.canvas = null;
             this.context2d = null;
+            this.nativeRetryAt = 0;
+            this.captureMissingSince = null;
+            this.captureSkipped = 0;
             this.timer = null;
             this.statusTimer = null;
             this.heartbeat = null;
@@ -527,17 +536,15 @@
             this.running = false;
             this.stopping = false;
             this.startedAt = 0;
-            this.lastTickAt = 0;
             // Fractional frame credit. The heartbeat ticks faster than the
             // requested frame rate; encoding on every tick would push more
             // frames than the stream declares. This accumulator spends one
             // credit per encoded frame so the wire rate matches the rate.
-            this.frameBudget = 0;
+            this.lastVideoSlot = -1;
             this.lastKeyAt = 0;
             this.forceKeyframe = false;
             this.lastForcedKeyAt = -Infinity;
             this.frameIndex = 0;
-            this.lastTimestampUs = 0;
             this.keyframes = 0;
             this.videoChunks = 0;
             this.audioChunks = 0;
@@ -554,8 +561,23 @@
             // tick free-run during that encode fills the queue with frames
             // that are then skipped before the stream has even started.
             this.encoderWarm = false;
+            this.awaitingKey = false;
+            this.encodeDelayMs = 0;
+            this.overloaded = false;
+            this.directFrames = 0;
+            this.pendingTimestamps = [];
+            this.lastOutputAt = 0;
+            this.waitingSince = null;
+            this.encoderRestarts = 0;
+            this.restartLocked = false;
+            this.recoveryHealthySince = null;
+            this.recoveryFrames = 0;
             this.serverDropped = 0;
             this.audioOpen = false;
+            this.audioOriginUs = null;
+            this.lastPcmAt = null;
+            this.audioProcessorFailed = false;
+            this.audioPreroll = [];
             this.lastStatus = null;
             this.statusFailures = 0;
             this.statusPolling = false;
@@ -573,6 +595,11 @@
             this.uploadWindowBytes = 0;
             this.uploadWindowMs = 0;
             this.uploadSamples = 0;
+            this.uploadRetries = 0;
+            this.recoveredAcks = 0;
+            this.idleRetries = 0;
+            this.pendingAck = null;
+            this.pendingRate = null;
             this.lastAdaptAt = 0;
             this.lastRaiseAt = 0;
             this.relayLive = false;
@@ -619,21 +646,52 @@
         }
 
         _onChunk(chunk) {
-            const { framed, isKey } = videoFrameMessage(chunk);
-            const length = chunk.byteLength;
-
+            if (!this.running) return;
+            this.lastOutputAt = performance.now();
+            while (this.pendingTimestamps.length && this.pendingTimestamps[0] <= chunk.timestamp) {
+                this.pendingTimestamps.shift();
+            }
+            this.waitingSince = this.pendingTimestamps.length ? this.lastOutputAt : null;
+            const isKey = chunk.type === 'key';
+            const age = Math.max(0, performance.now() - this.startedAt - chunk.timestamp / 1000);
+            // A keyframe spike can fill a healthy GPU queue briefly. Only
+            // shrink the queue when output actually trails the media clock.
+            this.encodeDelayMs += (age - this.encodeDelayMs) * 0.2;
+            if (this.encodeDelayMs > 180) this.overloaded = true;
+            if (this.encodeDelayMs < 70) this.overloaded = false;
+            if (this.restartLocked) {
+                // Re-arm after a sustained minute of successful output, not
+                // just a single callback between consecutive device hangs.
+                if (this.recoveryHealthySince === null || this.lastOutputAt - this.recoveryLastAt > 1500) {
+                    this.recoveryHealthySince = this.lastOutputAt;
+                    this.recoveryFrames = 0;
+                }
+                this.recoveryLastAt = this.lastOutputAt;
+                if (++this.recoveryFrames >= 60 && this.lastOutputAt - this.recoveryHealthySince >= 60000) {
+                    this.restartLocked = false;
+                }
+            }
             this.encoderWarm = true;
             this.videoChunks += 1;
-            this.videoBytes += length;
+            this.videoBytes += chunk.byteLength;
             if (isKey) this.keyframes += 1;
-            this._enqueue(framed, 'video');
+            if (this.awaitingKey && !isKey) {
+                this.droppedVideo += 1;
+                return;
+            }
+            if (!this._enqueue(videoFrameMessage(chunk).framed, 'video')) {
+                this.awaitingKey = true;
+                return;
+            }
+            this.awaitingKey = false;
 
-            // Audio is deliberately held until the first video frame exists on
-            // the wire. ffmpeg normalises each input's first timestamp to zero,
-            // so starting the PCM earlier than the video would play audio
-            // slightly ahead of the picture for the whole broadcast.
+            // FFmpeg zeroes both inputs independently. Start PCM at video
+            // CAPTURE, not at encoder output, which may be hundreds of ms
+            // later on a cold GPU. Keep video first on the wire.
             if (!this.audioOpen) {
                 this.audioOpen = true;
+                for (const message of this.audioPreroll) this._sendPcm(message);
+                this.audioPreroll.length = 0;
                 this.emit('first-frame', {});
             }
         }
@@ -643,14 +701,47 @@
             this._fail(`The H.264 encoder failed: ${message}`);
         }
 
-        // Produces the frame to encode. The capture is drawn into a fixed
-        // canvas so scaling and letterboxing happen once, on the GPU, and the
-        // encoder always receives a frame of exactly the configured size.
+        // A matching native surface needs no staging buffer. Allocate the
+        // 4K RGBA canvas only when scaling, letterboxing or falling back.
+        _ensureCanvas() {
+            if (this.context2d) return;
+            this.canvas = new global.OffscreenCanvas(this.width, this.height);
+            this.context2d = this.canvas.getContext('2d', { alpha: false, desynchronized: true });
+            if (!this.context2d) {
+                throw new Error('Could not create the video canvas.');
+            }
+            this.context2d.imageSmoothingEnabled = true;
+            this.context2d.imageSmoothingQuality = 'medium';
+            this.context2d.fillStyle = '#000';
+            this.context2d.fillRect(0, 0, this.width, this.height);
+        }
+
         _frameForEncode(timestamp, duration) {
             const video = this.video;
             const sourceWidth = video ? video.videoWidth : 0;
             const sourceHeight = video ? video.videoHeight : 0;
-            if (!sourceWidth || !sourceHeight) return null;
+            if (!sourceWidth || !sourceHeight || video.readyState < 2) return null;
+
+            // When capture and output match, retain the browser's native
+            // video surface. Avoid an extra YUV -> RGB -> YUV round trip.
+            if (sourceWidth === this.width && sourceHeight === this.height && !this.canvasOnly
+                    && timestamp >= this.nativeRetryAt) {
+                try {
+                    const native = new global.VideoFrame(video, { timestamp, duration });
+                    if (native.timestamp === timestamp && native.displayWidth === this.width
+                            && native.displayHeight === this.height && !native.rotation) {
+                        this.directFrames++;
+                        return native;
+                    }
+                    native.close();
+                    this.canvasOnly = true;
+                } catch (error) {
+                    // A transient unreadable frame during a monitor switch
+                    // must not permanently force a full-frame RGB conversion.
+                    if (error?.name === 'InvalidStateError') this.nativeRetryAt = timestamp + 250000;
+                    else this.canvasOnly = true;
+                }
+            }
 
             // Letterbox into the fixed output canvas. Sharing a window with a
             // different aspect ratio must not stretch it, and the black bars
@@ -661,6 +752,7 @@
             const x = Math.floor((this.width - drawWidth) / 2);
             const y = Math.floor((this.height - drawHeight) / 2);
 
+            this._ensureCanvas();
             const ctx = this.context2d;
             if (x !== 0 || y !== 0) {
                 ctx.fillStyle = '#000';
@@ -678,76 +770,139 @@
             return new global.VideoFrame(this.canvas, { timestamp, duration });
         }
 
+        _openEncoder(config) {
+            const encoder = new global.VideoEncoder({
+                output: chunk => {
+                    if (encoder === this.encoder) this._onChunk(chunk);
+                },
+                error: err => {
+                    if (encoder === this.encoder) this._onEncoderError(err);
+                }
+            });
+            this.encoder = encoder;
+            encoder.configure(config);
+        }
+
+        // A wedged hardware codec can accept requests indefinitely without
+        // delivering output. Recovery probes must not extend this deadline.
+        _recoverEncoder() {
+            if (this.restartLocked) {
+                this._fail('H.264 output stalled again after restarting the encoder.');
+                return;
+            }
+            this.encoderRestarts++;
+            this.restartLocked = true;
+            this.recoveryHealthySince = null;
+            this.pendingRate = null;
+            const old = this.encoder;
+            this.encoder = null;
+            try { old.close(); } catch (_) { /* already closed */ }
+            this.pendingTimestamps.length = 0;
+            this.waitingSince = null;
+            this.encoderWarm = false;
+            this.forceKeyframe = true;
+            try {
+                this._openEncoder(this.encoderConfig);
+            } catch (err) {
+                this._onEncoderError(err);
+            }
+        }
+
         _tick() {
             if (!this.running) return;
             const now = performance.now();
-            const interval = 1000 / this.fps;
-            const elapsed = now - this.lastTickAt;
-            // Credit every elapsed millisecond. The heartbeat runs at half a
-            // frame interval, so some turns arrive before a frame is due; those
-            // turns must still advance the clock, otherwise the time between
-            // them is discarded and the stream settles well below the requested
-            // rate.
-            this.lastTickAt = now;
+            const latestSlot = Math.floor(Math.max(0, now - this.startedAt) * this.fps / 1000);
+            const elapsedSlots = latestSlot - this.lastVideoSlot;
+            if (elapsedSlots < 1) return;
 
-            // Credit is capped at two frames so a tab that was frozen for
-            // seconds resumes with a short catch-up, not a burst that blows
-            // through the bitrate for the next half second.
-            this.frameBudget = Math.min(2, this.frameBudget + (elapsed / interval));
-            if (this.frameBudget < 1) return;
-
+            // The relay cannot produce the configured A/V stream without
+            // PCM. Do not leave the host reporting Live on video traffic alone.
+            if (this.audioEnabled && (this.audioProcessorFailed ||
+                    (this.lastPcmAt !== null && now - this.lastPcmAt > 5000))) {
+                this._fail('Audio capture stopped. Restart the broadcast or select video only.');
+                return;
+            }
+            // Give a warm codec two 750 ms probe windows. Preserve the
+            // cold-start allowance for slow devices and growing encode lag.
+            const stallMs = this.encoderWarm
+                ? Math.min(3000, Math.max(1500, 6 * this.encodeDelayMs)) : 3000;
+            if (this.waitingSince !== null && now - this.waitingSince >= stallMs) {
+                this._recoverEncoder();
+                return;
+            }
             const encoder = this.encoder;
             if (!encoder || encoder.state !== 'configured') return;
-            if (!this.encoderWarm && encoder.encodeQueueSize > 0) {
-                // The first keyframe is still encoding. Waiting for it keeps
-                // the queue empty at the start; the frames held back here are
-                // before the stream is live, so they are not counted as drops.
-                this.frameBudget = 0;
-                return;
+            this.lastVideoSlot = latestSlot;
+            if (this.pendingRate) {
+                const {target, until} = this.pendingRate;
+                // Submission queue depth excludes work inside hardware.
+                // Allow a short drain for a congested uplink only. Never
+                // hold capture indefinitely waiting for a lost callback.
+                if (now > until) {
+                    this.pendingRate = null;
+                } else if (this.pendingTimestamps.length || encoder.encodeQueueSize) {
+                    if (target < this.bitrate) {
+                        this.encoderSkipped += elapsedSlots;
+                        return;
+                    }
+                } else {
+                    this.pendingRate = null;
+                    this._commitRate(target, now);
+                }
             }
-            if (encoder.encodeQueueSize > ENCODER_QUEUE_LIMIT) {
-                // The encoder is behind. Skipping a frame here does not break
-                // the bitstream (nothing was encoded), it just drops a slot.
-                // Do not preserve old frame credit: spending it later would
-                // emit a burst into the same queue that was already full.
-                // Count it: this is the drop a viewer sees when the encoder
-                // cannot keep up, and it is otherwise invisible to the studio.
-                this.encoderSkipped += 1;
-                this.frameBudget = 0;
-                return;
+            // encodeQueueSize counts requests awaiting submission, excluding
+            // the codec's internal pipeline. Bound the latter by output PTS.
+            // A lost callback must not deadlock the gate: periodically allow
+            // one recovery key and retire unacknowledged timestamps.
+            const pendingLimit = !this.encoderWarm ? 1 : (this.overloaded ? 2 : ENCODER_QUEUE_LIMIT + 2);
+            if (this.pendingTimestamps.length >= pendingLimit) {
+                if (now - this.lastOutputAt < 750) {
+                    this.encoderSkipped += elapsedSlots;
+                    return;
+                }
+                this.forceKeyframe = true;
+                this.pendingTimestamps.length = 0;
             }
-            // Emit EVERY whole credit this tick earned. The heartbeat is a
-            // timer, and Windows rounds short intervals to ~15.6ms (longer in
-            // a background tab). Emitting exactly one frame per tick while the
-            // credit is capped at 2 permanently discarded the surplus: a 60fps
-            // stream collapsed to ~32-50fps whenever the timer slipped, with
-            // no way to catch up. Two frames per turn is the credit cap, so
-            // this can never burst more than one frame interval of catch-up.
-            const dueFrames = Math.min(2, Math.floor(this.frameBudget));
-            this.frameBudget -= dueFrames;
 
-            const duration = Math.round(1000000 / this.fps);
-            // Wall-clock media time, not frameIndex * duration. If a slot is
-            // skipped because the encoder or the capture was behind, the next
-            // frame's timestamp must jump by the real elapsed time. Compressing
-            // it would make the relay's paced timeline run slower than the
-            // clock and accumulate latency until it starts dropping frames.
-            // Frames emitted together still get distinct, evenly spaced media
-            // times so the relay never writes two of them on one clock tick.
-            const wallUs = Math.round((now - this.startedAt) * 1000);
-            for (let i = 0; i < dueFrames; i++) {
+            // Shed work BEFORE encoding. Skipping an input preserves the
+            // reference chain, dropping an encoded delta does not.
+            if (this.queue.bytes > this._videoQueueLimit()) {
+                this.encoderSkipped += elapsedSlots;
+                return;
+            }
+            if (this.awaitingKey && now - this.lastKeyAt >= 200) this._requestKeyframe();
+            const dueFrames = this.frameIndex === 0 || this.overloaded ? 1 : Math.min(2, elapsedSlots);
+            if (this.encoderWarm) this.encoderSkipped += elapsedSlots - dueFrames;
+            const frameUs = 1000000 / this.fps;
+            // Late ticks can catch up one frame. Older missed slots remain
+            // gaps in the media timeline instead of shifting every later frame.
+            for (let slot = latestSlot - dueFrames + 1; slot <= latestSlot; slot++) {
                 if (!this.running) return;
-                // A late timer can push the encoder queue over its limit
-                // halfway through the catch-up. Stop rather than deepen it.
-                if (encoder.encodeQueueSize > ENCODER_QUEUE_LIMIT) {
-                    this.encoderSkipped += Math.max(0, dueFrames - i);
+                if (this.pendingTimestamps.length >= pendingLimit
+                        || encoder.encodeQueueSize >= (this.overloaded ? 2 : ENCODER_QUEUE_LIMIT)) {
+                    this.encoderSkipped += latestSlot - slot + 1;
                     break;
                 }
-                const slotUs = wallUs - (dueFrames - 1 - i) * duration;
-                const timestamp = Math.max(this.lastTimestampUs + 1, slotUs + 1);
-                this.lastTimestampUs = timestamp;
-                const frame = this._frameForEncode(timestamp, duration);
-                if (!frame) continue;
+                const slotUs = Math.round(slot * frameUs);
+                const timestamp = slotUs + 1;
+                const duration = Math.round((slot + 1) * frameUs) - slotUs;
+                let frame;
+                try {
+                    frame = this._frameForEncode(timestamp, duration);
+                } catch (error) {
+                    this._fail(`Could not prepare a video frame: ${error.message || error}`);
+                    return;
+                }
+                if (!frame) {
+                    this.captureSkipped++;
+                    if (this.captureMissingSince === null) this.captureMissingSince = now;
+                    if (now - this.captureMissingSince >= 5000) {
+                        this._fail('Screen capture stopped delivering readable video frames.');
+                        return;
+                    }
+                    continue;
+                }
+                this.captureMissingSince = null;
                 const keyFrame = this.forceKeyframe
                     || this.frameIndex === 0
                     || (now - this.lastKeyAt) >= KEYFRAME_INTERVAL_MS;
@@ -756,6 +911,13 @@
                     this.lastKeyAt = now;
                 }
                 try {
+                    if (!this.pendingTimestamps.length) this.lastOutputAt = now;
+                    if (this.audioEnabled && this.audioOriginUs === null) {
+                        this.lastPcmAt = now;
+                        this.audioOriginUs = Math.round(this.audioContext.currentTime * 1e6);
+                    }
+                    if (this.waitingSince === null) this.waitingSince = now;
+                    this.pendingTimestamps.push(timestamp);
                     encoder.encode(frame, { keyFrame });
                 } catch (err) {
                     this._fail(`Could not encode a frame: ${(err && err.message) || err}`);
@@ -941,14 +1103,27 @@
             this.uploadWindowMs = 0;
             this.batchBytes = adaptiveBatchBytes(this.uploadRate);
 
+            // A small, uncongested POST measures round-trip overhead, not
+            // available bandwidth. Require actual backlog before downshifting.
             if (now - this.lastAdaptAt < ADAPT_MIN_INTERVAL_MS) return;
             const next = adaptiveEncoderBitrate(
-                this.requestedBitrate, this.bitrate, this.uploadRate);
+                this.requestedBitrate, this.bitrate, this.uploadRate, this.audioEnabled);
+            this.pendingRate = null;
             if (next === this.bitrate) return;
             const lowering = next < this.bitrate;
+            if (lowering && this.queue.bytes < Math.min(this._videoQueueLimit() / 2,
+                    (this.bitrate / 8 + (this.audioEnabled ? PCM_BYTES_PER_SEC : 0)) * 0.15)) return;
             // Lower quickly, raise slowly: a brief tunnel burst must not push
             // the encoder back over the link and start the queue growing again.
             if (!lowering && now - this.lastRaiseAt < ADAPT_RAISE_INTERVAL_MS) return;
+            if (this.pendingTimestamps.length || this.encoder?.encodeQueueSize) {
+                this.pendingRate = {target: next, until: now + (lowering ? 100 : 500)};
+                return;
+            }
+            this._commitRate(next, now);
+        }
+
+        _commitRate(next, now) {
             if (!this._setEncoderBitrate(next)) return;
             this.lastAdaptAt = now;
             // A raise is paced from the last change, so a brief high sample
@@ -968,7 +1143,7 @@
             // link the adaptation was meant to help. Wait for an idle encoder;
             // _noteUpload leaves lastAdaptAt alone when this returns false, so
             // the very next sample retries instead of latching a stale target.
-            if (encoder.encodeQueueSize > 0) return false;
+            if (this.pendingTimestamps.length || encoder.encodeQueueSize > 0) return false;
             try {
                 encoder.configure(Object.assign({}, this.encoderConfig, { bitrate }));
             } catch (err) {
@@ -989,10 +1164,12 @@
         // HTTP. Awaiting the response before composing the next batch is the
         // backpressure loop.
         async _pump() {
+            const sequenced = this.session.sequenced === true;
+            let batchId = 0;
             while (this.running && this.session) {
                 const batch = await this.queue.takeBatch(
                     this.batchBytes, BATCH_DELAY_MS, () => this._waitForBatchDelay(BATCH_DELAY_MS));
-                if (!batch) return;
+                if (!batch || !this.running || !this.session) return;
 
                 const blob = new global.Blob(batch.map((item) => item.data));
                 const abort = new AbortController();
@@ -1005,14 +1182,60 @@
                 }, BATCH_TIMEOUT_MS);
 
                 let response;
+                let text;
+                let accepted;
+                const pending = sequenced ? {batch:batchId, frames:batch.length, startedAt, abort} : null;
+                // Keep the original 30 s cancellation deadline across every
+                // attempt. Only the initial request may be cut short by an
+                // independent report that the server is waiting for it.
+                if (pending && typeof AbortSignal.any === 'function') {
+                    const transferMs = this.uploadRate ? 1000 * blob.size / this.uploadRate : 0;
+                    pending.checkAfter = startedAt + Math.max(this.remote ? 4000 : 200, 4 * transferMs);
+                    pending.firstAttempt = new AbortController();
+                }
+                this.pendingAck = pending;
+                const suffix = sequenced ? `&batch=${batchId}` : '';
                 try {
-                    response = await fetch(this.session.ingestUrl, {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/octet-stream' },
-                        body: blob,
-                        cache: 'no-store',
-                        signal: abort.signal
-                    });
+                    // Legacy hosts cannot deduplicate a lost acknowledgement.
+                    // Retry only after explicit negotiation, within the same
+                    // deadline, and never advance the queue without an ACK.
+                    for (let attempt = 0; ; attempt++) {
+                        if (!this.running) return;
+                        if (pending?.confirmed) break;
+                        if (abort.signal.aborted) throw new Error('Upload aborted');
+                        try {
+                            response = await fetch(this.session.ingestUrl + suffix, {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/octet-stream' },
+                                body: blob,
+                                cache: 'no-store',
+                                signal: attempt === 0 && pending?.firstAttempt
+                                    ? AbortSignal.any([abort.signal, pending.firstAttempt.signal])
+                                    : abort.signal
+                            });
+                            text = await response.text();
+                            if (!this.running || this.stopping) return;
+                            if ([408, 425, 502, 503, 504].includes(response.status)
+                                    && sequenced && attempt < 3) {
+                                throw new Error(`Temporary relay response ${response.status}`);
+                            }
+                            if (response.ok && sequenced) {
+                                accepted = JSON.parse(text);
+                                if (accepted.batch !== batchId || accepted.frames !== batch.length) {
+                                    throw new Error('Invalid upload acknowledgement.');
+                                }
+                            }
+                            break;
+                        } catch (err) {
+                            if (pending?.confirmed) break;
+                            if (!sequenced || attempt >= 3 || abort.signal.aborted) throw err;
+                            if (!this.running || this.stopping) return;
+                            pending.firstAttempt = null;
+                            this.uploadRetries++;
+                            await new Promise(resolve => setTimeout(resolve, 100 * 2 ** attempt));
+                            if (timedOut) throw err;
+                        }
+                    }
                 } catch (err) {
                     if (!this.running || this.stopping) return;
                     this._fail(timedOut
@@ -1023,10 +1246,17 @@
                 } finally {
                     clearTimeout(timeout);
                     if (this.pumpAbort === abort) this.pumpAbort = null;
+                    if (this.pendingAck === pending) this.pendingAck = null;
                 }
 
-                let text = '';
-                try { text = await response.text(); } catch (err) { /* connection died */ }
+                if (pending?.confirmed) {
+                    // The server committed the exact batch, but the response
+                    // was stranded. Don't count the wait as link throughput.
+                    this.recoveredAcks++;
+                    batchId++;
+                    this._markRelayLive();
+                    continue;
+                }
                 if (!response.ok) {
                     let detail = text;
                     try { detail = JSON.parse(text).error || text; } catch (err) { /* plain text */ }
@@ -1035,9 +1265,11 @@
                     return;
                 }
 
-                this._noteUpload(blob.size, performance.now() - startedAt);
-                let accepted = null;
-                try { accepted = JSON.parse(text); } catch (err) { /* older relay */ }
+                if (!pending?.stalled) this._noteUpload(blob.size, performance.now() - startedAt);
+                if (sequenced) batchId++;
+                else {
+                    try { accepted = JSON.parse(text); } catch (err) { /* older relay */ }
+                }
                 if (accepted && Number(accepted.frames) > 0) this._markRelayLive();
                 // The relay reports a broken reference chain on the batch
                 // response itself. Waiting for the 900ms status poll used to
@@ -1117,33 +1349,84 @@
             this.audioNode = node;
             this.audioSink = sink;
 
-            node.port.onmessage = (event) => {
-                const message = event.data;
-                if (!message || message.format !== 's16le' || !message.buffer) return;
-                if (!this.audioOpen || !this.running) return;
-                const payload = new Uint8Array(message.buffer);
-                if (payload.byteLength !== AUDIO_FRAME_BYTES) return;
-                this.audioChunks += 1;
-                this.audioBytes += payload.byteLength;
-                // The PCM timestamp is advisory (ffmpeg derives audio time from
-                // the sample count), but keeping the header uniform means the
-                // relay never needs a special case.
-                this._enqueue(frameMessage(AUDIO, payload, message.timestamp), 'audio');
+            node.onprocessorerror = () => {
+                if (this.audioNode === node) this.audioProcessorFailed = true;
             };
+            node.port.onmessage = event => this._onPcm(event.data);
+        }
+
+        _onPcm(message) {
+            if (!this.running || this.audioOriginUs === null || !message
+                    || message.format !== 's16le' || !message.buffer
+                    || message.buffer.byteLength !== AUDIO_FRAME_BYTES
+                    || message.timestamp < this.audioOriginUs) return;
+            this.lastPcmAt = performance.now();
+            if (this.audioOpen) {
+                this._sendPcm(message);
+                return;
+            }
+            // Bounded at two seconds even if the GPU never calls back.
+            if (this.audioPreroll.length >= 2 * AUDIO_RATE / AUDIO_FRAME_SAMPLES) {
+                this.audioPreroll.shift();
+                this.droppedAudio++;
+            }
+            this.audioPreroll.push(message);
+        }
+
+        _sendPcm(message) {
+            const payload = new Uint8Array(message.buffer);
+            this.audioChunks++;
+            this.audioBytes += payload.byteLength;
+            this._enqueue(frameMessage(AUDIO, payload, message.timestamp), 'audio');
+        }
+
+        _confirmUpload(status, pollStartedAt) {
+            const pending = this.pendingAck;
+            if (!pending || !status.id || status.id !== this.session?.id
+                    || pending.abort.signal.aborted) return;
+            if (pending.firstAttempt && !pending.stalled) {
+                // Date the observation by request start. A delayed status
+                // body predating the POST must never cancel a healthy upload.
+                if (status.idleBatch !== pending.batch ||
+                        (status.state !== 'live' && status.state !== 'starting')) {
+                    pending.firstIdleAt = null;
+                } else if (pollStartedAt >= pending.checkAfter) {
+                    if (pending.firstIdleAt == null) pending.firstIdleAt = pollStartedAt;
+                    else if (pollStartedAt - pending.firstIdleAt >= (this.remote ? 400 : 200)) {
+                        pending.stalled = true;
+                        this.idleRetries++;
+                        pending.firstAttempt.abort();
+                    }
+                }
+            }
+            const ack = status.uploadAck;
+            // Normal responses win. An independent status poll may release
+            // the pump only for this session's exact completed sequence.
+            if (!ack || status.state !== 'live'
+                    || ack.batch !== pending.batch || ack.frames !== pending.frames
+                    || performance.now() - pending.startedAt < 400) return;
+            pending.confirmed = true;
+            pending.abort.abort();
         }
 
         async _pollStatus() {
             if (!this.running || !this.session || this.statusPolling) return;
             const now = performance.now();
-            if (now - this.lastStatusAt < 500) return;
+            const probing = !this.remote && this.pendingAck && now - this.pendingAck.startedAt >= 200;
+            if (now - this.lastStatusAt < (probing ? 200 : 500)) return;
             this.lastStatusAt = now;
             this.statusPolling = true;
+            const session = this.session;
             try {
-                const response = await fetch(this.session.statusUrl, { cache: 'no-store' });
+                const response = await fetch(session.statusUrl, {
+                    cache: 'no-store', signal: AbortSignal.timeout(5000)
+                });
                 if (!response.ok) throw new Error(String(response.status));
                 const status = await response.json();
+                if (!this.running || session !== this.session) return;
                 this.statusFailures = 0;
                 this.lastStatus = status;
+                this._confirmUpload(status, now);
                 if (status.needKeyframe) this._requestKeyframe();
                 this.serverDropped = status.droppedVideo || 0;
                 if (Number(status.videoFrames) > 0 || Number(status.audioFrames) > 0) {
@@ -1156,6 +1439,7 @@
                     this._fail('The host relay closed the broadcast.');
                 }
             } catch (err) {
+                if (!this.running || session !== this.session) return;
                 this.statusFailures += 1;
                 if (this.statusFailures >= 3) {
                     this._fail('Lost contact with the host relay. Is start_host.bat still running?');
@@ -1181,7 +1465,8 @@
             if (session) {
                 fetch(`${session.stopUrl}?token=${encodeURIComponent(session.token)}`, {
                     method: 'DELETE',
-                    keepalive: true
+                    keepalive: true,
+                    signal: AbortSignal.timeout(STOP_TIMEOUT_MS)
                 }).catch(() => {});
             }
             // closeLocal is deferred: _fail can be reached from inside the
@@ -1196,9 +1481,12 @@
                 try { this.encoder.close(); } catch (err) { /* already closed */ }
             }
             this.encoder = null;
+            this.canvas = null;
+            this.context2d = null;
             if (this.audioNode) {
                 try { this.audioInput.disconnect(this.audioNode); } catch (err) { /* already gone */ }
                 try { this.audioNode.disconnect(); } catch (err) { /* disconnected */ }
+                this.audioNode.onprocessorerror = null;
                 try { this.audioNode.port.onmessage = null; } catch (err) { /* gone */ }
             }
             if (this.audioSink) {
@@ -1210,12 +1498,23 @@
                 try { this.pumpAbort.abort(); } catch (err) { /* aborted */ }
                 this.pumpAbort = null;
             }
+            this.audioPreroll.length = 0;
             this.queue.clear();
             this.queue.close();
         }
 
         async start() {
-            if (this.running) return;
+            if (this.running || this.stopping) return;
+            if (this.startPromise) return this.startPromise;
+            this.startPromise = this._start();
+            try {
+                return await this.startPromise;
+            } finally {
+                this.startPromise = null;
+            }
+        }
+
+        async _start() {
             if (!global.VideoEncoder || !global.VideoFrame || !global.OffscreenCanvas) {
                 throw new Error('This browser cannot encode video with WebCodecs. Use Chrome or Edge on the host machine.');
             }
@@ -1228,27 +1527,14 @@
                 cbr: this.cbr,
                 contentHint: this.contentHint
             });
+            if (this.stopping) return;
             if (!config) {
                 throw new Error(`This machine cannot encode H.264 at ${this.width}×${this.height} and ${this.fps} fps. Try a lower resolution or frame rate.`);
             }
             this.encoderConfig = config;
 
-            this.canvas = new global.OffscreenCanvas(this.width, this.height);
-            this.context2d = this.canvas.getContext('2d', { alpha: false, desynchronized: true });
-            if (!this.context2d) {
-                throw new Error('Could not create the video canvas.');
-            }
-            this.context2d.imageSmoothingEnabled = true;
-            this.context2d.imageSmoothingQuality = 'medium';
-            this.context2d.fillStyle = '#000';
-            this.context2d.fillRect(0, 0, this.width, this.height);
-
             try {
-                this.encoder = new global.VideoEncoder({
-                    output: (chunk) => this._onChunk(chunk),
-                    error: (err) => this._onEncoderError(err)
-                });
-                this.encoder.configure(config);
+                this._openEncoder(config);
             } catch (err) {
                 this._closeLocal();
                 throw new Error(`Could not start the H.264 encoder: ${(err && err.message) || err}`);
@@ -1269,6 +1555,10 @@
                 this.emit('audio-unavailable', { message: (err && err.message) || String(err) });
             }
 
+            if (this.stopping) {
+                this._closeLocal();
+                return;
+            }
             let response;
             try {
                 response = await fetch('/stream-api/studio/session', {
@@ -1281,8 +1571,10 @@
                         height: this.height,
                         fps: this.fps,
                         bitrate: this.bitrate,
+                        cbr: this.cbr,
                         audio: this.audioEnabled,
                         audioBitrate: this.audioBitrate,
+                        sequenced: true,
                         remote: this.remote
                     })
                 });
@@ -1296,7 +1588,20 @@
                 this._closeLocal();
                 throw new Error(describeStartFailure(response.status, detail));
             }
-            this.session = await response.json();
+            try {
+                this.session = await response.json();
+            } catch (err) {
+                this._closeLocal();
+                throw new Error(this._describeFetchFailure(err));
+            }
+            // Capture can end while the server probes FFmpeg. The earlier
+            // stop had no token to DELETE. Retire this late session exactly
+            // once and never restart the encoder or its heartbeat.
+            if (this.stopping) {
+                this._closeLocal();
+                await this._stopSession();
+                return;
+            }
 
             this.running = true;
             this.stopping = false;
@@ -1307,15 +1612,13 @@
             this.uploadWindowBytes = 0;
             this.uploadWindowMs = 0;
             this.uploadSamples = 0;
+            this.pendingRate = null;
             this.lastAdaptAt = 0;
             this.lastRaiseAt = 0;
             this.relayLive = false;
             this.encoderWarm = false;
             const interval = 1000 / this.fps;
-            // Seed the tick clock one interval in the past so the immediate
-            // _tick() below emits the first frame instead of waiting 16 ms.
-            this.lastTickAt = this.startedAt - interval;
-            this.frameBudget = 1;
+            this.lastVideoSlot = -1;
             this.lastKeyAt = 0;
             this.frameIndex = 0;
 
@@ -1358,7 +1661,8 @@
             try {
                 await fetch(`${session.stopUrl}?token=${encodeURIComponent(session.token)}`, {
                     method: 'DELETE',
-                    keepalive: true
+                    keepalive: true,
+                    signal: AbortSignal.timeout(STOP_TIMEOUT_MS)
                 });
             } catch (err) {
                 // The session frees when the upload socket closes anyway.
@@ -1420,6 +1724,9 @@
                 bitrate: (bytesDelta * 8) / seconds,
                 targetBitrate: this.bitrate,
                 uploadRate: this.uploadRate * 8,
+                uploadRetries: this.uploadRetries,
+                recoveredAcks: this.recoveredAcks,
+                idleRetries: this.idleRetries,
                 batchBytes: this.batchBytes,
                 relayLive: this.relayLive,
                 width: this.width,
@@ -1431,6 +1738,13 @@
                 droppedVideo: this.droppedVideo,
                 droppedAudio: this.droppedAudio,
                 encoderSkipped: this.encoderSkipped,
+                encoderRestarts: this.encoderRestarts,
+                directFrames: this.directFrames,
+                captureSkipped: this.captureSkipped,
+                stagingCanvas: Boolean(this.canvas),
+                inFlight: this.pendingTimestamps.length,
+                encodeDelayMs: Math.round(this.encodeDelayMs),
+                overloaded: this.overloaded,
                 serverDropped: this.serverDropped,
                 queuedBytes: this.queue.bytes,
                 queuedChunks: this.queue.length,

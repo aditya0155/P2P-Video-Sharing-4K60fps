@@ -321,6 +321,22 @@ function proxyToMediaMTX(req, res, requestUrl) {
         headers[name] = value;
     }
     headers.host = `${MEDIAMTX_HOST}:${targetPort}`;
+    // A 201 may have created a reader before the viewer gets a complete
+    // answer. Keep the resource local to this POST, never to the stream.
+    let pendingReader = null;
+    function releasePendingReader() {
+        if (!pendingReader || res.writableFinished) return;
+        const path = pendingReader;
+        pendingReader = null;
+        // Best effort. Do not forward browser headers or follow redirects.
+        const cleanup = http.request({
+            host: MEDIAMTX_HOST, port: targetPort, path, method: 'DELETE',
+            agent: MEDIAMTX_AGENT, signal: AbortSignal.timeout(3000)
+        }, response => response.resume());
+        cleanup.on('error', () => {}); // MediaMTX may have already gone away.
+        cleanup.end();
+    }
+
     const proxyReq = http.request({
         host: MEDIAMTX_HOST,
         port: targetPort,
@@ -337,8 +353,16 @@ function proxyToMediaMTX(req, res, requestUrl) {
         if (responseHeaders.location) {
             try {
                 const upstreamOrigin = `http://${MEDIAMTX_HOST}:${targetPort}`;
-                const location = new URL(responseHeaders.location, upstreamOrigin);
+                const createdReader = req.method === 'POST' && proxyRes.statusCode === 201
+                    && /^\/live(?:-av1|-h264)?\/whep$/.test(targetPath);
+                const location = new URL(responseHeaders.location,
+                    createdReader ? upstreamOrigin + targetPath : upstreamOrigin);
                 if (location.origin === upstreamOrigin) {
+                    if (createdReader && !location.username && !location.password
+                            && location.pathname.startsWith(targetPath + '/')
+                            && /^[a-zA-Z0-9_-]+$/.test(location.pathname.slice(targetPath.length + 1))) {
+                        pendingReader = location.pathname + location.search;
+                    }
                     responseHeaders.location = `/stream-api${location.pathname}${location.search}${location.hash}`;
                 }
             } catch (error) {
@@ -346,6 +370,12 @@ function proxyToMediaMTX(req, res, requestUrl) {
             }
         }
 
+        // A response callback can race the downstream close event.
+        if (res.destroyed || res.writableEnded) {
+            releasePendingReader();
+            proxyRes.destroy();
+            return;
+        }
         res.writeHead(proxyRes.statusCode, setCorsHeaders(responseHeaders));
         // The upstream RESPONSE stream needs its own error handling, and the
         // proxyReq handler below cannot cover it. Once MediaMTX has sent
@@ -440,6 +470,7 @@ function proxyToMediaMTX(req, res, requestUrl) {
     // On a normal completed response writableFinished is true and nothing is
     // destroyed, so pooled sockets are never touched.
     res.on('close', () => {
+        releasePendingReader();
         if (!res.writableFinished && !proxyReq.destroyed) {
             proxyReq.destroy();
         }
@@ -1341,6 +1372,14 @@ function studioRequestAllowed(req) {
 // Best effort: an unreachable control API returns null and the start proceeds.
 // The relay's own start will report the real failure; a transient API hiccup
 // must not lock the operator out of broadcasting.
+function isForeignPublisher(live, activeStudio) {
+    if (!live || !(live.ready === true || live.online === true)) return false;
+    // Older API responses may omit source. Keep replacing our own
+    // session in that case, but never treat a typed RTMP source as ours.
+    const type = live.source?.type;
+    return !activeStudio || Boolean(type && type !== 'rtspSession');
+}
+
 async function livePathHasForeignPublisher() {
     try {
         const response = await fetch(
@@ -1351,7 +1390,7 @@ async function livePathHasForeignPublisher() {
         const data = await response.json();
         const items = Array.isArray(data && data.items) ? data.items : [];
         const live = items.find((item) => item && item.name === 'live');
-        return Boolean(live && (live.ready === true || live.online === true));
+        return isForeignPublisher(live, studioIngest.hasActiveSession());
     } catch (_) {
         return null;
     }
@@ -1524,7 +1563,7 @@ const server = http.createServer((req, res) => {
             if (requestUrl.pathname === '/stream-api/studio/session'
                 && req.method === 'POST') {
                 livePathHasForeignPublisher().then((publishing) => {
-                    if (publishing === true && !studioIngest.hasActiveSession()) {
+                    if (publishing === true) {
                         const body = JSON.stringify({
                             error: 'Another publisher is live on the stream path. '
                                 + 'Stop OBS (or whatever is publishing), then start again.'

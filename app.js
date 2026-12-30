@@ -161,6 +161,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // would keep presenting dead video while the new session decodes in the
     // background — reported as framesDecoded climbing with RESOLUTION "--".
     let currentSessionId = 0;            // Bumped every time a peer connection is created
+    let connectionAttemptId = 0;         // Invalidates work awaiting ICE config before a pc exists
     let elementStreamSessionId = -1;     // Which session built the stream currently on the element
     let viewerPausedByChoice = false;    // True when the viewer (not a controller) paused playback
     let activeStreamPath = 'live';       // Path chosen for this session: live, live-av1 or live-h264
@@ -190,7 +191,6 @@ document.addEventListener('DOMContentLoaded', () => {
     let connectionStartTime = 0;
     let connectTimeout = null;           // 26s connection watchdog timer
     let statsInterval = null;
-    let statsTickInFlight = false;      // Overlap guard: a slow getStats() must not double-count deltas
     let streamActiveCheckTimeout = null;
     let lastBytesReceived = 0;
     let lastFramesDecodedCount = 0;
@@ -466,6 +466,7 @@ document.addEventListener('DOMContentLoaded', () => {
     let focusedStallSince = 0;            // When a focused viewer stopped presenting (0 = healthy)
     const FOCUSED_STALL_MS = 2000;        // No presented frame for this long = suspicious
     const FOCUSED_STALL_CONFIRM_MS = 1500; // Persist across one more 1500ms watchdog poll
+    let recoveryEpoch = 0;
     let isRecovering = false;             // Guard to prevent recovery storms
     let recoveryCount = 0;                // How many auto-recoveries we've done this session
     let healthyPlaybackSeconds = 0;      // Consecutive healthy playback seconds (resets recovery counter)
@@ -2063,14 +2064,24 @@ document.addEventListener('DOMContentLoaded', () => {
         const OUTLIER_RATIO = 3;   // >3x the established mean is a stall, not jitter
         if (typeof gapMs !== 'number' || !Number.isFinite(gapMs) || gapMs <= 0) return window;
         if (gapMs >= MAX_STALL_MS) return window;
-        if (window.length >= 8) {
-            let sum = 0;
-            for (const g of window) sum += g;
-            const mean = sum / window.length;
-            if (mean > 0 && gapMs > mean * OUTLIER_RATIO) return window;   // outlier
+        // The consumers only use mean and absolute deviation, so order
+        // inside the ring is immaterial. Keep the sum with its own window.
+        if (window.sumMs === undefined) {
+            window.sumMs = window.reduce((sum, n) => sum + n, 0);
+            window.cursor = 0;
         }
-        const next = window.concat(gapMs);
-        return next.length > WINDOW ? next.slice(next.length - WINDOW) : next;
+        if (window.length >= 8 && gapMs > window.sumMs / window.length * OUTLIER_RATIO) {
+            return window;
+        }
+        if (window.length === WINDOW) {
+            window.sumMs -= window[window.cursor];
+            window[window.cursor] = gapMs;
+            window.cursor = (window.cursor + 1) % WINDOW;
+        } else {
+            window.push(gapMs);
+        }
+        window.sumMs += gapMs;
+        return window;
     }
 
     function resetPresentationEvenness() {
@@ -2960,6 +2971,10 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         
         isConnecting = true;
+        const attemptId = ++connectionAttemptId;
+        let pc = null;
+        const superseded = () => connectionAttemptId !== attemptId
+            || (pc !== null && peerConnection !== pc);
         // Each connection gets one fresh STUN/TURN failure notice (see the
         // onicecandidateerror handler below).
         iceErrorNoticed = false;
@@ -2990,11 +3005,13 @@ document.addEventListener('DOMContentLoaded', () => {
         
         try {
             const iceServers = await fetchIceServers();
+            if (superseded()) return;
             console.log("[WebRTC] Creating RTCPeerConnection (iceServers:", iceServers.length, ")...");
-            peerConnection = new RTCPeerConnection({
+            pc = new RTCPeerConnection({
                 iceServers: iceServers,
                 bundlePolicy: 'max-bundle'
             });
+            peerConnection = pc;
             // Every peer connection is a new SESSION. The media element's
             // MediaStream is tagged with the session that built it, because a
             // <video> renders its FIRST video track — so if a new session's
@@ -3024,9 +3041,6 @@ document.addEventListener('DOMContentLoaded', () => {
             // the orphaned one could never be DELETEd. Binding the pc locally and
             // re-checking identity after every await makes a superseded attempt
             // a no-op instead of a saboteur.
-            const pc = peerConnection;
-            const superseded = () => peerConnection !== pc;
-
             console.log("[WebRTC] ICE config ready (iceServers:", peerConnection.getConfiguration().iceServers.length, "- host candidates, TURN relay when remote).");
 
             // Add receive-only transceivers
@@ -3101,6 +3115,15 @@ document.addEventListener('DOMContentLoaded', () => {
                         }
                         if (isConnected) triggerFreezeRecovery('track_ended');
                     };
+                }
+
+                // An audio track often arrives first. Keep the old video frame
+                // attached until the replacement video track is ready; swapping
+                // in an audio-only stream here makes every switch flash black.
+                if (switchSeamPending && event.track.kind === 'audio'
+                    && player.srcObject instanceof MediaStream
+                    && player.srcObject.getVideoTracks().length > 0) {
+                    return;
                 }
 
                 // ABR seam: this track belongs to a REPLACEMENT session, and
@@ -3179,18 +3202,20 @@ document.addEventListener('DOMContentLoaded', () => {
                     return;
                 }
                 player.play().then(() => {
+                    if (superseded()) return;
                     console.log(`[WebRTC] Video playback running after adding ${event.track.kind} track.`);
                     initAudioContext();
                     connectPlayerToAudioNodes();
                 }).catch(err => {
-                    if (superseded()) {
-                        console.warn("[WebRTC] play() rejected on a superseded session; not touching current state.", err);
+                    if (superseded() || viewerPausedByChoice) {
+                        console.warn("[WebRTC] play() rejected after session or pause state changed; leaving playback alone.", err);
                         return;
                     }
                     console.warn("[WebRTC] Playback play() promise blocked / pending user interaction:", err);
                     player.muted = true;
                     updateUIState(isConnected ? 'live' : 'connecting');
                     player.play().then(() => {
+                        if (superseded() || viewerPausedByChoice) return;
                         console.log("[WebRTC] Autoplay resolved in muted mode.");
                         if (unmuteOverlay) unmuteOverlay.style.display = 'flex';
                     }).catch(e => {
@@ -3350,6 +3375,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     // Release the shared slot only while it still holds OUR
                     // handle. A newer attempt's cap must survive us.
                     if (gatherTimeout === gatherCap) gatherTimeout = null;
+                    clearTimeout(gatherCap);
                     gatherCap = null;
                     if (routablePoll) { clearTimeout(routablePoll); routablePoll = null; }
                     if (routableSettle) { clearTimeout(routableSettle); routableSettle = null; }
@@ -3403,17 +3429,10 @@ document.addEventListener('DOMContentLoaded', () => {
                 gatherOpen = true;
                 gatherCap = setTimeout(() => finish('6s cap reached'), 6000);
                 gatherTimeout = gatherCap;
-                pollRoutable();
+                // The final state change can precede listener registration.
+                checkState();
+                if (gatherOpen) pollRoutable();
             });
-            // The window owns its cap; clear it only if this attempt is still
-            // the one holding the shared slot. (finish() above normally already
-            // did, but the promise can resolve via a path that left it armed.)
-            if (gatherTimeout === gatherCap) {
-                clearTimeout(gatherCap);
-                gatherTimeout = null;
-            }
-            gatherCap = null;
-            gatherOpen = false;
             if (superseded()) {
                 console.log("[WebRTC] Gather window exited but a newer connection took over; not sending WHEP.");
                 return;
@@ -3455,60 +3474,48 @@ document.addEventListener('DOMContentLoaded', () => {
                 try { myAbortController.abort(); } catch (e) { /* already aborted */ }
             }, 10000);
             whepPostTimeout = myPostTimeout;
-            let response;
+            let answerSdp;
             try {
-                response = await fetch(activeWhepUrl, {
+                const response = await fetch(activeWhepUrl, {
                     method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/sdp'
-                    },
+                    headers: { 'Content-Type': 'application/sdp' },
                     body: finalOfferSdp,
                     signal: myAbortController.signal
                 });
+                console.log("[WHEP POST Response Status]:", response.status, response.statusText);
+
+                // Only a successful POST can create a reader. Never send a
+                // teardown to another origin or outside this stream's WHEP path.
+                let sessionUrl = null;
+                const location = response.ok && response.headers.get('Location');
+                if (location) {
+                    try {
+                        const resource = new URL(location, activeWhepUrl);
+                        if (resource.href.startsWith(activeWhepUrl + '/')) sessionUrl = resource.href;
+                    } catch (_) { /* a bad Location must not prevent playback */ }
+                }
+                if (superseded()) {
+                    if (sessionUrl && sessionUrl !== whepSessionUrl) {
+                        fetch(sessionUrl, { method: 'DELETE', keepalive: true }).catch(() => {});
+                    }
+                    return;
+                }
+                // Register the URL before awaiting the body so timeout or
+                // teardown can immediately release the reader.
+                whepSessionUrl = sessionUrl;
+                const body = await response.text();
+                if (superseded()) return;
+                if (!response.ok) {
+                    throw new Error(`WHEP signaling failed (Status ${response.status}): ${body}`);
+                }
+                answerSdp = body;
             } finally {
-                // Clear only our own handle, and release the shared slots only
-                // while they still hold it.
+                // The POST deadline includes the answer body, even if the
+                // server supplied headers immediately and then stalled.
                 clearTimeout(myPostTimeout);
                 if (whepPostTimeout === myPostTimeout) whepPostTimeout = null;
+                if (whepAbortController === myAbortController) whepAbortController = null;
             }
-
-            console.log("[WHEP POST Response Status]:", response.status, response.statusText);
-
-            // The POST is the longest await in this function. If the attempt was
-            // torn down while it was in flight, the answer that comes back
-            // belongs to a dead session: applying it (and recording its Location)
-            // would overwrite the live attempt's whepSessionUrl and orphan a
-            // MediaMTX reader this client can no longer DELETE.
-            if (superseded()) {
-                console.log("[WHEP POST] Answer discarded: a newer connection superseded this one.");
-                // We just made a reader on the server, so release it rather than
-                // leaking one per superseded attempt.
-                try {
-                    const staleLocation = response.headers.get('Location');
-                    if (staleLocation) {
-                        fetch(new URL(staleLocation, window.location.origin).href, { method: 'DELETE' })
-                            .catch(() => {});
-                    }
-                } catch (e) { /* best-effort */ }
-                return;
-            }
-
-            if (!response.ok) {
-                const errText = await response.text();
-                throw new Error(`WHEP signaling failed (Status ${response.status}): ${errText}`);
-            }
-
-            // Capture WHEP Location header for graceful session teardown
-            const locationHeader = response.headers.get('Location');
-            if (locationHeader) {
-                whepSessionUrl = new URL(locationHeader, window.location.origin).href;
-                console.log("[WebRTC] WHEP session resource URL recorded:", whepSessionUrl);
-            } else {
-                whepSessionUrl = null;
-            }
-
-            // Set remote SDP answer from MediaMTX
-            const answerSdp = await response.text();
             console.log("[WebRTC] Received SDP answer from MediaMTX.");
 
             console.log("[WebRTC] Setting remote description...");
@@ -3516,6 +3523,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 type: 'answer',
                 sdp: answerSdp
             }));
+            if (superseded() || isConnected) return;
             console.log("[WebRTC] Set remote description successfully! Waiting for media packets...");
 
             // Re-arm the connect watchdog to cover ICE ONLY, from the moment the
@@ -3613,6 +3621,10 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         isConnected = true;
         isConnecting = false;
+        if (switchSeamPending) {
+            if (switchSeamTimer) clearTimeout(switchSeamTimer);
+            switchSeamTimer = setTimeout(expireRenditionSeam, 5000);
+        }
         connectionStartTime = performance.now();
         healthyPlaybackSeconds = 0;
         reconnectAttempts = 0; // Connected cleanly: the next drop restarts the 1s → 2s → 4s → 5s probe ladder
@@ -3625,15 +3637,19 @@ document.addEventListener('DOMContentLoaded', () => {
         // switchRendition, which snapshots player.paused before the rebuild.
         if (player.srcObject && !viewerPausedByChoice) {
             console.log("[WebRTC] Connection established. Force playing video element...");
+            const connectedPc = peerConnection;
             player.play().then(() => {
+                if (peerConnection !== connectedPc || viewerPausedByChoice) return;
                 console.log("[WebRTC] Force play resolved successfully.");
                 initAudioContext();
                 connectPlayerToAudioNodes();
             }).catch(err => {
+                if (peerConnection !== connectedPc || viewerPausedByChoice) return;
                 console.warn("[WebRTC] Force play failed / blocked:", err);
                 player.muted = true;
                 updateUIState('live');
                 player.play().then(() => {
+                    if (peerConnection !== connectedPc || viewerPausedByChoice) return;
                     console.log("[WebRTC] Force play resolved in muted fallback.");
                     if (unmuteOverlay) unmuteOverlay.style.display = 'flex';
                 }).catch(e => {
@@ -3677,23 +3693,34 @@ document.addEventListener('DOMContentLoaded', () => {
         schedulePoll();
     }
 
-    // The rendition seam is open from the moment switchRendition tears the old
-    // session down until the element is actually showing the replacement. Any
-    // ontrack that hands the element a stream belonging to the CURRENT session
-    // closes it — not just the video track of the seam branch below. A WHEP
-    // answer routinely delivers AUDIO first, and that first track is exactly
-    // the one that rebuilds srcObject; the branch it takes sets
-    // elementStreamSessionId without touching the flag, so the 12s watchdog
-    // stayed armed and fired on a session that was already healthy — pausing
-    // the element, nulling srcObject and calling connectStream() while
-    // isConnected was still true, which refuses to start. That is the exact
-    // failure the watchdog exists to prevent, caused by the watchdog.
+    // Close the seam once the replacement owns the element. If the previous
+    // stream had video, an audio-first track leaves its last frame attached.
     function closeRenditionSeam() {
         switchSeamPending = false;
         if (switchSeamTimer) {
             clearTimeout(switchSeamTimer);
             switchSeamTimer = null;
         }
+    }
+
+    function expireRenditionSeam() {
+        switchSeamTimer = null;
+        if (!switchSeamPending) return;
+        // ICE configuration, gathering and signaling can legitimately take
+        // longer than 12 seconds. The connect watchdog owns that phase.
+        if (isConnecting && !isConnected) {
+            switchSeamTimer = setTimeout(expireRenditionSeam, 12000);
+            return;
+        }
+        switchSeamPending = false;
+        console.warn('[ABR] Replacement rendition produced no video track; reconnecting.');
+        stopFreezeWatchdog();
+        stopTelemetry();
+        if (player.srcObject) { player.pause(); player.srcObject = null; }
+        isConnected = false;
+        isConnecting = false;
+        cleanupConnection();
+        connectStream();
     }
 
     // Gracefully clean up connection and send WHEP DELETE to server.
@@ -3709,6 +3736,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // alternates stressed/calm — i.e. every hotspot and every tailnet.
     function cleanupConnection(keepPicture = false) {
         console.log("[WebRTC] Cleaning up PeerConnection...");
+        connectionAttemptId += 1;
         if (connectTimeout) {
             clearTimeout(connectTimeout);
             connectTimeout = null;
@@ -3893,63 +3921,13 @@ document.addEventListener('DOMContentLoaded', () => {
         // "stressed" forever), but a rebuild must not override their choice.
         const wasPaused = player.paused;
         viewerPausedByChoice = wasPaused;
-        // ORDER MATTERS. cleanupConnection() now clears the seam state
-        // unconditionally (it must, or a hard teardown leaves a 12s orphan that
-        // blacks the picture and reconnects behind the viewer's back), so the
-        // flag has to be armed AFTER it, not before.
-        //
-        // It used to be set immediately above this call, which meant the very
-        // next line cleared it again in the same synchronous block. Nothing
-        // could observe it in between, so `switchSeamPending` was always false
-        // by the time ontrack fired: the seam branch was skipped, control fell
-        // through to the generic session-id branch, and — because that branch
-        // does not cancel the safety net — the 12s timer armed below stayed
-        // live and fired on EVERY successful switch, nulling srcObject and
-        // forcing a reconnect. It "worked" only because the fallthrough branch
-        // happens to rebuild the stream too.
+        // Teardown clears seam state, so arm it after releasing the old peer.
         cleanupConnection(true);
         switchSeamPending = true;
-        // Safety net for the seam: if the replacement handshake never yields a
-        // track, the stale (now-ended) stream would otherwise stay on screen
-        // indefinitely. 12s is far beyond the 10s WHEP cap, so this only fires
-        // on a genuine failure, and it fails LOUDLY to a real reconnect.
-        // Cancel any previous seam timer before arming a new one. Without this a
-        // superseded 12s net stays live and fires against the *new* session,
-        // blanking a perfectly healthy picture.
+        // The connection watchdog owns the handshake. Once ICE connects, the
+        // seam has five seconds to receive video before it renews the session.
         if (switchSeamTimer) clearTimeout(switchSeamTimer);
-        switchSeamTimer = setTimeout(() => {
-            switchSeamTimer = null;
-            switchSeamPending = false;
-            console.warn("[ABR] Replacement rendition produced no track in 12s; forcing a hard reconnect.");
-            if (player.srcObject) { player.pause(); player.srcObject = null; }
-            // The connection flags MUST be cleared here. cleanupConnection only
-            // releases resources; it never touches isConnected/isConnecting, and
-            // handleConnected() set isConnected = true for the replacement
-            // session. Leaving them set made the connectStream() below hit its
-            // own duplicate guard and return without doing anything, so the net
-            // did the exact opposite of recovering: it blanked the element,
-            // nulled the peer connection, and left the page with no session, no
-            // watchdog (its tick needs peerConnection AND !player.paused) and no
-            // poll (which skips while isConnected) — a permanent black screen
-            // that only a manual reload could clear. Clearing the flags first is
-            // what makes this a reconnect instead of a self-wound-down session.
-            isConnected = false;
-            isConnecting = false;
-            cleanupConnection();
-            viewerPausedByChoice = false;
-            // closeRenditionSeam() normally fires from ontrack the moment the
-            // replacement track lands, so reaching this callback means the
-            // handshake genuinely never produced one. It must still reset the
-            // connection flags before reconnecting: connectStream() returns
-            // immediately when isConnecting || isConnected, and a partially
-            // completed attempt leaves isConnecting true — so the "recovery"
-            // silently did nothing and the viewer was left on a torn-down
-            // session with a null srcObject and no attempt in flight, which is
-            // the permanent wedge this watchdog is supposed to prevent.
-            isConnected = false;
-            isConnecting = false;
-            connectStream();
-        }, 12000);
+        switchSeamTimer = setTimeout(expireRenditionSeam, 12000);
         isConnected = false;
         // Claim the connecting slot across the 200ms settle window. With both
         // flags false, a pollStreamStatus() timer landing here saw "idle",
@@ -3967,7 +3945,9 @@ document.addEventListener('DOMContentLoaded', () => {
             clearTimeout(streamActiveCheckTimeout);
             streamActiveCheckTimeout = null;
         }
+        const settledAttempt = connectionAttemptId;
         await new Promise(r => setTimeout(r, 200));
+        if (settledAttempt !== connectionAttemptId || !isConnecting) return;
         isConnecting = false;
         await connectStream();
     }
@@ -4185,38 +4165,49 @@ document.addEventListener('DOMContentLoaded', () => {
     // the capability-list-only behavior.
     let av1DecodeSmooth = null;
     let av1DecodeProbed = false;
+    let av1DecodeProbePromise = null;
     async function probeAv1DecodeSmooth() {
         if (av1DecodeProbed) return av1DecodeSmooth;
-        av1DecodeProbed = true;
-        try {
-            if (!navigator.mediaCapabilities || !navigator.mediaCapabilities.decodingInfo) return null;
-            const result = await navigator.mediaCapabilities.decodingInfo({
-                type: 'webrtc',
-                video: {
-                    // A bare, valid MIME type. The old value
-                    // 'video/AV1; profile="0"; level=13; tier=0;' is not a
-                    // MediaCapabilities contentType: Chrome throws on it, the
-                    // catch below turned that into `null`, and the AV1 decode
-                    // quality gate was silently disabled on every browser. The
-                    // width/height/framerate fields below are what the decoder
-                    // smoothness decision actually uses; codec parameters
-                    // belong in a `codecs="av01..."` parameter, not raw
-                    // profile/level keys.
-                    contentType: 'video/AV1',
-                    width: 1920,
-                    height: 1080,
-                    bitrate: 20000000,
-                    framerate: 60
+        if (av1DecodeProbePromise) return av1DecodeProbePromise;
+        av1DecodeProbePromise = (async () => {
+            let probeTimeout = null;
+            try {
+                if (!navigator.mediaCapabilities || !navigator.mediaCapabilities.decodingInfo) return null;
+                const decodeInfo = navigator.mediaCapabilities.decodingInfo({
+                    type: 'webrtc',
+                    video: {
+                        // Probe at the highest common stream size before any
+                        // video has arrived from the publisher.
+                        contentType: 'video/AV1',
+                        width: 1920,
+                        height: 1080,
+                        bitrate: 20000000,
+                        framerate: 60
+                    }
+                });
+                const result = await Promise.race([
+                    decodeInfo,
+                    new Promise((resolve) => {
+                        probeTimeout = setTimeout(() => resolve(null), 2000);
+                    })
+                ]);
+                if (!result) {
+                    console.warn('[WebRTC] AV1 decode probe timed out; using codec capability only.');
+                    return null;
                 }
-            });
-            av1DecodeSmooth = Boolean(result.supported && result.smooth);
-            console.log(`[WebRTC] AV1 decode probe: supported=${result.supported} `
-                + `smooth=${result.smooth} powerEfficient=${result.powerEfficient}`);
-        } catch (err) {
-            console.warn('[WebRTC] AV1 decode probe unavailable; relying on capability list.', err);
-            av1DecodeSmooth = null;
-        }
-        return av1DecodeSmooth;
+                av1DecodeSmooth = Boolean(result.supported && result.smooth);
+                console.log(`[WebRTC] AV1 decode probe: supported=${result.supported} `
+                    + `smooth=${result.smooth} powerEfficient=${result.powerEfficient}`);
+            } catch (err) {
+                console.warn('[WebRTC] AV1 decode probe unavailable; relying on capability list.', err);
+                av1DecodeSmooth = null;
+            } finally {
+                if (probeTimeout !== null) clearTimeout(probeTimeout);
+                av1DecodeProbed = true;
+            }
+            return av1DecodeSmooth;
+        })();
+        return av1DecodeProbePromise;
     }
 
     // Record a decode-rescue verdict for THIS session only. A source-change
@@ -4370,6 +4361,7 @@ document.addEventListener('DOMContentLoaded', () => {
             console.log("[Polling] Skip poll: connection in progress or active.");
             return;
         }
+        const attemptAtStart = connectionAttemptId;
 
         // Probe the MediaMTX control API for the real publisher state of path "live".
         // An OPTIONS probe on the WHEP endpoint cannot detect offline status: MediaMTX
@@ -4380,23 +4372,24 @@ document.addEventListener('DOMContentLoaded', () => {
         console.log("[Polling] Checking stream status via MediaMTX API:", checkUrl);
         
         try {
-            const response = await fetch(checkUrl, { cache: 'no-store' });
-            console.log("[Polling] Stream status response code:", response.status);
-
-            if (!response.ok) {
-                // 502/404 here means MediaMTX itself is unreachable (or the API moved).
-                // Treat the stream as offline instead of starting a doomed connect.
-                throw new Error(`unexpected status ${response.status}`);
+            // Bound both headers and JSON. An unfinished poll never schedules its successor.
+            const controller = new AbortController();
+            const deadline = setTimeout(() => controller.abort(), 5000);
+            let data;
+            try {
+                const response = await fetch(checkUrl, { cache: 'no-store', signal: controller.signal });
+                if (!response.ok) throw new Error(`unexpected status ${response.status}`);
+                data = await response.json();
+            } finally {
+                clearTimeout(deadline);
             }
-
-            const data = await response.json();
 
             // A concurrent probe (tab resume / 'online' event) may have started a
             // connection while this response was in flight. Acting on the stale
             // answer would paint OFFLINE over a live session and, because the
             // connection owns the polling schedule from here, could leave the
             // header stuck until the next real disconnect.
-            if (isConnected || isConnecting) {
+            if (isConnected || isConnecting || connectionAttemptId !== attemptAtStart) {
                 console.log("[Polling] Stale probe arrived after a connection started. Discarding it.");
                 return;
             }
@@ -4407,10 +4400,12 @@ document.addEventListener('DOMContentLoaded', () => {
             const isLive = Boolean(livePath && (livePath.ready === true || livePath.online === true));
 
             if (isLive) {
+                const smoothAv1 = await probeAv1DecodeSmooth();
+                if (isConnected || isConnecting || connectionAttemptId !== attemptAtStart) return;
                 const chosenPath = chooseStreamPath(
                     data.items,
                     browserSupportsAv1(),
-                    await probeAv1DecodeSmooth(),
+                    smoothAv1,
                     'auto',
                     browserSupportsH265()
                 );
@@ -4448,7 +4443,7 @@ document.addEventListener('DOMContentLoaded', () => {
             // Same stale-probe guard as the success path: an active connection
             // must never be overwritten with an offline paint, and it already
             // owns the poll schedule (the reconnect loop restarts on disconnect).
-            if (isConnected || isConnecting) return;
+            if (isConnected || isConnecting || connectionAttemptId !== attemptAtStart) return;
             updateUIState('offline');
             schedulePoll();
         }
@@ -4739,7 +4734,47 @@ document.addEventListener('DOMContentLoaded', () => {
         // the loop (re)starts must establish fresh baselines instead of
         // publishing a quality reading that describes the throttle.
         presentationRebasePending = true;
-        statsInterval = setInterval(async () => {
+        // Every resume/reconnect owns a separate guard. A pending request
+        // from a hidden tab must neither block nor unlock the next loop.
+        let statsTickInFlight = false;
+        let missingVideoSince = null;
+        function maybeRejoin(videoStats, viewerActiveNow, telemetryAvailable) {
+            // An ICE connection can have NO inbound video report at
+            // all. Require sustained absence after a working stream, so
+            // one incomplete stats sample cannot cause a teardown.
+            const decoded = videoStats && videoStats.framesDecoded;
+            const canObserve = typeof player?.requestVideoFrameCallback === 'function';
+            const presenting = canObserve && lastPresentedFrames > 0 && performance.now() - lastFrameTime < 3000;
+            // A missing stats report does not imply missing media.
+            // A failed stats API is weaker evidence still: require an
+            // independent presentation clock before acting on it.
+            if (presenting || viewerPausedByChoice || !viewerActiveNow ||
+                    (!telemetryAvailable && !canObserve)) {
+                missingVideoSince = null;
+                if (presenting && lastFrameTime > connectionStartTime) noMediaRejoinCount = 0;
+                return false;
+            }
+            if (videoStats) missingVideoSince = null;
+            else if (missingVideoSince === null) missingVideoSince = performance.now();
+            const absent = missingVideoSince !== null && performance.now() - missingVideoSince >= 10000;
+            const black = decoded === 0 && performance.now() - connectionStartTime > 10000;
+            if (absent || black) {
+                if (noMediaRejoinCount < 4) {
+                    noMediaRejoinCount += 1;
+                    if (noMediaRejoinCount <= 3) {
+                        switchRendition(activeStreamPath,
+                            'No video arrived on this session — rejoining at the live edge…');
+                        return true;
+                    }
+                    addSystemMessage('⚠️ Still no video after several rejoin attempts — this broadcast may be '
+                        + 'incompatible with this browser. Try reloading the page or another browser.');
+                }
+            } else if (decoded > 0) {
+                noMediaRejoinCount = 0;
+            }
+            return false;
+        }
+        const loop = setInterval(async () => {
             // Capture the connection this tick is FOR. The interval callback is
             // async and setInterval does not wait for it, so a teardown can land
             // while getStats() is in flight. getStats() on a CLOSING
@@ -4752,7 +4787,7 @@ document.addEventListener('DOMContentLoaded', () => {
             // session's counters as the baseline. Nothing throws, so it was
             // invisible; it is a state-corruption window on every teardown path.
             const pc = peerConnection;
-            if (!pc || pc.connectionState !== 'connected') return;
+            if (statsInterval !== loop || !pc || pc.connectionState !== 'connected') return;
 
             // A slow getStats() (low-end receiver under decode load — the
             // exact viewer this session is trying to protect) must not let
@@ -4781,12 +4816,23 @@ document.addEventListener('DOMContentLoaded', () => {
             statsTickInFlight = true;
 
             try {
-                const stats = await pc.getStats();
+                let deadline;
+                const stats = await Promise.race([
+                    pc.getStats().catch(() => null),
+                    new Promise(resolve => {
+                        deadline = setTimeout(() => resolve(null), 5000);
+                    })
+                ]).finally(() => clearTimeout(deadline));
+                if (statsInterval !== loop) return;
                 // The world may have moved on across that await. Bail rather than
                 // publish a dead session's counters into a live one's state.
                 if (pc !== peerConnection || pc.connectionState !== 'connected'
                     || !isConnected) {
                     statsTickInFlight = false;
+                    return;
+                }
+                if (!stats) {
+                    maybeRejoin(null, viewerIsActive(), false);
                     return;
                 }
                 let videoStats = null;
@@ -4859,6 +4905,8 @@ document.addEventListener('DOMContentLoaded', () => {
                     if (hudVideoState) hudVideoState.innerText = `${playState} · ${stateText}`;
                     if (hudResolution) hudResolution.innerText = player.videoWidth > 0 ? `${player.videoWidth}x${player.videoHeight}` : "--";
                 }
+
+                if (maybeRejoin(videoStats, viewerActiveNow, true)) return;
 
                 if (videoStats) {
                     if (videoStats.codecId) {
@@ -4972,30 +5020,6 @@ document.addEventListener('DOMContentLoaded', () => {
                         at: snapTime
                     };
                     if (hudFrames) hudFrames.innerText = `${decoded} / ${dropped} (Recv:${received})`;
-
-                    // Connected-but-black limbo: the WHEP handshake and ICE
-                    // both succeeded yet no frame EVER decoded — the publisher
-                    // vanished between the status probe and the handshake, or
-                    // the offered codec cannot decode on this device. The
-                    // freeze watchdog cannot fire here (it needs bytes to flow
-                    // AND at least one decoded frame), so this state would sit
-                    // black forever. Rejoin the session, capped so a genuinely
-                    // broken broadcast cannot rejoin in an unbounded loop.
-                    if (viewerActiveNow && decoded === 0 && performance.now() - connectionStartTime > 10000) {
-                        noMediaRejoinCount += 1;
-                        if (noMediaRejoinCount <= 3) {
-                            console.warn('[FreezeGuard] No video frame decoded 10s after connecting — rejoining the session.');
-                            switchRendition(activeStreamPath,
-                                'No video arrived on this session — rejoining at the live edge…');
-                            return;
-                        }
-                        if (noMediaRejoinCount === 4) {
-                            addSystemMessage('⚠️ Still no video after several rejoin attempts — this broadcast may be '
-                                + 'incompatible with this browser. Try reloading the page or another browser.');
-                        }
-                    } else if (decoded > 0) {
-                        noMediaRejoinCount = 0;
-                    }
 
                     // Sustained frame-drop pressure means decode/render is losing to
                     // everything else on the GPU; maybeAutoPerfMode() strips the
@@ -5562,6 +5586,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 statsTickInFlight = false;
             }
         }, 1000);
+        statsInterval = loop;
     }
 
     function stopTelemetry() {
@@ -5765,10 +5790,14 @@ document.addEventListener('DOMContentLoaded', () => {
                 // (it is a cumulative count) but do not measure cadence while
                 // inactive; noteViewerActive() establishes a fresh baseline.
                 if (viewerIsActive() && metadata && Number.isFinite(metadata.mediaTime)) {
+                    // Callback dispatch can be delayed by unrelated main-thread
+                    // work. Measure the compositor schedule when available.
+                    const displayAt = Number.isFinite(metadata.expectedDisplayTime)
+                        ? metadata.expectedDisplayTime : now;
                     if (lastMediaTimeSec !== null) {
-                        const wallSec = (now - lastFramePresentAt) / 1000;
+                        const wallSec = (displayAt - lastFramePresentAt) / 1000;
                         const mediaDelta = metadata.mediaTime - lastMediaTimeSec;
-                        lastFrameGapMs = now - lastFramePresentAt;
+                        lastFrameGapMs = displayAt - lastFramePresentAt;
                         // Fold the inter-frame gap into the evenness window. This
                         // is the only place in the file that can observe the
                         // SPACING of presented frames, and spacing is what "not
@@ -5790,7 +5819,7 @@ document.addEventListener('DOMContentLoaded', () => {
                         }
                     }
                     lastMediaTimeSec = metadata.mediaTime;
-                    lastFramePresentAt = now;
+                    lastFramePresentAt = displayAt;
                 }
                 frozenSince = 0;
                 if (isConnected) {
@@ -5839,6 +5868,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if (!isConnected || isRecovering || !peerConnection || player.paused
                 || document.hidden || !viewerIsActive()) return;
 
+            const hasFrameCallback = 'requestVideoFrameCallback' in HTMLVideoElement.prototype;
             const now = performance.now();
             const frameStaleness = now - lastFrameTime;
 
@@ -5860,7 +5890,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 // freeze. After a few consecutive misses, fall back to a
                 // bytes-free staleness detector so a real freeze is still caught.
                 snapshotMisses += 1;
-                if (snapshotMisses >= 3) {
+                if (hasFrameCallback && snapshotMisses >= 3) {
                     const staleMs = now - lastFrameTime;
                     if (staleMs > FREEZE_THRESHOLD_MS * 2 && player.readyState >= 2) {
                         console.warn(`[FreezeGuard] No stats snapshot for ${snapshotMisses} polls and `
@@ -5875,6 +5905,9 @@ document.addEventListener('DOMContentLoaded', () => {
                 return;
             }
             snapshotMisses = 0;
+            // Slow stats can leave the same snapshot visible for two polls.
+            // Compare counters over the sampling span, never the poll period.
+            if (snapshot.at <= lastFreezeCheckAt) return;
             const currentDecoded = snapshot.decoded;
             const currentBytes = snapshot.bytes;
 
@@ -5888,8 +5921,8 @@ document.addEventListener('DOMContentLoaded', () => {
             // reading, so the real span is measured, not assumed. The rate test
             // needs it because `snapshot.fps` is a per-second rate while
             // `decodedDelta` is a count over this span — see isDecoderStalled.
-            const elapsedSec = (now - lastFreezeCheckAt) / 1000;
-            lastFreezeCheckAt = now;
+            const elapsedSec = (snapshot.at - lastFreezeCheckAt) / 1000;
+            lastFreezeCheckAt = snapshot.at;
 
             // Health counter recovery decay. BOTH consequences of a genuinely
             // healthy 15s window must happen on the SAME tick. The old code
@@ -5947,7 +5980,6 @@ document.addEventListener('DOMContentLoaded', () => {
             // at the session start and every threshold is crossed forever. That
             // is a false freeze on every single tick, so those browsers keep the
             // conservative bound and the decoder-rate test carries the decision.
-            const hasFrameCallback = 'requestVideoFrameCallback' in HTMLVideoElement.prototype;
             // `stallDetectMs` (peak-hold derived) rather than `specFreezeMs`
             // (live-rate derived). See the publish site: a bound computed from
             // the current rate inflates as the decoder slows and can never be
@@ -5995,7 +6027,7 @@ document.addEventListener('DOMContentLoaded', () => {
             // poll before spending the 2-4s recovery, then rebuild the
             // pipeline through the same bounded staged path.
             if (!isRecovering) {
-                const presentationStalled = viewerIsActive()
+                const presentationStalled = hasFrameCallback && viewerIsActive()
                     && player.readyState >= 2
                     && bytesDelta > 0
                     && frameStaleness > FOCUSED_STALL_MS;
@@ -6040,7 +6072,13 @@ document.addEventListener('DOMContentLoaded', () => {
         };
     }
 
-    function stopFreezeWatchdog() {
+    function stopFreezeWatchdog(preserveRecovery = false) {
+        // A teardown during an awaited play() invalidates the continuation.
+        // The old recovery must not rebind tracks from a replacement peer.
+        if (!preserveRecovery) {
+            recoveryEpoch++;
+            isRecovering = false;
+        }
         console.log("[FreezeGuard] Stopping freeze watchdog.");
         if (freezeWatchdogId && 'cancelVideoFrameCallback' in HTMLVideoElement.prototype) {
             player.cancelVideoFrameCallback(freezeWatchdogId);
@@ -6096,10 +6134,18 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // Staged 3-Tier Auto-Recovery
     async function triggerFreezeRecovery(reason) {
+        if (viewerPausedByChoice || !isConnected) return;
         if (isRecovering) {
             console.log("[FreezeGuard] Recovery already in progress. Skipping.");
             return;
         }
+        const epoch = ++recoveryEpoch;
+        const cancelled = () => {
+            if (epoch !== recoveryEpoch) return true;
+            if (!viewerPausedByChoice) return false;
+            isRecovering = false;
+            return true;
+        };
         // Any cooldown left by a previous recovery belongs to a session that is
         // no longer in flight. Clear it before arming this one, so it cannot
         // fire mid-recovery and unlatch the guard (and so stopFreezeWatchdog()
@@ -6150,7 +6196,7 @@ document.addEventListener('DOMContentLoaded', () => {
             }
             isRecovering = true;
             frozenSince = 0;
-            stopFreezeWatchdog();
+            stopFreezeWatchdog(true);
             stopTelemetry();
             cleanupConnection();
             isConnected = false;
@@ -6158,7 +6204,9 @@ document.addEventListener('DOMContentLoaded', () => {
             updateUIState('connecting');
             try {
                 await connectStream();
+                if (epoch !== recoveryEpoch) return;
             } catch (err) {
+                if (epoch !== recoveryEpoch) return;
                 console.error('[FreezeGuard] Hard reconnect after recovery cap failed:', err);
                 isRecovering = false;
                 handleDisconnected();
@@ -6190,6 +6238,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 new Promise((resolve) => setTimeout(resolve, 1500))
             ]).catch(() => {});
             await new Promise(r => setTimeout(r, 150));
+            if (cancelled()) return;
             if (freezeRecoveryMadeProgress(stageStartedAt)) {
                 console.log("[FreezeGuard] Stage 1 playout nudge resolved the pause!");
                 isRecovering = false;
@@ -6200,6 +6249,7 @@ document.addEventListener('DOMContentLoaded', () => {
             // Proceed to stage 2
         }
 
+        if (cancelled()) return;
         // STAGE 2: Decoder Flush (re-bind tracks without breaking WHEP session)
         // Gated, and only ONCE per session. Reassigning srcObject is not a cheap
         // "flush": it tears down and rebuilds the whole media element pipeline
@@ -6246,6 +6296,7 @@ document.addEventListener('DOMContentLoaded', () => {
                         new Promise((resolve) => setTimeout(resolve, 1500))
                     ]).catch(() => {});
                     await new Promise(r => setTimeout(r, 150));
+                    if (cancelled()) return;
                     if (freezeRecoveryMadeProgress(stageStartedAt)) {
                         isRecovering = false;
                         ensureVideoFrameCallback();
@@ -6259,21 +6310,26 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         }
 
+        if (cancelled()) return;
         // STAGE 3: Full WHEP Session Renewal
         addSystemMessage(`🔄 Auto-reconnecting video pipeline... (${recoveryCount}/${MAX_RECOVERIES})`);
         updateUIState('connecting');
-        stopFreezeWatchdog();
+        stopFreezeWatchdog(true);
         stopTelemetry();
 
         cleanupConnection();
-        await new Promise(r => setTimeout(r, 200));
-
         isConnected = false;
+        isConnecting = true;
+        const settledAttempt = connectionAttemptId;
+        await new Promise(r => setTimeout(r, 200));
+        if (epoch !== recoveryEpoch || settledAttempt !== connectionAttemptId) return;
         isConnecting = false;
 
         try {
             await connectStream();
+            if (epoch !== recoveryEpoch) return;
         } catch (err) {
+            if (epoch !== recoveryEpoch) return;
             console.error("[FreezeGuard] Recovery reconnection failed:", err);
             isRecovering = false;
             handleDisconnected();

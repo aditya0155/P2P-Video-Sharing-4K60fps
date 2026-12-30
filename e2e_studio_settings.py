@@ -25,6 +25,7 @@ the output. Returns 2 when the machine lacks an E2E prerequisite.
 
 import http.client
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -34,6 +35,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from array import array
 
 from e2e_studio_60fps import (
     Browser,
@@ -103,7 +105,24 @@ STUDIO_INJECT = """(() => {
         const real = navigator.mediaDevices.getDisplayMedia.bind(navigator.mediaDevices);
         navigator.mediaDevices.getDisplayMedia = async (options) => {
             window.__displayOptions = options;
-            return real(options);
+            const stream = await real(options);
+            if (!window.__testSystemAudio) return stream;
+            for (const track of stream.getAudioTracks()) {
+                stream.removeTrack(track);
+                track.stop();
+            }
+            const ctx = new AudioContext({sampleRate: 48000});
+            const output = ctx.createMediaStreamDestination();
+            const tone = ctx.createOscillator();
+            const level = ctx.createGain();
+            tone.frequency.value = 997;
+            level.gain.value = 0.2;
+            tone.connect(level).connect(output);
+            tone.start();
+            await ctx.resume();
+            stream.addTrack(output.stream.getAudioTracks()[0]);
+            stream.getVideoTracks()[0].addEventListener('ended', () => ctx.close(), {once: true});
+            return stream;
         };
         navigator.mediaDevices.__settingsProbe = true;
         return true;
@@ -264,12 +283,15 @@ def load_studio(page, url, expect_remote):
     raise RuntimeError(f"studio page did not become ready for remote={expect_remote}: {state}")
 
 
-def configure_profile(page, resolution, bitrate_kbps, audio_bitrate, fps, chrome_pid=None):
+def configure_profile(page, resolution, bitrate_kbps, audio_bitrate, fps, chrome_pid=None,
+                      *, cbr=True, system_audio=False):
     config = {
         "resolution": str(resolution),
         "bitrate": bitrate_kbps,
         "audio": audio_bitrate,
         "fps": fps,
+        "cbr": cbr,
+        "systemAudio": system_audio,
     }
     page.send("Emulation.setFocusEmulationEnabled", {"enabled": True})
     # The studio window must be the visible thing being captured. A previous
@@ -305,13 +327,13 @@ def configure_profile(page, resolution, bitrate_kbps, audio_bitrate, fps, chrome
         setValue('sel-audio-bitrate', config.audio);
         setValue('sel-content-hint', 'detail');
         const cbr = document.getElementById('chk-cbr');
-        if (cbr && !cbr.checked) {
-            cbr.checked = true;
+        if (cbr) {
+            cbr.checked = config.cbr;
             cbr.dispatchEvent(new Event('change', { bubbles: true }));
         }
         const mic = document.getElementById('chk-mic');
-        if (mic && !mic.checked) {
-            mic.checked = true;
+        if (mic) {
+            mic.checked = !config.systemAudio;
             mic.dispatchEvent(new Event('change', { bubbles: true }));
         }
         if (window.StudioIngest && !window.__publisherProbe) {
@@ -323,12 +345,14 @@ def configure_profile(page, resolution, bitrate_kbps, audio_bitrate, fps, chrome
             };
             window.__publisherProbe = true;
         }
+        window.__testSystemAudio = config.systemAudio;
         document.getElementById('btn-pick-source').click();
         const deadline = Date.now() + 20000;
         while (Date.now() < deadline
                 && document.getElementById('btn-start').disabled) {
             await new Promise((resolve) => setTimeout(resolve, 100));
         }
+        if (config.systemAudio) setValue('system-gain', 50);
         return JSON.stringify({
             startDisabled: document.getElementById('btn-start').disabled,
             source: (document.getElementById('source-info-text') || {}).textContent || null,
@@ -524,13 +548,30 @@ def probe_recording(path):
     }
 
 
+def tone_amplitude(recording):
+    result = subprocess.run(
+        [str(FFMPEG), "-hide_banner", "-loglevel", "error", "-ss", "3",
+         "-i", str(recording), "-map", "0:a:0", "-t", "1", "-af", "pan=mono|c0=c0",
+         "-ar", "48000", "-f", "f32le", "pipe:1"],
+        capture_output=True, check=True, timeout=15)
+    samples = array("f")
+    samples.frombytes(result.stdout)
+    if not samples:
+        return 0
+    step = math.tau * 997 / 48000
+    sine = sum(sample * math.sin(i * step) for i, sample in enumerate(samples))
+    cosine = sum(sample * math.cos(i * step) for i, sample in enumerate(samples))
+    return 2 * math.hypot(sine, cosine) / len(samples)
+
+
 def run_profile(page, label, url, expect_remote, resolution, bitrate_kbps,
                 audio_bitrate, fps, server_port, api_port, rtsp_port, work,
-                chrome_pid=None):
+                chrome_pid=None, *, cbr=True, system_audio=False):
     print(f"[settings] {label}: loading {url}")
     load_studio(page, url, expect_remote)
     picked = configure_profile(
-        page, resolution, bitrate_kbps, audio_bitrate, fps, chrome_pid)
+        page, resolution, bitrate_kbps, audio_bitrate, fps, chrome_pid,
+        cbr=cbr, system_audio=system_audio)
     print(f"[settings] {label}: source={picked.get('source')!r}")
 
     session, request = start_broadcast(page)
@@ -656,6 +697,9 @@ def run_profile(page, label, url, expect_remote, resolution, bitrate_kbps,
         problems.append(
             f"{label}: relay status audioBitrate={before.get('audioBitrate')!r}, "
             f"expected {audio_bitrate!r}")
+    for name, declaration in (("request", request), ("session", session), ("status", before)):
+        if declaration.get("cbr") is not cbr:
+            problems.append(f"{label}: {name} lost the CBR setting {cbr}")
     if before.get("remote") is not expect_remote:
         problems.append(
             f"{label}: relay status remote={before.get('remote')!r}, "
@@ -675,6 +719,11 @@ def run_profile(page, label, url, expect_remote, resolution, bitrate_kbps,
                 f"{label}: session request {key}={actual!r}, expected {value!r}")
 
     probe = probe_recording(recording)
+    if system_audio:
+        tone = tone_amplitude(recording)
+        print(f"[settings] {label}: system audio tone amplitude={tone:.3f} with mic off")
+        if not 0.075 <= tone <= 0.125:
+            problems.append(f"{label}: expected the 997 Hz display track at 50% gain, got {tone:.3f}")
     print(f"[settings] {label}: {json.dumps(probe)}")
     # A bitrate comparison is meaningless if the captured screen is frozen.
     # Two decoded frames from the middle of the recording must differ; a
@@ -886,7 +935,8 @@ def main():
         # the resolution alone.
         host_high_probe, host_high_problems = run_profile(
             page, "host-high", host_url, False,
-            720, 4000, 64000, 24, server_port, api, rtsp, work, browser_pid)
+            720, 4000, 64000, 24, server_port, api, rtsp, work, browser_pid,
+            cbr=False, system_audio=True)
         remote_probe, remote_problems = run_profile(
             page, "remote", remote_url, True,
             1080, 6000, 192000, 24, server_port, api, rtsp, work, browser_pid)
