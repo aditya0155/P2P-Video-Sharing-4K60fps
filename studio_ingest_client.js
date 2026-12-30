@@ -622,6 +622,7 @@
             // frames than the stream declares. This accumulator spends one
             // credit per encoded frame so the wire rate matches the rate.
             this.lastVideoSlot = -1;
+            this.waitingForCapture = false;
             this.lastKeyAt = 0;
             this.forceKeyframe = false;
             this.lastForcedKeyAt = -Infinity;
@@ -1080,7 +1081,19 @@
             if (!this.running) return;
             const now = performance.now();
             const latestSlot = Math.floor(Math.max(0, now - this.startedAt) * this.fps / 1000);
-            const elapsedSlots = latestSlot - this.lastVideoSlot;
+            let elapsedSlots = latestSlot - this.lastVideoSlot;
+            // A heartbeat can beat the track reader by a few milliseconds.
+            // Retry only a slot deferred for unchanged capture. All other
+            // decisions (including backpressure) remain final for that slot.
+            if (this.waitingForCapture) {
+                if (elapsedSlots === 0) {
+                    if (this.captureFrames === this.lastHighRateFrame) return;
+                    elapsedSlots = 1;
+                } else {
+                    this.unchangedSlots++;
+                }
+                this.waitingForCapture = false;
+            }
             if (elapsedSlots < 1) return;
 
             // The relay cannot produce the configured A/V stream without
@@ -1172,7 +1185,8 @@
                     && !this.canvasOnly && now - this.captureAt < 250) {
                 if (this.captureFrames === this.lastHighRateFrame && !this.forceKeyframe
                         && now - this.lastHighRateAt < 15) {
-                    this.unchangedSlots += elapsedSlots;
+                    this.unchangedSlots += elapsedSlots - 1;
+                    this.waitingForCapture = true;
                     return;
                 }
                 this.lastHighRateFrame = this.captureFrames;
@@ -1999,6 +2013,7 @@
             this.encoderWarm = false;
             const interval = 1000 / this.fps;
             this.lastVideoSlot = -1;
+            this.waitingForCapture = false;
             this.lastKeyAt = 0;
             this.frameIndex = 0;
 
