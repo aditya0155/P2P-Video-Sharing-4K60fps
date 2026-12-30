@@ -58,6 +58,7 @@ const MAX_PENDING_AUDIO = 2 * 1024 * 1024;
 // Frames held waiting for their media time. A backlog this deep means the pipe
 // is stalled; keeping it would only add latency once it recovers.
 const VIDEO_QUEUE_LIMIT = 4 * 1024 * 1024;
+const MAX_VIDEO_BITRATE = 50000000;
 // A frame this far past its due time is stale. With the adaptive playout clock
 // below, a frame's due time is never EARLIER than its arrival, so exceeding
 // this window means the pipe itself was wedged — not that the uplink is slow.
@@ -290,7 +291,7 @@ function normaliseConfig(input) {
         width: even(source.width, 160, 3840, 1920),
         height: even(source.height, 90, 2160, 1080),
         fps: clampInt(source.fps, 1, 120, 60),
-        bitrate: clampInt(source.bitrate, 100000, 50000000, 6000000),
+        bitrate: clampInt(source.bitrate, 100000, MAX_VIDEO_BITRATE, 6000000),
         cbr: source.cbr !== false,
         audio: Boolean(source.audio),
         audioBitrate: clampInt(source.audioBitrate, 32000, 320000, 128000),
@@ -598,11 +599,14 @@ function videoTimestamp(clock, rawUs, arrivalUs, stepUs, maxLeadUs) {
     return next;
 }
 
-// The remote playout buffer alone can exceed 4 MiB at 50 Mbps.
-// Provide room for a batch and an IDR, still bounded by time and count.
+// WebCodecs can feed the relay 44 Mbps on a 6 Mbps profile. The target
+// applies after re-encoding. A remote buffer must fit the incoming rate
+// during its 720 ms playout window plus a batch and a keyframe. This is
+// a ceiling, not a preallocation. The time and frame limits still apply.
 function queueByteBudget(config, marginUs) {
+    const inputBitrate = config.remote ? MAX_VIDEO_BITRATE : config.bitrate;
     return Math.max(VIDEO_QUEUE_LIMIT,
-        Math.ceil(config.bitrate / 8 * (marginUs / 1e6 + 0.5)));
+        Math.ceil(inputBitrate / 8 * (marginUs / 1e6 + 0.5)));
 }
 
 // Called only after removing a reference. A queued IDR is already a repair,

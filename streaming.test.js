@@ -275,6 +275,11 @@ test('queue byte limit leaves room for a high-rate remote playout buffer and one
     assert.equal(relay.queueByteBudget({bitrate:4000000},100000), 4*1024*1024);
     const high = relay.queueByteBudget({bitrate:50000000},720000);
     assert.ok(high >= 50000000 / 8 * 1.02);
+    // The 6 Mbps profile delivered 44 Mbps into the relay on fast motion.
+    // At 24 fps the regularly buffered frames alone exceeded the old limit.
+    const burst = relay.queueByteBudget({remote:true, bitrate:6000000},720000);
+    assert.ok(burst >= 44000000 / 8 * (0.72 + 0.3));
+    assert.equal(burst, high);
     assert.ok(high < 8*1024*1024);
 });
 
