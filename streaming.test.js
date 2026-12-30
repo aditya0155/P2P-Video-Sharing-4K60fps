@@ -583,6 +583,11 @@ test('240 fps is preserved end to end and slow capture avoids duplicate encodes'
         pub._tick();
     }
     assert.equal(pub.videoChunks,300);
+    // Close the last deferred slot with the next capture.
+    pub.captureFrames++;
+    pub.captureAt = now;
+    pub._tick();
+    assert.equal(pub.videoChunks,301);
     assert.equal(pub.unchangedSlots,180);
     assert.equal(pub.encoderSkipped,0);
 });
