@@ -414,6 +414,74 @@ test('a cold encoder can collect several inputs without dropping its oldest time
     assert.equal(pub.encoderRestarts, 0);
 });
 
+test('16-frame H.264 pipeline keeps receiving 60 fps without flush/restart starvation', () => {
+    for (const userAgent of ['Firefox/162.0', 'unknown']) {
+        let now = 1000;
+        const pub = publisher({navigator:{userAgent}}, () => now);
+        const fifo = [];
+        pub.startedAt = now;
+        pub._frameForEncode = timestamp => ({timestamp, close() {}});
+        pub._fail = assert.fail;
+        pub._drainEncoder = () => assert.fail('premature flush');
+        pub.encoder = {state:'configured', encodeQueueSize:0, encode(frame) {
+            fifo.push(frame.timestamp);
+            if (fifo.length > 16) {
+                pub._onChunk({timestamp:fifo.shift(), type:'key', byteLength:1, copyTo() {}});
+            }
+        }};
+        for (; now < 2000; now += 4) pub._tick();
+        assert.equal(pub.codecDepth,16);
+        const baseline = pub.videoChunks;
+        for (; now < 7000; now += 4) pub._tick();
+        assert.equal(pub.videoChunks - baseline,300);
+        assert.equal(pub.encoderRestarts,0);
+        assert.equal(pub.encoderSkipped,0);
+        assert.equal(pub.overloaded,false);
+        assert.equal(pub.pendingTimestamps.length,16);
+    }
+});
+
+test('4K internet batches allow a full round trip at 24 Mbps without delaying small batches', () => {
+    const pub = publisher();
+    pub.bitrate = 24000000;
+    assert.equal(pub._batchLimit(),256 * 1024);
+    pub.remote = true;
+    pub.audioEnabled = true;
+    assert.ok(pub._batchLimit() >= (3000000 + 192000) * 0.4);
+    pub.bitrate = 50000000;
+    assert.equal(pub._batchLimit(),2 * 1024 * 1024);
+});
+
+test('240 fps is preserved end to end and slow capture avoids duplicate encodes', () => {
+    const scope = {};
+    let now = 1000;
+    publisher(scope, () => now);
+    const pub = scope.StudioIngest.createPublisher({fps:240});
+    assert.equal(pub.fps,240);
+    assert.equal(relay.normaliseConfig({fps:240}).fps,240);
+    assert.equal(relay.normaliseConfig({fps:480}).fps,240);
+    assert.equal(scope.StudioIngest._pure.h264LevelIdc(3840,2160,240),61);
+    pub.running = true;
+    pub.startedAt = now;
+    pub.captureReader = {};
+    pub._frameForEncode = timestamp => ({timestamp, close() {}});
+    pub.encoder = {state:'configured', encodeQueueSize:0, encode(frame) {
+        pub._onChunk({type:'key', timestamp:frame.timestamp, byteLength:1, copyTo() {}});
+    }};
+    for (; now < 2000; now++) {
+        pub.captureFrames = Math.floor((now - 1000) * 0.24);
+        pub._tick();
+    }
+    assert.equal(pub.videoChunks,240);
+    for (; now < 3000; now++) {
+        pub.captureFrames = 240 + Math.floor((now - 2000) * 0.06);
+        pub._tick();
+    }
+    assert.equal(pub.videoChunks,300);
+    assert.equal(pub.unchangedSlots,180);
+    assert.equal(pub.encoderSkipped,0);
+});
+
 test('persistent 8 fps on a 60 fps broadcast changes encoders only for codec starvation', () => {
     for (const cause of ['encoder','scheduling','upload','relay','capture']) {
         const pub = publisher();

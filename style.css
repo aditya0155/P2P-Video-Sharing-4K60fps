@@ -155,6 +155,19 @@ body.perf-mode .ambient-orb {
     opacity: 0.1;
     filter: blur(40px);
 }
+
+/* The video already fills the compositor budget at high resolution or fps.
+   Leave the user's Eco toggle and the player controls alone. */
+body.dense-video .ambient-orb { display: none; }
+body.dense-video { background-image: none; }
+body.dense-video .video-container {
+    animation: none;
+    box-shadow: none;
+}
+body.dense-video :is(.app-header, .sidebar-section, .reaction-section) {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+}
 /* Eco Mode drops the grain too. This used to be `body.perf-mode .noise-overlay
    { display: none }`, but the grain now lives on the BODY background-image, so
    that selector was dead on arrival: the overlay is already display:none

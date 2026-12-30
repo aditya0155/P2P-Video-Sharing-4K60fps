@@ -76,14 +76,14 @@ document.addEventListener('DOMContentLoaded', () => {
 
     const DEFAULT_NOTICE = {
         title: 'H.264, bitrate enforced at the relay',
-        body: 'This page captures the screen and encodes H.264 with the GPU, then hands the frames '
+        body: 'This page captures the screen and encodes H.264, then hands the frames '
             + 'to the relay on the machine serving this page. The relay re-encodes to the exact '
             + 'resolution, frame rate and CBR bitrate you selected before publishing to the same '
             + '<code>live</code> path OBS uses. A remote browser sends the encoded frames through '
             + 'the same tunnel as the stream.',
-        foot: 'Studio defaults to 1920&times;1080 at 60 fps with 4 Mbps CBR and one-second keyframes. '
-            + 'Encoding keeps running when you switch away from this tab; no extra window '
-            + 'opens and nothing needs to be ticked before you start.',
+        foot: 'Encoding keeps running when you switch away from this tab. '
+            + 'On Windows with NVIDIA graphics, run <code>windows_studio.bat</code> from the project '
+            + 'folder for 4K60 and PC sound. It uses this relay without keeping a browser preview open.',
         icon: 'fa-bolt',
         kind: 'info'
     };
@@ -125,6 +125,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const audioPreflight = document.getElementById('audio-preflight');
     const audioPreflightText = document.getElementById('audio-preflight-text');
     const shareSoundBtn = document.getElementById('btn-share-sound');
+    const edgeLink = document.getElementById('open-edge');
     const pressureNote = document.getElementById('studio-pressure');
     const previewToggle = document.getElementById('btn-preview');
     const previewPaused = document.getElementById('preview-paused');
@@ -168,6 +169,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
     let displayStream = null;
     let soundTrack = null;
+    const firefoxPicker = /Firefox\//i.test(navigator.userAgent || '');
+    let soundPickFailed = false;
     let pickingSound = false;
     let pickingSource = false;
     let previewChoice = null;
@@ -770,6 +773,7 @@ document.addEventListener('DOMContentLoaded', () => {
             teardownCapture();
         }
         displayStream = stream;
+        soundPickFailed = false;
         previewChoice = null;
         setPreviewCovered(false);
         const videoTrack = videoTracks[0];
@@ -799,6 +803,7 @@ document.addEventListener('DOMContentLoaded', () => {
             });
         }
         if (shell) shell.classList.add('has-source');
+        setPreviewCovered((videoTrack.getSettings?.().displaySurface || selectedMode) === 'monitor');
 
         syncAudioAvailability();
         setStatus('capturing', 'Ready to go live');
@@ -930,7 +935,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if (original !== displayStream || !hasSource() || isTearingDown || active !== publisher) return;
             const track = extra.getAudioTracks().find(item => item.readyState === 'live');
             if (!track) {
-                showToast('No sound was shared. Choose Entire Screen and enable Share system audio, or select a tab with Share tab audio on.', 'warning');
+                soundPickFailed = true;
                 return;
             }
             // A live session with microphone audio already has a mixer and
@@ -979,7 +984,7 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         if (systemGain) systemGain.disabled = !hasDisplayAudio;
         if (systemGainRow) systemGainRow.style.opacity = hasDisplayAudio ? '1' : '0.45';
-        if (audioRecoveryBtn) audioRecoveryBtn.hidden = hasDisplayAudio || !displayStream;
+        if (audioRecoveryBtn) audioRecoveryBtn.hidden = hasDisplayAudio || !displayStream || firefoxPicker;
         updateAudioPreflight();
         refreshAudioHint();
     }
@@ -988,15 +993,24 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!audioPreflight) return;
         const shared = sharedAudioTrack();
         const tapUnavailable = isPublishing && publisher && !publisher.audioEnabled;
-        const missing = !shared && !systemAudioUserMuted;
+        const missing = !shared;
         audioPreflight.hidden = !hasSource() || (!missing && !tapUnavailable);
         if (audioPreflight.hidden) return;
-        shareSoundBtn.hidden = Boolean(tapUnavailable || isStarting || !missing);
-        const message = missing
-            ? (tapUnavailable ? 'No audio is broadcasting. Stop first, then add PC or tab sound. '
-                : 'PC sound is missing. Your picture will stay the same. ')
-                + 'Choose Entire Screen with “Share system audio” or a tab with “Share tab audio”.'
-            : 'Audio could not start. Stop and restart from this tab to reconnect audio.';
+        shareSoundBtn.hidden = Boolean(tapUnavailable || isStarting || !missing || firefoxPicker);
+        if (edgeLink) {
+            edgeLink.hidden = !missing || !firefoxPicker || isPublishing || isStarting
+                || !/Win/i.test(navigator.platform || '');
+            if (!edgeLink.hidden) edgeLink.href = 'microsoft-edge:' + location.origin + '/streaming/studio';
+        }
+        if (audioRecoveryBtn) audioRecoveryBtn.hidden = !missing || firefoxPicker || isPublishing || isStarting;
+        let message;
+        if (!missing) message = 'Audio could not start. Stop and restart from this tab to reconnect audio.';
+        else if (firefoxPicker) {
+            message = 'Firefox and Zen shared video only. For PC sound on Windows, '
+                + 'use windows_studio.bat with NVIDIA or open this page in Chrome or Edge.';
+        } else if (tapUnavailable) message = 'Video only. Stop the broadcast to add a sound source.';
+        else if (soundPickFailed) message = 'The picker returned video only. In Chrome or Edge, choose Entire Screen and turn on Share system audio. On Windows with NVIDIA you can also use windows_studio.bat.';
+        else message = 'No PC sound selected. You can add audio without changing the picture.';
         if (audioPreflightText.textContent !== message) audioPreflightText.textContent = message;
     }
 
@@ -1027,6 +1041,9 @@ document.addEventListener('DOMContentLoaded', () => {
             return mic
                 ? `${source} is being captured and mixed with the microphone.`
                 : `${source} is being captured. The microphone is off.`;
+        }
+        if (firefoxPicker || soundPickFailed || isPublishing) {
+            return mic ? 'Only microphone audio is selected.' : 'No audio source selected.';
         }
         if (selectedMode === 'browser') {
             return 'This tab was shared without audio. Press "Pick again with audio" below, then '
@@ -1224,7 +1241,7 @@ document.addEventListener('DOMContentLoaded', () => {
         isPublishing = true;
         // A monitor that includes Studio can feed the preview back into itself.
         const surface = displayStream.getVideoTracks()[0]?.getSettings?.()?.displaySurface;
-        setPreviewCovered(previewChoice ?? (surface === 'monitor' && Boolean(localPublisher.captureReader)));
+        setPreviewCovered(previewChoice ?? ((surface || selectedMode) === 'monitor'));
         otherPublisherLive = false;
         setBusy(false);
         setStatus('connecting', 'Connecting');
@@ -1428,7 +1445,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 encoder: 'Video encoding is falling behind.',
                 scheduling: 'The browser is missing frame deadlines. Hide the local preview or close busy tabs.',
                 upload: 'The upload is backing up. Studio is adapting the bitrate.',
-                capture: 'The shared screen is not delivering readable frames.',
+                capture: stats.targetFps > 60 ? 'The screen supplied fewer new frames than requested.'
+                    : 'The shared screen is not delivering readable frames.',
                 relay: 'The host is dropping late frames.'
             }[stats.bottleneck];
             pressureNote.hidden = !cause;
@@ -1440,6 +1458,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 + `${(stats.encoderSkipped || 0) - upload - scheduling} skipped by the encoder, `
                 + `${upload} waiting for upload, ${scheduling} missed deadlines, `
                 + `${stats.captureSkipped || 0} missing capture frames, `
+                + `${stats.unchangedSlots || 0} intervals without a new picture, `
                 + `${stats.serverDropped || 0} dropped by the relay, `
                 + `${stats.droppedAudio || 0} audio frames dropped.`;
         }

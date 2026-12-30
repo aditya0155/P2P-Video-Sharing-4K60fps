@@ -3797,6 +3797,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // playing until the new one takes over. A full teardown releases both.
     function cleanupConnection(keepPicture = false) {
         console.log("[WebRTC] Cleaning up PeerConnection...");
+        if (!keepPicture) document.body.classList.remove('dense-video');
         connectionAttemptId += 1;
         if (connectTimeout) {
             clearTimeout(connectTimeout);
@@ -5622,6 +5623,11 @@ document.addEventListener('DOMContentLoaded', () => {
                     const decodedDiff = decoded - lastFramesDecodedCount;
                     const measuredFps = timeDiffSec > 0 && decodedDiff >= 0 ? decodedDiff / timeDiffSec : null;
                     const reportedFps = Number.isFinite(videoStats.framesPerSecond) ? videoStats.framesPerSecond : null;
+                    // Reserve compositor bandwidth before UHD or high-refresh
+                    // playback drops frames. Release it on a lighter track.
+                    const highRate = (reportedFps ?? measuredFps) > 75;
+                    const largeFrame = player.videoWidth * player.videoHeight >= 3840 * 2160;
+                    document.body.classList.toggle('dense-video', largeFrame || highRate);
                     // What the viewer SEES is the presented-frame rate from
                     // requestVideoFrameCallback, not the decoder's output rate.
                     // `framesPerSecond` and `framesDecoded` are both derived from

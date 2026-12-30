@@ -14,7 +14,7 @@
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Orbitron:wght@500;600;700&family=Fira+Code:wght@400;500&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
-    <link rel="stylesheet" href="/streaming/studio.css?v=3.0.14">
+    <link rel="stylesheet" href="/streaming/studio.css?v=3.1.0">
 </head>
 <body>
     <div class="ambient-bg" aria-hidden="true">
@@ -52,7 +52,7 @@
             </div>
 
             <p class="studio-notice-body" id="studio-notice-body">
-                This page captures the screen and encodes H.264 with the GPU, then hands the frames
+                This page captures the screen and encodes H.264, then hands the frames
                 to the relay on the machine serving this page. The relay re-encodes to the exact
                 resolution, frame rate and CBR bitrate you selected before publishing to the same
                 <code>live</code> path OBS uses. A remote browser sends the encoded frames through
@@ -60,9 +60,9 @@
             </p>
 
             <p class="studio-notice-foot" id="studio-notice-foot">
-                Studio defaults to 1920&times;1080 at 60 fps with 4 Mbps CBR and one-second keyframes.
-                Encoding keeps running when you switch away from this tab. No extra window opens
-                and there is nothing to tick before you start.
+                Encoding keeps running when you switch away from this tab.
+                On Windows with NVIDIA graphics, run <code>windows_studio.bat</code> from the project
+                folder for 4K60 and PC sound. It uses this relay without keeping a browser preview open.
             </p>
         </section>
 
@@ -110,6 +110,7 @@
                 <div id="audio-preflight" class="studio-signal" role="status" hidden>
                     <span id="audio-preflight-text"></span>
                     <button type="button" class="studio-btn studio-btn-secondary" id="btn-share-sound">Add PC or tab sound</button>
+                    <a class="studio-btn studio-btn-secondary" id="open-edge" hidden>Open Studio in Edge</a>
                 </div>
                 <div id="studio-pressure" class="studio-signal" role="status" hidden></div>
                 <div class="studio-transport">
@@ -207,13 +208,12 @@
                         <span class="studio-label">Video codec</span>
                         <div class="studio-static">
                             <i class="fa-solid fa-microchip" aria-hidden="true"></i>
-                            <span>H.264 &middot; hardware encoder</span>
+                            <span>H.264 &middot; automatic</span>
                         </div>
                     </div>
                     <p class="studio-hint" id="codec-hint">
-                        The GPU captures and encodes H.264, then the host relay re-encodes it to your
-                        selected resolution, frame rate and bitrate. AV1, VP9 and VP8 are not used on
-                        this path.
+                        Studio requests a hardware encoder first. The browser may use software.
+                        The host relay applies your selected bitrate.
                     </p>
 
                     <div class="studio-field">
@@ -231,6 +231,13 @@
                     <div class="studio-field">
                         <label class="studio-label" for="sel-framerate">Frame rate</label>
                         <select id="sel-framerate" class="studio-select">
+                            <option value="240">240 fps</option>
+                            <option value="200">200 fps</option>
+                            <option value="180">180 fps</option>
+                            <option value="165">165 fps</option>
+                            <option value="144">144 fps</option>
+                            <option value="120">120 fps</option>
+                            <option value="90">90 fps</option>
                             <option value="60" selected>60 fps</option>
                             <option value="30">30 fps</option>
                             <option value="24">24 fps</option>
@@ -243,7 +250,7 @@
                             Video bitrate
                             <span class="studio-label-value" id="bitrate-value">4000 kbps</span>
                         </label>
-                        <input type="range" id="rng-bitrate" class="studio-slider" min="500" max="20000" step="250" value="4000" title="Video bitrate" aria-label="Video bitrate">
+                        <input type="range" id="rng-bitrate" class="studio-slider" min="500" max="50000" step="250" value="4000" title="Video bitrate" aria-label="Video bitrate">
                     </div>
 
                     <div class="studio-field">
@@ -296,7 +303,7 @@
 
     <!-- The ingest client defines window.StudioIngest, which studio.js uses.
          Classic scripts execute in order, so this must stay before studio.js. -->
-    <script src="/streaming/studio_ingest_client.js?v=3.0.14"></script>
-    <script src="/streaming/studio.js?v=3.0.14"></script>
+    <script src="/streaming/studio_ingest_client.js?v=3.1.0"></script>
+    <script src="/streaming/studio.js?v=3.1.0"></script>
 </body>
 </html>

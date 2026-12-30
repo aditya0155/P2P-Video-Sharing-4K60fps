@@ -290,7 +290,7 @@ function normaliseConfig(input) {
     return {
         width: even(source.width, 160, 3840, 1920),
         height: even(source.height, 90, 2160, 1080),
-        fps: clampInt(source.fps, 1, 120, 60),
+        fps: clampInt(source.fps, 1, 240, 60),
         bitrate: clampInt(source.bitrate, 100000, MAX_VIDEO_BITRATE, 6000000),
         cbr: source.cbr !== false,
         audio: Boolean(source.audio),
@@ -996,6 +996,19 @@ function createStudioIngest(options = {}) {
     }
 
     function writeVideo(session, payload, ptsUs) {
+        // Native Studio already encodes once at the selected rate. Limit the
+        // bytes we will forward irrespective of the client's timestamps.
+        if (session.copyBudget) {
+            const budget = session.copyBudget;
+            const now = monotonicUs();
+            budget.bytes = Math.min(budget.capacity,
+                budget.bytes + (now - budget.at) * budget.bytesPerUs) - payload.length;
+            budget.at = now;
+            if (budget.bytes < 0) {
+                failSession(session, 'Native video exceeded the negotiated upload bitrate.');
+                return;
+            }
+        }
         session.videoBytes += payload.length;
         session.videoFrames += 1;
         session.receivedVideo += 1;
@@ -1254,6 +1267,7 @@ function createStudioIngest(options = {}) {
                 ok: true,
                 batch: cursor ? batchId : undefined,
                 frames,
+                droppedVideo: session.copyBudget ? session.droppedVideo : undefined,
                 needKeyframe: Boolean(session.needKeyframe)
             });
         }
@@ -1426,7 +1440,17 @@ function createStudioIngest(options = {}) {
         // Host-only choice. Re-encoding enforces the configured rate on
         // browsers that ignore bitrate. A known-good encoder can instead
         // retain its bitstream and avoid the second decode/encode entirely.
-        const videoEncoder = process.env.STUDIO_VIDEO_MODE === 'copy'
+        // A second 4K60 encode costs a full decode and 498 million pixels/s.
+        // Keep rate enforcement on browser sessions. Desktop NVENC supplies
+        // low-delay, no-B-frame Annex B with an explicit VBV and GOP.
+        const nativeCopy = !process.env.STUDIO_VIDEO_MODE && input?.videoSource === 'desktop-nvenc'
+            && input.sequenced === true && config.fps >= 30;
+        if (nativeCopy) {
+            const capacity = Math.max(1024 * 1024, config.bitrate * 3 / 8);
+            session.copyBudget = {capacity, bytes: capacity, at: monotonicUs(),
+                bytesPerUs: config.bitrate * 1.12 / 8000000};
+        }
+        const videoEncoder = process.env.STUDIO_VIDEO_MODE === 'copy' || nativeCopy
             ? null : await getVideoEncoder(ffmpegPath);
         // The probe is asynchronous, so a second broadcast can start while it
         // runs. createSession() deliberately finishes the old session before

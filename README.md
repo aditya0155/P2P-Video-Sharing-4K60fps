@@ -26,6 +26,14 @@ Either broadcaster publishes to the same `live` path; use whichever you prefer. 
 
 Start with CBR and a 1-second keyframe interval (2s doubles each keyframe burst and doubles how long packet-loss recovery waits for the next IDR — both read as viewer stutter). Choose a bitrate below the hotspot's sustained upload rate and leave roughly 25% headroom. A hotspot may vary over time, so 4K/60 quality and latency depend on the measured upload and the viewer's connection.
 
+**Windows Studio for NVIDIA laptops**
+
+Start the updated host, then open `windows_studio.bat` on the Windows PC you want to share. This requires Python with Tk and the FFmpeg build described below with `gfxcapture` and NVENC. The launcher installs PyAudioWPatch in `.studio-runtime` on first use. Check the destination and monitor number, then click **Start broadcasting**. It shares the **whole selected display** and, if enabled, all sound on the default Windows playback device. It never opens a microphone. Stop sharing before switching playback devices. Run only one broadcaster at a time.
+
+The default destination is the public HTTPS relay at `https://stream.rydius.in`. Viewers use the usual watch page. The GPU scales and encodes the display, and the host forwards that H.264 with a bounded rate budget and converts PCM to Opus. The sender displays acknowledged fps, queued frames and relay drops. Leave `STUDIO_VIDEO_MODE` unset for this mode. Set it to `encode` to require transcoding on the host.
+
+Start with 2160p60 at 24 Mbps on a fast link or 1080p60 at 8.5 Mbps. Allow another 1.55 Mbps for PC sound plus network overhead and headroom. Output larger than the monitor is upscaled. For 120–240 fps try 1080p or 720p and use a high-refresh display on both ends. High-refresh mode sends the frames Windows supplies. Static content, GPU throughput, network capacity and the receiver's display all affect the actual rate. A 240 fps target does not guarantee 240 distinct pictures per second.
+
 **Option B - broadcasting from the browser, no OBS.**
 
 `http://127.0.0.1:3000/streaming/studio` - the **Broadcast** button on the player
@@ -47,9 +55,9 @@ and available uplink before using it. Remove the variable and restart the
 host to restore rate enforcement. This setting only affects browser Studio.
 Raw audio alone needs about 1.55 Mbps of upload bandwidth from remote Studio.
 
-For PC sound, choose **Entire Screen** and enable **Share system audio**. If your chosen window has no audio, use **Add PC or tab sound** before starting. The second picker takes only the sound and keeps the original picture. Studio can also attach sound while live if a microphone already opened the audio channel. A video-only broadcast needs a restart to add an audio channel. A muted microphone is fine for PC sound.
+For PC sound in Chrome or Edge on Windows, choose **Entire Screen** and enable **Share system audio**. Firefox and Zen can return just video. Use Windows Studio or change browsers if that happens. If your chosen window has no audio, use **Add PC or tab sound** before starting. The second picker takes only the sound and keeps the original picture. Studio can also attach sound while live if a microphone already opened the audio channel. A video-only broadcast needs a restart to add an audio channel. A muted microphone is fine for PC sound.
 
-Studio hides the local monitor preview when it can read frames directly from the screen track. This avoids capturing the preview inside itself. **Show preview** restores it without changing what viewers receive. Hover over **Dropped** for the breakdown by capture, scheduling, encoding, upload and relay. At 1080p50 and above the software relay uses a faster x264 preset to leave CPU time for capture and playback. The bitrate controls still apply.
+Studio hides the local monitor preview to avoid capturing the preview inside itself. **Show preview** restores it. Hover over **Dropped** for the breakdown by capture, scheduling, encoding, upload and relay. At 1080p50 and above the software relay uses a faster x264 preset to leave CPU time for capture and playback. The bitrate controls still apply.
 
 Studio opens at 1920x1080, 60 fps, CBR 4 Mbps with one-second keyframes. The local preview is the raw capture, so watch the FPS and
 dropped-frame meters, not the preview. Encoding keeps running when you switch

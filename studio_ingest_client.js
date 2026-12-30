@@ -76,6 +76,10 @@
     // window. A deeper queue (14 or 20) was measured to add latency and more
     // skips, not throughput, because it only delays the overflow.
     const ENCODER_QUEUE_LIMIT = 10;
+    // encodeQueueSize omits pictures already consumed by the codec. Some
+    // implementations keep 16 of those even in realtime mode. This limit is
+    // for learning that depth, not the normal input queue.
+    const PIPELINE_PROBE_LIMIT = 32;
     // One frame time of coalescing: a batch normally carries 1-2 video frames
     // and 1-2 audio frames, keeping the request rate near 30/s instead of 60/s
     // without adding a perceptible delay.
@@ -500,7 +504,7 @@
             this.video = opts.video;                 // playing <video> element
             this.width = evenInt(opts.width, 1920);
             this.height = evenInt(opts.height, 1080);
-            this.fps = Math.min(120, Math.max(1, Math.round(opts.fps || 60)));
+            this.fps = Math.min(240, Math.max(1, Math.round(opts.fps || 60)));
             this.bitrate = Math.min(50000000, Math.max(100000, Math.round(opts.bitrate || 6000000)));
             this.audioBitrate = Math.min(320000, Math.max(32000, Math.round(opts.audioBitrate || 128000)));
             // Remote pages upload through a tunnel; the relay tolerates more
@@ -524,6 +528,9 @@
             this.captureReader = null;
             this.latestCapture = null;
             this.captureFrames = 0;
+            this.unchangedSlots = 0;
+            this.lastHighRateFrame = null;
+            this.lastHighRateAt = -Infinity;
             this.captureAt = 0;
             this.captureMissingSince = null;
             this.captureSkipped = 0;
@@ -579,6 +586,8 @@
             this.overloaded = false;
             this.directFrames = 0;
             this.pendingTimestamps = [];
+            this.codecDepth = 0;
+            this.expectBufferedCodec = /Firefox\//i.test(global.navigator?.userAgent || '');
             this.lastOutputAt = 0;
             this.waitingSince = null;
             this.encoderRestarts = 0;
@@ -666,14 +675,19 @@
             while (this.pendingTimestamps.length && this.pendingTimestamps[0] <= chunk.timestamp) {
                 this.pendingTimestamps.shift();
             }
+            if (!this.encoderWarm && !this.drainPending) {
+                const depth = this.pendingTimestamps.length - (this.encoder?.encodeQueueSize || 0);
+                this.codecDepth = depth >= 6 ? Math.min(PIPELINE_PROBE_LIMIT - 2, depth) : 0;
+            }
             this.waitingSince = this.pendingTimestamps.length ? this.lastOutputAt : null;
             const isKey = chunk.type === 'key';
             const age = Math.max(0, performance.now() - this.startedAt - chunk.timestamp / 1000);
             // A keyframe spike can fill a healthy GPU queue briefly. Only
             // shrink the queue when output actually trails the media clock.
             this.encodeDelayMs += (age - this.encodeDelayMs) * 0.2;
-            if (this.encodeDelayMs > 180) this.overloaded = true;
-            if (this.encodeDelayMs < 70) this.overloaded = false;
+            const excessMs = this.encodeDelayMs - this.codecDepth * 1000 / this.fps;
+            if (excessMs > 180) this.overloaded = true;
+            if (excessMs < 70) this.overloaded = false;
             if (this.recoveryStep) {
                 // Re-arm after a sustained minute of successful output, not
                 // just a single callback between consecutive device hangs.
@@ -755,6 +769,9 @@
                     this.latestCapture = value;
                     this.captureAt = performance.now();
                     this.captureFrames++;
+                    // At high rates the track is a better clock than a timer
+                    // clamped to 4 ms. _tick still enforces one frame per slot.
+                    if (this.fps > 60) this._tick();
                 }
             } catch (err) {
                 if (this.running) console.warn('[StudioIngest] Using preview capture:', err);
@@ -900,6 +917,7 @@
             this.pendingTimestamps.length = 0;
             this.waitingSince = null;
             this.encoderWarm = false;
+            this.codecDepth = 0;
             this.overloaded = false;
             this.encodeDelayMs = 0;
             this.forceKeyframe = true;
@@ -945,7 +963,7 @@
             const next = this.rateSample = {
                 at: now, frames: this.videoChunks, bytes: this.videoBytes,
                 upload: this.uploadSkipped + this.droppedVideo,
-                schedule: this.scheduleSkipped, capture: this.captureSkipped,
+                schedule: this.scheduleSkipped, capture: this.captureSkipped + this.unchangedSlots,
                 codec: this.encoderSkipped - this.uploadSkipped - this.scheduleSkipped,
                 relay: this.serverDropped, encoder: this.encoder
             };
@@ -1015,7 +1033,14 @@
             if (this._checkOutputRate(now)) return;
             const encoder = this.encoder;
             if (!encoder || encoder.state !== 'configured') return;
-            if (this.waitingSince !== null && now - this.waitingSince >= 600) {
+            const waiting = this.waitingSince === null ? 0 : now - this.waitingSince;
+            // A drained submission queue with no output can be lookahead.
+            // Feed at the actual capture rate until we see the first output.
+            // Flushing early would measure the flush rather than the pipeline.
+            const probing = !this.encoderWarm && encoder.encodeQueueSize <= 1 &&
+                (this.expectBufferedCodec || (waiting >= 150 && this.pendingTimestamps.length >= 3));
+            const filling = probing && this.pendingTimestamps.length < PIPELINE_PROBE_LIMIT;
+            if (!filling && waiting >= 600) {
                 this._drainEncoder(encoder, now);
                 if (this.drainPending) return;
             }
@@ -1044,10 +1069,10 @@
             // picture. Keep the fast single-frame start, then feed a bounded
             // pipeline as the driver consumes requests. Never erase outstanding
             // timestamps just because a callback is slow.
-            const waiting = this.waitingSince === null ? 0 : now - this.waitingSince;
             const priming = Math.min(8, 1 + Math.floor(waiting / 50));
-            const pendingLimit = !this.encoderWarm ? priming
-                : (this.overloaded ? Math.max(2, priming) : ENCODER_QUEUE_LIMIT + 2);
+            const pendingLimit = !this.encoderWarm ? (probing ? PIPELINE_PROBE_LIMIT : priming)
+                : Math.max(this.codecDepth + (this.overloaded ? 2 : 5),
+                    this.overloaded ? Math.max(2, priming) : ENCODER_QUEUE_LIMIT + 2);
             if (this.pendingTimestamps.length >= pendingLimit) {
                 if (this.encoderWarm) this.encoderSkipped += elapsedSlots;
                 return;
@@ -1061,7 +1086,25 @@
                 return;
             }
             if (this.awaitingKey && now - this.lastKeyAt >= 200) this._requestKeyframe();
-            const dueFrames = this.frameIndex === 0 || this.overloaded ? 1 : Math.min(2, elapsedSlots);
+            // At high refresh never turn an unchanged 60 Hz input into
+            // four identical 240 Hz submissions. Keep a low-rate refresh
+            // during static intervals so the relay and joining viewers
+            // still receive a decodable picture and periodic keyframes.
+            if (this.fps > 60) {
+                const serial = this.captureReader ? this.captureFrames
+                    : this.video?.getVideoPlaybackQuality?.().totalVideoFrames;
+                if (Number.isFinite(serial)) {
+                    if (serial === this.lastHighRateFrame && !this.forceKeyframe
+                            && now - this.lastHighRateAt < (this.encoderWarm ? 100 : 16)) {
+                        this.unchangedSlots += elapsedSlots;
+                        return;
+                    }
+                    this.lastHighRateFrame = serial;
+                    this.lastHighRateAt = now;
+                }
+            }
+            const dueFrames = this.frameIndex === 0 || this.overloaded || this.fps > 60
+                ? 1 : Math.min(2, elapsedSlots);
             if (this.encoderWarm) {
                 this.encoderSkipped += elapsedSlots - dueFrames;
                 this.scheduleSkipped += elapsedSlots - dueFrames;
@@ -1194,7 +1237,8 @@
                 this.heartbeatUrl = url;
                 worker.postMessage({
                     type: 'start',
-                    interval: Math.max(1, Math.round(1000 / this.fps / 2))
+                    interval: this.fps > 60 ? Math.max(4, Math.floor(1000 / this.fps))
+                        : Math.max(1, Math.round(1000 / this.fps / 2))
                 });
                 return true;
             } catch (err) {
@@ -1295,7 +1339,7 @@
                 : sample;
             this.uploadWindowBytes = 0;
             this.uploadWindowMs = 0;
-            this.batchBytes = adaptiveBatchBytes(this.uploadRate);
+            this.batchBytes = this._batchLimit();
 
             // A small, uncongested POST measures round-trip overhead, not
             // available bandwidth. Require actual backlog before downshifting.
@@ -1351,6 +1395,17 @@
             this.forceKeyframe = true;
             this.emit('bitrate', { bitrate });
             return true;
+        }
+
+        _batchLimit() {
+            const base = adaptiveBatchBytes(this.uploadRate);
+            if (!this.remote) return base;
+            // With one acknowledged upload at a time a 256 KiB ceiling caps
+            // throughput below 21 Mbps at 100 ms RTT even on a fast link.
+            // Allow queued 4K media to amortize a long RTT. Never wait for
+            // this many bytes before sending the available frames.
+            const bytesPerSec = this.bitrate / 8 + (this.audioEnabled ? PCM_BYTES_PER_SEC : 0);
+            return Math.max(base, Math.min(2 * 1024 * 1024, Math.ceil(bytesPerSec * 0.4)));
         }
 
         // Sends batches until stopped. Each batch is a finite Blob: Chromium
@@ -1848,7 +1903,7 @@
             this._readCapture();
             this.statsAt = this.startedAt;
             this.uploadRate = 0;
-            this.batchBytes = BATCH_MAX_BYTES;
+            this.batchBytes = this._batchLimit();
             this.uploadWindowBytes = 0;
             this.uploadWindowMs = 0;
             this.uploadSamples = 0;
@@ -1982,11 +2037,13 @@
                 scheduleSkipped: this.scheduleSkipped,
                 bottleneck: this.bottleneck,
                 captureFrames: this.captureFrames,
+                unchangedSlots: this.unchangedSlots,
                 encoderRestarts: this.encoderRestarts,
                 directFrames: this.directFrames,
                 captureSkipped: this.captureSkipped,
                 stagingCanvas: Boolean(this.canvas),
                 inFlight: this.pendingTimestamps.length,
+                codecDepth: this.codecDepth,
                 encodeDelayMs: Math.round(this.encodeDelayMs),
                 overloaded: this.overloaded,
                 serverDropped: this.serverDropped,
