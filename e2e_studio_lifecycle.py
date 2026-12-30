@@ -274,12 +274,38 @@ def main():
             send({type:'stats',fps:117,bitrate:9000000,dropped:2,queued:4})""")
         expect(badge).to_have_text('Live')
         expect(page.locator('#meter-fps')).to_have_text('117')
+        panel.locator('summary').press('Enter')
+        expect(snapshot).to_contain_text('H.264 read from FFmpeg unavailable')
+        expect(snapshot).to_contain_text('relay drops 2')
+        page.evaluate("""() => {
+            Object.defineProperty(navigator, 'clipboard', {value:{
+                writeText: async text => { window.nativeReport = text; }
+            }});
+            send({type:'stats', fps:95, parsedFps:119, queued:28, bitrate:8200000,
+                  intervalMs:1100, uptimeMs:2100, maxQueueWaitMs:214, maxPtsGapMs:16.7,
+                  maxAckMs:350, retriesTotal:1, dropped:0, relayDroppedTotal:null});
+        }""")
+        expect(snapshot).to_contain_text('H.264 read from FFmpeg 119 · acknowledged 95')
+        expect(snapshot).to_contain_text('relay drops unavailable')
+        expect(snapshot).to_contain_text('wait before upload 214 ms')
+        expect(page.locator('#meter-dropped')).to_have_text('—')
+        button.click()
+        expect(panel.locator('#copy-result')).to_have_text('Copied 2 samples.')
+        rows = list(csv.DictReader(page.evaluate('nativeReport').splitlines()))
+        assert rows[0]['parsedFps'] == '' and rows[0]['relayDroppedTotal'] == '2'
+        assert rows[1]['sourceFps'] == rows[1]['submittedFps'] == rows[1]['relayDroppedTotal'] == ''
+        assert rows[1]['maxAckMs'] == '350' and rows[1]['acknowledgedFps'] == '95'
+        assert rows[1]['parsedFps'] == '119' and rows[1]['maxPtsGapMs'] == '16.7'
+        page.evaluate("send({type:'stats',fps:120,queued:0,bitrate:9000000,relayDroppedTotal:0})")
+        expect(page.locator('#meter-dropped')).to_have_text('0')
         expect(page.locator('#chk-system-audio')).to_be_checked()
         expect(page.locator('#sel-framerate')).to_be_disabled()
         assert page.evaluate("document.querySelector('#outgoing-level').style.width === '42%'")
         stop.click()
         expect(badge).to_have_text('Stopped')
         assert page.evaluate("desktopSignal.aborted")
+        expect(panel).to_be_hidden()
+        expect(snapshot).to_be_empty()
         expect(page.locator('#sel-framerate')).to_be_enabled()
         pick.click()
         if mic.is_checked():

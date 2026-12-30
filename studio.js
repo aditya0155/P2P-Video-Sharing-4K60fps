@@ -1463,7 +1463,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // Store only numeric values from this fixed list. Never retain publisher
     // objects or configuration. Timestamps are relative to broadcast start.
     function recordSample(s, codecSkipped) {
-        const counters = {
+        appendSample({
             uptimeMs: s.uptimeMs, targetFps: s.targetFps, sourceFps: s.captureFps,
             submittedFps: s.submittedFps, encodedFps: s.fps,
             smoothedOutputAgeMs: s.videoChunks ? s.encodeDelayMs : null,
@@ -1475,10 +1475,38 @@ document.addEventListener('DOMContentLoaded', () => {
             encoderSkippedTotal: codecSkipped, uploadSkippedTotal: s.uploadSkipped,
             browserDroppedTotal: s.droppedVideo, relayDroppedTotal: s.serverDropped,
             unchangedTotal: s.unchangedSlots, restartsTotal: s.encoderRestarts, retriesTotal: s.uploadRetries
-        };
+        });
+    }
+
+    function appendSample(counters) {
         const row = Object.values(counters).map(n => Number.isFinite(n) ? Number(n.toFixed(1)) : '').join(',');
         samples.push({at: performance.now(), header: Object.keys(counters).join(','), row});
         trimSamples();
+    }
+
+    function desktopDiagnostics(event, settings) {
+        // Older helpers used zero even when the relay omitted the counter.
+        const drops = 'relayDroppedTotal' in event ? event.relayDroppedTotal
+            : event.dropped > 0 ? event.dropped : null;
+        const show = (value, unit = '') => Number.isFinite(value) ? value + unit : 'unavailable';
+        meterDropped.textContent = Number.isFinite(drops) ? String(drops) : '—';
+        if (!diagnostics) return;
+        appendSample({
+            uptimeMs: event.uptimeMs, intervalMs: event.intervalMs, targetFps: settings.fps,
+            sourceFps: null, submittedFps: null, parsedFps: event.parsedFps,
+            acknowledgedFps: event.fps, maxPtsGapMs: event.maxPtsGapMs,
+            queuedFrames: event.queued, maxQueueWaitMs: event.maxQueueWaitMs,
+            maxAckMs: event.maxAckMs, acknowledgedBps: event.bitrate,
+            requestedBps: settings.kbps * 1000, retriesTotal: event.retriesTotal,
+            relayDroppedTotal: drops
+        });
+        diagnostics.hidden = false;
+        snapshot.textContent = [
+            `Windows FPS · target ${settings.fps} · H.264 read from FFmpeg ${show(event.parsedFps)} · acknowledged ${show(event.fps)}`,
+            `Waiting to upload ${show(event.queued)} frames · retries ${show(event.retriesTotal)} · relay drops ${show(drops)}`,
+            `Peaks over last sample (${show(event.intervalMs, ' ms')}) · video timestamp gap ${show(event.maxPtsGapMs, ' ms')} · wait before upload ${show(event.maxQueueWaitMs, ' ms')} · upload through acknowledgement ${show(event.maxAckMs, ' ms')}`,
+            'Capture FPS, encoder submission, encode delay and local drops are unavailable. Samples update after acknowledged uploads.'
+        ].join('\n');
     }
 
     function trimSamples() {
@@ -1494,13 +1522,13 @@ document.addEventListener('DOMContentLoaded', () => {
             copyResult.textContent = 'Waiting for a fresh sample. Try again in a second.';
             return;
         }
-        const active = publisher;
+        const active = desktopJob || publisher;
         const report = [samples[0].header, ...samples.map(sample => sample.row)].join('\n');
         try {
             await navigator.clipboard.writeText(report);
-            if (publisher === active) copyResult.textContent = 'Copied ' + (report.split('\n').length - 1) + ' samples.';
+            if ((desktopJob || publisher) === active) copyResult.textContent = 'Copied ' + (report.split('\n').length - 1) + ' samples.';
         } catch {
-            if (publisher !== active) return;
+            if ((desktopJob || publisher) !== active) return;
             copyResult.textContent = 'Clipboard unavailable. Copy the selected text manually.';
             manualCopy.value = report;
             manualCopy.hidden = false;
@@ -1893,7 +1921,8 @@ document.addEventListener('DOMContentLoaded', () => {
                         meterResolution.title = 'Windows output resolution';
                         meterCodec.textContent = 'H.264 (NVENC)';
                         meterKeyframes.textContent = '—';
-                        meterDropped.title = 'Frames dropped by the relay';
+                        meterDropped.textContent = '—';
+                        meterDropped.title = 'Frames dropped by the relay when reported';
                         refreshTransport(event.encoder === 'copy' ? 'Live. The relay forwards the GPU output directly.' : 'Live. The relay is re-encoding video.');
                     }
                     if (event.type === 'level') outgoingLevel.style.width = event.percent + '%';
@@ -1901,7 +1930,7 @@ document.addEventListener('DOMContentLoaded', () => {
                         meterFps.textContent = String(event.fps);
                         meterFps.title = 'Frames acknowledged per second. Network bursts can temporarily exceed the target.';
                         meterBitrate.textContent = formatBitrate(event.bitrate);
-                        meterDropped.textContent = String(event.dropped);
+                        desktopDiagnostics(event, settings);
                         pressureNote.hidden = event.queued < settings.fps / 3 && event.fps >= settings.fps * 0.9;
                         pressureNote.textContent = event.fps + ' of ' + settings.fps + ' fps sent. '
                             + event.queued + ' frames waiting for upload.';
@@ -1925,6 +1954,7 @@ document.addEventListener('DOMContentLoaded', () => {
             systemGainRow.hidden = false;
             previewPaused.textContent = pausedText;
             meters.hidden = pressureNote.hidden = true;
+            resetMeters();
             stopLevelMeter();
             if (!hasSource()) teardownCapture();
             updateSourceUi();

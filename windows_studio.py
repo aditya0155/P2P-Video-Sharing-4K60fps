@@ -160,7 +160,9 @@ class Relay:
         self.conn = cls(url.hostname, url.port, timeout=6)
         self.session = None
         self.batch = 0
-        self.dropped = 0
+        # Some relay modes omit drop counts from batch acknowledgements.
+        self.dropped = None
+        self.retries = 0
 
     def request(self, method, path, body=None, media='application/json'):
         if not path.startswith('/stream-api/studio/'):
@@ -189,12 +191,13 @@ class Relay:
                 if ack.get('batch') != self.batch or ack.get('frames') != count:
                     raise RuntimeError('Relay did not acknowledge all frames.')
                 self.batch += 1
-                self.dropped = ack.get('droppedVideo', self.dropped)
+                self.dropped = ack.get('droppedVideo')
                 return
             except (OSError, http.client.HTTPException):
                 self.conn.close()
                 if attempt == 2:
                     raise
+                self.retries += 1
                 stop.wait(0.12 * (attempt + 1))
 
     def close(self):
@@ -218,13 +221,21 @@ def broadcast(origin, height, mbps, monitor, sound, stop, report, fps=60, *, com
     speakers = Speakers() if sound else None
     frames = Queue(maxsize=2 * fps)
     failure = []
+    # FFmpeg stdout starts after encoding. Count complete access units here,
+    # independently of when the upload loop receives its acknowledgements.
+    parsed = previous_parsed = 0
+    previous_pts = None
+    max_gap_us = max_wait_ms = max_ack_ms = None
     process = reader = None
 
     def capture():
+        nonlocal parsed
         try:
             for frame in access_units(process.stdout):
                 if stop.is_set():
                     return
+                if telemetry:
+                    parsed += 1
                 frames.put_nowait((time.monotonic_ns(), frame))
             if not stop.is_set():
                 detail = process.stderr.read(2048).decode(errors='replace')
@@ -269,9 +280,14 @@ def broadcast(origin, height, mbps, monitor, sound, stop, report, fps=60, *, com
                 last = time.monotonic()
             if epoch is None:
                 continue
+            oldest = first[0] if first else None
             while first:
                 captured, data = first
                 stamp = clock.stamp((captured - epoch) // 1000)
+                if telemetry:
+                    if previous_pts is not None:
+                        max_gap_us = max(max_gap_us or 0, stamp - previous_pts)
+                    previous_pts = stamp
                 batch.extend(struct.pack('>BIQ', 1, len(data), stamp))
                 batch.extend(data)
                 last_video = time.monotonic()
@@ -297,7 +313,14 @@ def broadcast(origin, height, mbps, monitor, sound, stop, report, fps=60, *, com
                     audio_count += 1
             if not batch:
                 continue
+            if telemetry:
+                post_start = time.monotonic_ns()
+                if oldest is not None:
+                    max_wait_ms = max(max_wait_ms or 0, (post_start - oldest) / 1e6)
             relay.send(batch, total, stop)
+            if telemetry:
+                # Includes retry waits. No extra timer or per-frame event.
+                max_ack_ms = max(max_ack_ms or 0, (time.monotonic_ns() - post_start) / 1e6)
             if stop.is_set():
                 break
             if telemetry and relay.batch == 1:
@@ -311,9 +334,20 @@ def broadcast(origin, height, mbps, monitor, sound, stop, report, fps=60, *, com
                 actual = (count - prev_count) / (now - last)
                 rate = sent * 8 / (now - last) / 1e6
                 if telemetry:
+                    current = parsed
                     telemetry(dict(type='stats', fps=round(actual, 1), bitrate=round(rate * 1e6),
-                                   dropped=relay.dropped, queued=frames.qsize()))
-                drops = f'{relay.dropped} relay drops' if relay.session['videoEncoder'] == 'copy' else 'relay transcode'
+                                   dropped=relay.dropped or 0, queued=frames.qsize(),
+                                   relayDroppedTotal=relay.dropped, retriesTotal=relay.retries,
+                                   uptimeMs=round((time.monotonic_ns() - epoch) / 1e6),
+                                   intervalMs=round((now - last) * 1000),
+                                   parsedFps=round((current - previous_parsed) / (now - last), 1),
+                                   maxPtsGapMs=None if max_gap_us is None else round(max_gap_us / 1000, 1),
+                                   maxQueueWaitMs=None if max_wait_ms is None else round(max_wait_ms, 1),
+                                   maxAckMs=round(max_ack_ms, 1)))
+                    previous_parsed = current
+                    max_gap_us = max_wait_ms = max_ack_ms = None
+                drops = (f'{relay.dropped} relay drops' if relay.dropped is not None
+                         else 'relay drops unavailable')
                 report(f'{width}×{height}   {actual:.1f}/{fps} fps sent   {rate:.1f} Mbps   '
                        f'{frames.qsize()} waiting   {drops}   '
                        f'{relay.session["videoEncoder"]}')

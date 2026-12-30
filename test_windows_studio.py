@@ -6,7 +6,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from windows_studio import AUD, PCM_SIZE, RATES, Relay, Speakers, VideoClock, access_units, encoder_command, packet
+from windows_studio import AUD, PCM_SIZE, RATES, Relay, Speakers, VideoClock, access_units, broadcast, encoder_command, packet
 
 
 class WindowsStudioTests(unittest.TestCase):
@@ -63,6 +63,65 @@ class WindowsStudioTests(unittest.TestCase):
             self.assertEqual(post.call_args_list[0], post.call_args_list[1])
             self.assertEqual(relay.batch, 1)
             self.assertEqual(relay.dropped, 1)
+            self.assertEqual(relay.retries, 1)
+
+    def test_output_during_blocked_upload(self):
+        stop, sending, parsed = threading.Event(), threading.Event(), threading.Event()
+        frame = AUD + b'abc'
+        events, batches = [], []
+        now = 1_000_000_000
+
+        def chunks():
+            yield frame + AUD
+            self.assertTrue(sending.wait(3))
+            yield b'abc' + frame + AUD
+            parsed.set()
+            self.assertTrue(stop.wait(3))
+            yield b''
+
+        pipe = chunks()
+
+        def send(batch, count, signal):
+            nonlocal now
+            batches.append(bytes(batch))
+            relay.batch += 1
+            if relay.batch == 1:
+                # Two more complete pictures arrive during the first POST.
+                sending.set()
+                self.assertTrue(parsed.wait(3))
+                now += 1_500_000_000
+            else:
+                now += 1_000_000_000
+
+        def emit(event):
+            if event['type'] == 'stats':
+                events.append(event)
+                if len(events) == 2:
+                    stop.set()
+
+        with patch('windows_studio.Relay') as factory, patch('windows_studio.time') as clock, \
+                patch('windows_studio.subprocess') as process:
+            relay = factory.return_value
+            relay.batch = relay.retries = 0
+            relay.dropped = None
+            relay.session = {'videoEncoder': 'copy'}
+            relay.send.side_effect = send
+            process.Popen.return_value.stdout.read1.side_effect = lambda size: next(pipe)
+            clock.monotonic_ns.side_effect = lambda: now
+            clock.monotonic.side_effect = lambda: now / 1e9
+            broadcast('mock', 1080, 12, 0, False, stop, lambda line: None, 120,
+                      command=['fixture'], telemetry=emit)
+
+        first, second = events
+        self.assertEqual((first['parsedFps'], first['fps'], first['queued']), (2, 0.7, 2))
+        self.assertEqual((second['parsedFps'], second['fps'], second['queued']), (0, 2, 0))
+        self.assertIsNone(first['maxPtsGapMs'])
+        self.assertIsNone(first['relayDroppedTotal'])
+        self.assertEqual((first['maxAckMs'], second['maxAckMs']), (1500, 1000))
+        self.assertEqual((first['maxQueueWaitMs'], second['maxQueueWaitMs']), (0, 1500))
+        self.assertEqual((second['uptimeMs'], second['intervalMs']), (2500, 1000))
+        self.assertEqual(second['maxPtsGapMs'], 8.3)
+        self.assertEqual(batches, [packet(1, 1, frame), packet(1, 8334, frame) + packet(1, 16001, frame)])
 
     def test_remote_destination_must_be_https(self):
         for address in ('http://example.org', 'https://example.org/path', 'https://name@example.org'):
