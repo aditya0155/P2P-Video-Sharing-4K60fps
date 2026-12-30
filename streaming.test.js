@@ -1384,6 +1384,7 @@ test('sender diagnostics sample track, submission and output together without in
     assert.deepEqual([first.captureFps, first.submittedFps, first.fps], [120, 110, 105]);
     assert.equal(first.pendingAckMs, 60);
     assert.equal(first.bitrateChanges, 0);
+    assert.equal(first.lastBitrateChangeMs, null);
     now += 500;
     pub.encoder.encodeQueueSize = 0;
     pub.pendingAck = null;
@@ -1396,6 +1397,7 @@ test('sender diagnostics sample track, submission and output together without in
     assert.equal(second.requestedBitrate, requested);
     assert.equal(second.targetBitrate, 4000000);
     assert.equal(second.bitrateChanges, 1);
+    assert.equal(second.lastBitrateChangeMs, 1500);
     pub.captureReader = null;
     now += 500;
     assert.equal(pub.getStats().captureFps, null);

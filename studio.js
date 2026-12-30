@@ -158,6 +158,10 @@ document.addEventListener('DOMContentLoaded', () => {
     const meterDropped = document.getElementById('meter-dropped');
     const diagnostics = document.getElementById('sender-diagnostics');
     const snapshot = document.getElementById('sender-snapshot');
+    const copyDiagnostics = document.getElementById('copy-diagnostics');
+    const copyResult = document.getElementById('copy-result');
+    const manualCopy = document.getElementById('copy-manually');
+    const samples = [];
     const meterKeyframes = document.getElementById('meter-keyframes');
 
     const toast = document.getElementById('studio-toast');
@@ -356,6 +360,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function resetMeters() {
         if (diagnostics) {
+            samples.length = 0;
+            copyResult.textContent = '';
+            manualCopy.hidden = true;
+            manualCopy.value = '';
             diagnostics.hidden = true;
             diagnostics.open = false;
             snapshot.textContent = '';
@@ -1452,6 +1460,55 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
+    // Store only numeric values from this fixed list. Never retain publisher
+    // objects or configuration. Timestamps are relative to broadcast start.
+    function recordSample(s, codecSkipped) {
+        const counters = {
+            uptimeMs: s.uptimeMs, targetFps: s.targetFps, sourceFps: s.captureFps,
+            submittedFps: s.submittedFps, encodedFps: s.fps,
+            smoothedOutputAgeMs: s.videoChunks ? s.encodeDelayMs : null,
+            inFlight: s.inFlight, encoderQueue: s.encoderQueue, heldFrames: s.heldFrames,
+            queuedBytes: s.queuedBytes, pendingAckMs: s.pendingAckMs, uploadBps: s.uploadRate,
+            requestedBps: s.requestedBitrate, targetBps: s.targetBitrate,
+            bitrateChangesTotal: s.bitrateChanges, lastBitrateChangeMs: s.lastBitrateChangeMs,
+            captureSkippedTotal: s.captureSkipped, deadlineSkippedTotal: s.scheduleSkipped,
+            encoderSkippedTotal: codecSkipped, uploadSkippedTotal: s.uploadSkipped,
+            browserDroppedTotal: s.droppedVideo, relayDroppedTotal: s.serverDropped,
+            unchangedTotal: s.unchangedSlots, restartsTotal: s.encoderRestarts, retriesTotal: s.uploadRetries
+        };
+        const row = Object.values(counters).map(n => Number.isFinite(n) ? Number(n.toFixed(1)) : '').join(',');
+        samples.push({at: performance.now(), header: Object.keys(counters).join(','), row});
+        trimSamples();
+    }
+
+    function trimSamples() {
+        const cutoff = performance.now() - 15000;
+        while (samples.length > 15 || samples[0]?.at < cutoff) samples.shift();
+    }
+
+    copyDiagnostics?.addEventListener('click', async () => {
+        trimSamples();
+        manualCopy.hidden = true;
+        manualCopy.value = '';
+        if (!samples.length) {
+            copyResult.textContent = 'Waiting for a fresh sample. Try again in a second.';
+            return;
+        }
+        const active = publisher;
+        const report = [samples[0].header, ...samples.map(sample => sample.row)].join('\n');
+        try {
+            await navigator.clipboard.writeText(report);
+            if (publisher === active) copyResult.textContent = 'Copied ' + (report.split('\n').length - 1) + ' samples.';
+        } catch {
+            if (publisher !== active) return;
+            copyResult.textContent = 'Clipboard unavailable. Copy the selected text manually.';
+            manualCopy.value = report;
+            manualCopy.hidden = false;
+            manualCopy.focus();
+            manualCopy.select();
+        }
+    });
+
     function updateStats() {
         if (!publisher) return;
         let stats;
@@ -1496,6 +1553,7 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         const codecSkipped = (stats.encoderSkipped || 0) - upload - scheduling;
         if (diagnostics && Number.isFinite(stats.submittedFps)) {
+            recordSample(stats, codecSkipped);
             diagnostics.hidden = false;
             const source = stats.captureFps == null ? 'unavailable' : stats.captureFps.toFixed(1);
             const ack = stats.pendingAckMs == null ? '—' : `${stats.pendingAckMs} ms`;
