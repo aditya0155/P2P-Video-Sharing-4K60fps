@@ -95,11 +95,11 @@
     // legitimately take several seconds, and aborting it turns congestion into
     // a failed broadcast. The status poll still catches a truly dead relay.
     const BATCH_TIMEOUT_MS = 30000;
-    // The encoder is never asked to produce more than the measured uplink can
-    // carry (with headroom). The floor keeps the picture moving on a bad link.
+    // Leave room for PCM and network variation when reducing the video
+    // rate. The floor keeps the picture moving on a bad link.
     const MIN_ENCODER_BITRATE = 500000;
     const UPLOAD_RATE_ALPHA = 0.5;
-    // Only adapt after a full batch window: a tiny first POST is mostly RTT.
+    // Startup can shorten the time window, but never the byte minimum.
     const ADAPT_MIN_BYTES = 256 * 1024;
     const ADAPT_MIN_WINDOW_MS = 2000;
     const ADAPT_MIN_INTERVAL_MS = 1500;
@@ -685,7 +685,11 @@
             this.uploadWindowBytes = 0;
             this.uploadWindowMs = 0;
             this.uploadSamples = 0;
+            this.uploadGrowing = false;
             this.uploadWindowBacklog = false;
+            this.uploadWindowPeakMs = 0;
+            this.uploadWindowMinMs = Infinity;
+            this.recoveryPostMs = 0;
             this.uploadRetries = 0;
             this.recoveredAcks = 0;
             this.idleRetries = 0;
@@ -1139,12 +1143,12 @@
             if (this.pendingRate) {
                 const {target, until} = this.pendingRate;
                 // Submission queue depth excludes work inside hardware.
-                // Allow a short drain for a congested uplink only. Never
+                // Bound drains for congestion and confirmed recovery. Never
                 // hold capture indefinitely waiting for a lost callback.
                 if (now > until) {
                     this.pendingRate = null;
                 } else if (this.pendingTimestamps.length || encoder.encodeQueueSize) {
-                    if (target < this.bitrate) {
+                    if (target < this.bitrate || this.pendingRate.probe) {
                         // Buffered codecs cannot empty their lookahead just
                         // by withholding input. Release outstanding output
                         // once, then retarget on the next empty tick.
@@ -1427,6 +1431,8 @@
             const now = performance.now();
             this.uploadWindowBytes += bytes;
             this.uploadWindowMs += elapsedMs;
+            this.uploadWindowPeakMs = Math.max(this.uploadWindowPeakMs, elapsedMs);
+            this.uploadWindowMinMs = Math.min(this.uploadWindowMinMs, elapsedMs);
             this.uploadSamples += 1;
             // On a remote page one round trip can produce over 150 ms of
             // media. If every POST empties the queue, its measured rate is
@@ -1436,30 +1442,63 @@
                     this.batchBytes, this._videoQueueLimit() / 2))) {
                 this.uploadWindowBacklog = true;
             }
-            if (this.uploadWindowMs < ADAPT_MIN_WINDOW_MS
+            // Don't react to one slow ACK. During startup require two
+            // transfers in a row with substantial net queue growth and
+            // a large sample with a full next batch already waiting.
+            const growing = this.queue.bytes - queuedAtSend > bytes * 1.25;
+            const saturated = this.remote && !this.uploadRate && this.uploadSamples >= 3
+                && this.uploadWindowMs >= ADAPT_MIN_WINDOW_MS / 2
+                && bytes >= this.batchBytes * 0.75 && this.queue.bytes >= this.batchBytes
+                && this.uploadGrowing && growing;
+            this.uploadGrowing = growing;
+            if ((!saturated && this.uploadWindowMs < ADAPT_MIN_WINDOW_MS)
                     || this.uploadWindowBytes < ADAPT_MIN_BYTES) {
                 return;
             }
+            // A large transfer is more representative than the first tiny
+            // startup POSTs, whose elapsed time is almost entirely RTT.
             const sample = Math.min(100 * 1024 * 1024,
-                (this.uploadWindowBytes * 1000) / this.uploadWindowMs);
+                saturated ? bytes * 1000 / elapsedMs : this.uploadWindowBytes * 1000 / this.uploadWindowMs);
             this.uploadRate = this.uploadRate
                 ? (this.uploadRate * (1 - UPLOAD_RATE_ALPHA)) + (sample * UPLOAD_RATE_ALPHA)
                 : sample;
             const backlog = this.uploadWindowBacklog;
+            const peakMs = this.uploadWindowPeakMs;
+            // A low RTT alone isn't evidence of new capacity. Remember a
+            // whole window of slow, queue-clearing POSTs at reduced quality.
+            if (this.remote && !backlog && this.bitrate < this.requestedBitrate) {
+                this.recoveryPostMs = Math.max(this.recoveryPostMs, this.uploadWindowMinMs);
+            }
+            this.uploadWindowMinMs = Infinity;
+            this.uploadWindowPeakMs = 0;
             this.uploadWindowBacklog = false;
             this.uploadWindowBytes = 0;
             this.uploadWindowMs = 0;
-            this.batchBytes = this._batchLimit();
+            // Preserve the original batch ceiling while draining a backlog.
+            // Smaller POSTs would spend more time waiting for ACKs.
+            const limit = this._batchLimit();
+            if (!this.remote || this.queue.bytes <= limit || limit > this.batchBytes) this.batchBytes = limit;
 
             // A small, uncongested POST measures round-trip overhead, not
             // available bandwidth. Require actual backlog before downshifting.
-            if (now - this.lastAdaptAt < ADAPT_MIN_INTERVAL_MS) return;
-            const next = adaptiveEncoderBitrate(
+            if (!saturated && now - this.lastAdaptAt < ADAPT_MIN_INTERVAL_MS) return;
+            let next = adaptiveEncoderBitrate(
                 this.requestedBitrate, this.bitrate, this.uploadRate, this.audioEnabled);
+            // When every POST clears the queue, measured throughput follows
+            // production even after capacity returns. Try one gradual step
+            // only after even the slowest POST takes at least 40% less
+            // time than the fastest in the earlier window.
+            const probe = this.remote && !backlog && peakMs <= Math.min(200, this.recoveryPostMs * 0.6)
+                && this.bitrate < this.requestedBitrate && !this.overloaded && this.encodeDelayMs < 40
+                && !this.codecDepth && !this.expectBufferedCodec
+                && now - this.lastRaiseAt >= ADAPT_RAISE_INTERVAL_MS;
+            if (probe) next = Math.min(this.requestedBitrate, Math.round(this.bitrate * 1.25));
             this.pendingRate = null;
             if (next === this.bitrate) return;
             const lowering = next < this.bitrate;
-            if (lowering && this.remote && !backlog) return;
+            const draining = queuedAtSend === 0 && this.queue.bytes < bytes
+                && this.queue.bytes < this._videoQueueLimit() / 2;
+            if (lowering && this.remote && (!backlog || draining)) return;
             if (lowering && this.queue.bytes < Math.min(this._videoQueueLimit() / 2,
                     (this.bitrate / 8 + (this.audioEnabled ? PCM_BYTES_PER_SEC : 0)) * 0.15)) return;
             // Lower quickly, raise slowly: a brief tunnel burst must not push
@@ -1467,14 +1506,20 @@
             if (!lowering && now - this.lastRaiseAt < ADAPT_RAISE_INTERVAL_MS) return;
             if (this.pendingTimestamps.length || this.encoder?.encodeQueueSize) {
                 const drainMs = this.codecDepth ? Math.min(400, 100 + 1000 * this.codecDepth / this.fps) : 100;
-                this.pendingRate = {target: next, until: now + (lowering ? drainMs : 500)};
+                // A timed-out probe also consumes the cooldown. Repeated
+                // drains must not stall a sender with delayed callbacks.
+                if (probe) this.lastRaiseAt = now;
+                const waitMs = probe ? 50 : lowering ? drainMs : 500;
+                this.pendingRate = {target: next, probe, until: now + waitMs};
                 return;
             }
             this._commitRate(next, now);
         }
 
         _commitRate(next, now) {
+            const lowering = next < this.bitrate;
             if (!this._setEncoderBitrate(next)) return;
+            if (lowering) this.recoveryPostMs = 0;
             this.lastAdaptAt = now;
             // A raise is paced from the last change, so a brief high sample
             // cannot walk the encoder back up in a single second.
@@ -2029,7 +2074,11 @@
             this.uploadWindowBytes = 0;
             this.uploadWindowMs = 0;
             this.uploadSamples = 0;
+            this.uploadGrowing = false;
             this.uploadWindowBacklog = false;
+            this.uploadWindowPeakMs = 0;
+            this.uploadWindowMinMs = Infinity;
+            this.recoveryPostMs = 0;
             this.pendingRate = null;
             this.lastAdaptAt = 0;
             this.lastRaiseAt = 0;
