@@ -59,6 +59,8 @@ For PC sound in Chrome or Edge on Windows, choose **Entire Screen** and enable *
 
 Studio hides the local monitor preview to avoid capturing the preview inside itself. **Show preview** restores it. Hover over **Dropped** for the breakdown by capture, scheduling, encoding, upload and relay. At 1080p50 and above the software relay uses a faster x264 preset to leave CPU time for capture and playback. The bitrate controls still apply.
 
+For a 4K output from a smaller 16:9 screen, the updated browser and host negotiate scaling at the relay. A 2560×1440 display uploads at 2560×1440 and the relay produces 3840×2160. Studio marks that output as upscaled. Native 4K stays at full resolution. The relay probes NVIDIA scaling and encoding first and falls back to its regular encoder if unavailable. Restart the host after updating to enable this feature. Forced video copy disables relay scaling.
+
 Studio opens at 1920x1080, 60 fps, CBR 4 Mbps with one-second keyframes. The local preview is the raw capture, so watch the FPS and
 dropped-frame meters, not the preview. Encoding keeps running when you switch
 away from the studio tab. The ingest client drives its encoder from a tiny

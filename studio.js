@@ -218,6 +218,8 @@ document.addEventListener('DOMContentLoaded', () => {
     // True when this page is open on the machine running the relay. Remote
     // pages get a smaller default because their upload crosses the tunnel.
     let hostPage = null;
+    let relayScaling = false;
+    let legacyRelay = false;
     // True when MediaMTX reports a publisher already on `live` that is not one
     // of our own sessions. Starting then is a takeover fight with OBS, so the
     // page blocks it and explains how to proceed instead of letting ffmpeg die.
@@ -395,6 +397,10 @@ document.addEventListener('DOMContentLoaded', () => {
     // setting-ignoring bug.
     function updateEncoderHint(locked) {
         if (!encoderHint) return;
+        if (legacyRelay && resolutionSelect?.value === '2160') {
+            encoderHint.textContent = 'The host is still running the older 4K encoder. Restart start_host.bat and reload Studio to enable relay scaling.';
+            return;
+        }
         const base = locked
             ? 'Settings are fixed for this broadcast. Stop to change resolution, frame rate, bitrate or CBR.'
             : 'Settings are locked in when you go live. Leave ~25% of your upload free.';
@@ -422,6 +428,8 @@ document.addEventListener('DOMContentLoaded', () => {
             const data = await response.json();
             canBroadcast = Boolean(data && data.broadcast === true);
             hostPage = Boolean(data && data.host === true);
+            relayScaling = data?.relayScaling === true;
+            legacyRelay = typeof data?.relayScaling !== 'boolean';
         } catch (err) {
             console.warn('[Studio] Could not verify broadcast access:', err);
             canBroadcast = false;
@@ -1034,7 +1042,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function getPlatformAudioNote(hasDisplayAudio) {
         const mac = /Mac/i.test(navigator.platform || '');
-        const mic = Boolean(micCheckbox && micCheckbox.checked);
+        if (isPublishing && !publisher?.audioEnabled) return 'Video only. No audio is being sent.';
+        const mic = Boolean(micCheckbox?.checked && (!isPublishing || micGainNode));
         if (hasDisplayAudio) {
             const source = soundTrack ? 'Shared sound' : selectedMode === 'browser' ? 'Tab audio' : 'System audio';
             if (systemAudioCheckbox && !systemAudioCheckbox.checked) return `${source} is muted.`;
@@ -1182,6 +1191,7 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             localPublisher = window.StudioIngest.createPublisher({
                 video: preview,
+                relayScaling,
                 width: dims.width,
                 height: dims.height,
                 fps,
@@ -1239,6 +1249,7 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         isPublishing = true;
+        refreshAudioHint();
         // A monitor that includes Studio can feed the preview back into itself.
         const surface = displayStream.getVideoTracks()[0]?.getSettings?.()?.displaySurface;
         setPreviewCovered(previewChoice ?? ((surface || selectedMode) === 'monitor'));
@@ -1428,7 +1439,14 @@ document.addEventListener('DOMContentLoaded', () => {
 
         if (meterBitrate) meterBitrate.textContent = formatBitrate(stats.bitrate);
         if (meterFps) meterFps.textContent = String(Math.round(stats.fps));
-        if (meterResolution) meterResolution.textContent = `${stats.width}×${stats.height}`;
+        if (meterResolution) {
+            meterResolution.textContent = `${stats.width}×${stats.height}`;
+            const scaled = stats.inputWidth && stats.inputWidth !== stats.width;
+            meterResolution.title = scaled
+                ? `Captured and uploaded at ${stats.inputWidth}×${stats.inputHeight}. The relay scales to ${stats.width}×${stats.height}.`
+                : 'Browser encoding resolution';
+            if (scaled) meterResolution.textContent += ' (upscaled)';
+        }
         if (meterCodec) {
             meterCodec.textContent = stats.config?.hardwareAcceleration === 'prefer-software'
                 ? 'H.264 (SW)' : 'H.264';
@@ -1476,6 +1494,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (micCheckbox) micCheckbox.checked = false;
         if (micGainRow) micGainRow.style.opacity = '0.45';
         micStream = null;
+        refreshAudioHint();
         if (message) showToast(message, 'warning');
     }
 
@@ -1636,6 +1655,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
         if (resolutionSelect) {
             resolutionSelect.addEventListener('change', () => {
+                updateEncoderHint(isPublishing);
                 if (!isPublishing) applyResolution();
             });
         }
@@ -1686,6 +1706,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (micCheckbox) {
             micCheckbox.addEventListener('change', () => {
                 if (isPublishing && micCheckbox.checked && !micGainNode) {
+                    micCheckbox.checked = false;
                     showToast('Restart the broadcast to add the microphone.', 'info');
                 }
                 applyGainValues();

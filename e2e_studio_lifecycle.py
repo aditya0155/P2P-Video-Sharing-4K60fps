@@ -184,6 +184,13 @@ def main():
         expect(add_sound).to_be_hidden()
         expect(page.locator('#btn-audio-recovery')).to_be_hidden()
         expect(page.locator('#audio-preflight-text')).to_contain_text('windows_studio.bat')
+        if mic.is_checked():
+            page.locator('label[for="chk-mic"]').click()
+        start.click()
+        expect(stop).to_be_visible()
+        expect(page.locator('#audio-hint')).to_have_text('Video only. No audio is being sent.')
+        stop.click()
+        expect(badge).to_have_text('Stopped')
         assert not errors, errors
         browser.close()
         print('Studio failure, immediate retry, stale events, stop and capture loss passed')

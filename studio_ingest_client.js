@@ -201,6 +201,19 @@
         ]));
     }
 
+    function uploadDimensions(width, height, video, relayScaling) {
+        // Upscaling a laptop display in a 4K canvas makes a large RGB copy
+        // every tick and spends encoder cycles on pixels we didn't capture.
+        // Never downscale a native 4K source, or stretch a different aspect.
+        const settings = !video?.videoWidth ? video?.srcObject?.getVideoTracks?.()[0]?.getSettings?.() : null;
+        const w = settings?.width || video?.videoWidth, h = settings?.height || video?.videoHeight;
+        if (relayScaling && width === 3840 && height === 2160 && w >= 640 && w < width
+                && w * height === h * width && !(w % 2 || h % 2)) {
+            return {width:w, height:h};
+        }
+        return {width, height};
+    }
+
     function frameHeader(type, length, timestampUs) {
         const header = new Uint8Array(HEADER_BYTES);
         header[0] = type;
@@ -502,8 +515,12 @@
         constructor(options) {
             const opts = options || {};
             this.video = opts.video;                 // playing <video> element
-            this.width = evenInt(opts.width, 1920);
-            this.height = evenInt(opts.height, 1080);
+            this.outputWidth = evenInt(opts.width, 1920);
+            this.outputHeight = evenInt(opts.height, 1080);
+            const upload = uploadDimensions(this.outputWidth, this.outputHeight,
+                this.video, opts.relayScaling === true);
+            this.width = upload.width;
+            this.height = upload.height;
             this.fps = Math.min(240, Math.max(1, Math.round(opts.fps || 60)));
             this.bitrate = Math.min(50000000, Math.max(100000, Math.round(opts.bitrate || 6000000)));
             this.audioBitrate = Math.min(320000, Math.max(32000, Math.round(opts.audioBitrate || 128000)));
@@ -675,9 +692,10 @@
             while (this.pendingTimestamps.length && this.pendingTimestamps[0] <= chunk.timestamp) {
                 this.pendingTimestamps.shift();
             }
-            if (!this.encoderWarm && !this.drainPending) {
+            if (!this.drainPending && (!this.encoderWarm || this.expectBufferedCodec)) {
                 const depth = this.pendingTimestamps.length - (this.encoder?.encodeQueueSize || 0);
-                this.codecDepth = depth >= 6 ? Math.min(PIPELINE_PROBE_LIMIT - 2, depth) : 0;
+                if (depth >= 6) this.codecDepth = Math.max(this.codecDepth,
+                    Math.min(PIPELINE_PROBE_LIMIT - 5, depth));
             }
             this.waitingSince = this.pendingTimestamps.length ? this.lastOutputAt : null;
             const isKey = chunk.type === 'key';
@@ -807,14 +825,15 @@
             const sourceHeight = video ? video.videoHeight : 0;
             if (!sourceWidth || !sourceHeight || video.readyState < 2) return null;
 
-            // When capture and output match, retain the browser's native
-            // video surface. Avoid an extra YUV -> RGB -> YUV round trip.
-            if (sourceWidth === this.width && sourceHeight === this.height && !this.canvasOnly
+            // The encoder can scale a same-aspect native surface. Reserve
+            // the RGB canvas for letterboxing or a failed native surface.
+            const sameAspect = sourceWidth * this.height === sourceHeight * this.width;
+            if (sameAspect && !this.canvasOnly
                     && timestamp >= this.nativeRetryAt) {
                 try {
                     const native = new global.VideoFrame(video, { timestamp, duration });
-                    if (native.timestamp === timestamp && native.displayWidth === this.width
-                            && native.displayHeight === this.height && !native.rotation) {
+                    if (native.timestamp === timestamp && native.displayWidth === sourceWidth
+                            && native.displayHeight === sourceHeight && !native.rotation) {
                         this.directFrames++;
                         return native;
                     }
@@ -1037,9 +1056,13 @@
             // A drained submission queue with no output can be lookahead.
             // Feed at the actual capture rate until we see the first output.
             // Flushing early would measure the flush rather than the pipeline.
-            const probing = !this.encoderWarm && encoder.encodeQueueSize <= 1 &&
-                (this.expectBufferedCodec || (waiting >= 150 && this.pendingTimestamps.length >= 3));
-            const filling = probing && this.pendingTimestamps.length < PIPELINE_PROBE_LIMIT;
+            // Gecko can briefly queue >1 request while priming at UHD. A
+            // premature flush there emits a short batch and makes the depth
+            // appear to be zero. Keep the codec fed even after such a flush.
+            const probing = this.expectBufferedCodec || (!this.encoderWarm &&
+                encoder.encodeQueueSize <= 1 && waiting >= 150 && this.pendingTimestamps.length >= 3);
+            const filling = probing && this.pendingTimestamps.length < PIPELINE_PROBE_LIMIT
+                && encoder.encodeQueueSize < ENCODER_QUEUE_LIMIT;
             if (!filling && waiting >= 600) {
                 this._drainEncoder(encoder, now);
                 if (this.drainPending) return;
@@ -1070,7 +1093,7 @@
             // pipeline as the driver consumes requests. Never erase outstanding
             // timestamps just because a callback is slow.
             const priming = Math.min(8, 1 + Math.floor(waiting / 50));
-            const pendingLimit = !this.encoderWarm ? (probing ? PIPELINE_PROBE_LIMIT : priming)
+            const pendingLimit = probing ? PIPELINE_PROBE_LIMIT : !this.encoderWarm ? priming
                 : Math.max(this.codecDepth + (this.overloaded ? 2 : 5),
                     this.overloaded ? Math.max(2, priming) : ENCODER_QUEUE_LIMIT + 2);
             if (this.pendingTimestamps.length >= pendingLimit) {
@@ -1861,8 +1884,10 @@
                     cache: 'no-store',
                     signal: AbortSignal.timeout(SESSION_TIMEOUT_MS),
                     body: JSON.stringify({
-                        width: this.width,
-                        height: this.height,
+                        width: this.outputWidth,
+                        height: this.outputHeight,
+                        inputWidth: this.width,
+                        inputHeight: this.height,
                         fps: this.fps,
                         bitrate: this.bitrate,
                         cbr: this.cbr,
@@ -1897,6 +1922,11 @@
                 return;
             }
 
+            if (this.width !== this.outputWidth && !this.session.relayScaling) {
+                await this._stopSession();
+                this._closeLocal();
+                throw new Error('The host changed during startup. Reload Studio to refresh its 4K settings.');
+            }
             this.running = true;
             this.stopping = false;
             this.startedAt = performance.now();
@@ -1931,8 +1961,8 @@
             this._tick();
             this.statusTimer = setInterval(() => this._pollStatus(), 1000);
             this.emit('started', {
-                width: this.width,
-                height: this.height,
+                width: this.outputWidth,
+                height: this.outputHeight,
                 fps: this.fps,
                 bitrate: this.bitrate,
                 audio: this.audioEnabled,
@@ -2024,8 +2054,10 @@
                 idleRetries: this.idleRetries,
                 batchBytes: this.batchBytes,
                 relayLive: this.relayLive,
-                width: this.width,
-                height: this.height,
+                width: this.outputWidth,
+                height: this.outputHeight,
+                inputWidth: this.width,
+                inputHeight: this.height,
                 targetFps: this.fps,
                 videoChunks: this.videoChunks,
                 audioChunks: this.audioChunks,
@@ -2069,6 +2101,7 @@
             presetDimensions,
             h264LevelIdc,
             h264CodecCandidates,
+            uploadDimensions,
             chooseEncoderConfig,
             frameHeader,
             frameMessage,

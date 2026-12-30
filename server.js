@@ -1594,6 +1594,7 @@ const server = http.createServer((req, res) => {
             // useful for wording, not for access.
             const body = JSON.stringify({
                 broadcast: true,
+                relayScaling: process.env.STUDIO_VIDEO_MODE !== 'copy',
                 host: isDirectLocal(req)
             });
             res.writeHead(200, setCorsHeaders({

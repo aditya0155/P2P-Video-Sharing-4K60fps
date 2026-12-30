@@ -274,6 +274,30 @@ function getVideoEncoder(pathToFfmpeg) {
     return videoEncoderProbe;
 }
 
+// No client-supplied strings enter the filter graph. The only negotiated
+// conversion is 16:9 to 2160p, with the GPU tested at that actual size.
+function canScaleAtRelay(config, input) {
+    const w = input?.inputWidth, h = input?.inputHeight;
+    return config.width === 3840 && config.height === 2160 &&
+        Number.isInteger(w) && Number.isInteger(h) && w >= 640 && w < 3840 &&
+        w * 9 === h * 16 && w % 2 === 0 && h % 2 === 0;
+}
+
+const UHD_FILTER = 'scale_cuda=3840:2160:format=nv12';
+const UHD_ENCODER = {name:'h264_nvenc', args:[
+    '-preset', 'p1', '-tune', 'ull', '-rc-lookahead', '0', '-bf', '0', '-zerolatency', '1'
+]};
+
+async function probeUhdEncoder(ffmpegPath) {
+    const result = await runFfmpegProbe(ffmpegPath, [
+        '-hide_banner', '-loglevel', 'error', '-filter_threads', '1',
+        '-f', 'lavfi', '-i', 'color=c=black:s=2560x1440:r=60',
+        '-vf', 'format=nv12,hwupload_cuda,' + UHD_FILTER, '-frames:v', '3',
+        '-c:v', UHD_ENCODER.name, ...UHD_ENCODER.args, '-pix_fmt', 'cuda', '-f', 'null', '-'
+    ], 5000);
+    return result?.code === 0;
+}
+
 function clampInt(value, min, max, fallback) {
     const number = Number(value);
     if (!Number.isFinite(number)) return fallback;
@@ -669,6 +693,7 @@ function createStudioIngest(options = {}) {
             audio: session.config.audio,
             audioBitrate: session.config.audioBitrate,
             videoEncoder: session.videoEncoder || 'copy',
+            relayScaling: Boolean(session.relayScaling),
             video: {
                 width: session.config.width,
                 height: session.config.height,
@@ -1450,8 +1475,10 @@ function createStudioIngest(options = {}) {
             session.copyBudget = {capacity, bytes: capacity, at: monotonicUs(),
                 bytesPerUs: config.bitrate * 1.12 / 8000000};
         }
-        const videoEncoder = process.env.STUDIO_VIDEO_MODE === 'copy' || nativeCopy
-            ? null : await getVideoEncoder(ffmpegPath);
+        const copy = process.env.STUDIO_VIDEO_MODE === 'copy' || nativeCopy;
+        session.relayScaling = !copy && canScaleAtRelay(config, input);
+        const gpuScale = session.relayScaling && await probeUhdEncoder(ffmpegPath);
+        const videoEncoder = copy ? null : gpuScale ? UHD_ENCODER : await getVideoEncoder(ffmpegPath);
         // The probe is asynchronous, so a second broadcast can start while it
         // runs. createSession() deliberately finishes the old session before
         // building the new one; without this check the superseded attempt
@@ -1459,10 +1486,21 @@ function createStudioIngest(options = {}) {
         if (session.stopping || session.finalized || activeId !== id) {
             throw new Error('A newer broadcast replaced this one before it started.');
         }
+        if (session.relayScaling && !videoEncoder) {
+            failSession(session, 'No host encoder is available for 4K scaling. Choose Match source.');
+            return session;
+        }
         session.videoEncoder = videoEncoder ? videoEncoder.name : 'copy';
         if (videoEncoder) {
             const threads = relayThreadBudget(videoEncoder.name, os.availableParallelism?.());
             args.unshift(...threads.input);
+            if (gpuScale) {
+                args.unshift('-hwaccel', 'cuda', '-hwaccel_output_format', 'cuda',
+                    '-threads:v', '1', '-extra_hw_frames', '8');
+                args.push('-vf', UHD_FILTER);
+            } else if (session.relayScaling) {
+                args.push('-vf', 'scale=3840:2160:flags=fast_bilinear');
+            }
             // One-second GOPs match the browser's cadence, so a viewer who
             // joins mid-stream waits no longer than before. CBR plus a small
             // buffer is what makes the selected bitrate the rate that actually
@@ -1473,7 +1511,7 @@ function createStudioIngest(options = {}) {
                 ...relayVideoArgs(videoEncoder, config),
                 ...relayRateControl(videoEncoder.name, config),
                 '-sc_threshold', '0',
-                '-pix_fmt', 'yuv420p',
+                '-pix_fmt', gpuScale ? 'cuda' : 'yuv420p',
                 '-g', String(Math.max(1, Math.round(config.fps))),
                 // GOP length alone is a frame count. At 8 actual fps a
                 // nominal 60-frame GOP makes a new viewer wait 7.5 seconds.
@@ -1631,6 +1669,7 @@ function createStudioIngest(options = {}) {
                         audioBitrate: session.config.audioBitrate,
                         cbr: session.config.cbr,
                         videoEncoder: session.videoEncoder || 'copy',
+                        relayScaling: Boolean(session.relayScaling),
                         video: {
                             width: session.config.width,
                             height: session.config.height,
@@ -1727,6 +1766,7 @@ function createStudioIngest(options = {}) {
 }
 
 module.exports = {
+    canScaleAtRelay,
     relayVideoArgs,
     defaultFfmpegPath,
     stalledPipe,

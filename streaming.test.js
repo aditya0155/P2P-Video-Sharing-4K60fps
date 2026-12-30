@@ -452,6 +452,51 @@ test('4K internet batches allow a full round trip at 24 Mbps without delaying sm
     assert.equal(pub._batchLimit(),2 * 1024 * 1024);
 });
 
+test('UHD output preserves source dimensions on upload only with negotiated host scaling', () => {
+    const scope = {};
+    publisher(scope);
+    for (const [videoWidth,videoHeight,relayScaling,expected] of [
+        [2560,1440,true,2560], [1920,1080,true,1920], [3840,2160,true,3840],
+        [2560,1440,false,3840], [2560,1600,true,3840], [0,0,true,3840]
+    ]) {
+        const pub = scope.StudioIngest.createPublisher({
+            video:{videoWidth,videoHeight}, width:3840, height:2160, fps:60, relayScaling
+        });
+        const stats = pub.getStats();
+        assert.equal(stats.width,3840);
+        assert.equal(stats.height,2160);
+        assert.equal(stats.inputWidth,expected);
+        assert.equal(relay.canScaleAtRelay(stats, stats), expected !== 3840);
+    }
+});
+
+test('Gecko still primes with a busy input queue and recovers depth after a short flush', () => {
+    let now = 1000;
+    const pub = publisher({navigator:{userAgent:'Firefox/162.0'}}, () => now);
+    pub.startedAt = now;
+    pub._frameForEncode = timestamp => ({timestamp, close() {}});
+    const fifo = [];
+    pub.encoder = {state:'configured', encodeQueueSize:2, encode(frame) {
+        fifo.push(frame.timestamp);
+        if (fifo.length > 18) {
+            pub._onChunk({timestamp:fifo.shift(), type:'key', byteLength:1, copyTo() {}});
+        }
+    }};
+    pub._drainEncoder = () => assert.fail('flush before filling codec');
+    // Simulate a previous short flush leaving the encoder warm but with
+    // zero measured depth. The old overload limit of eight starved it.
+    pub.encoderWarm = true;
+    pub.overloaded = true;
+    pub.encoder.encodeQueueSize = 0;
+    for (; now < 1150; now += 4) pub._tick();
+    pub.overloaded = false;
+    pub.encoder.encodeQueueSize = 2;
+    for (; now < 5000; now += 4) pub._tick();
+    assert.equal(pub.codecDepth,16);
+    assert.equal(pub.videoChunks,222);
+    assert.equal(pub.encoderSkipped,0);
+});
+
 test('240 fps is preserved end to end and slow capture avoids duplicate encodes', () => {
     const scope = {};
     let now = 1000;
