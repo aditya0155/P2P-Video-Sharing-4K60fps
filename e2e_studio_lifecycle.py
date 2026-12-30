@@ -1,4 +1,5 @@
 """Studio UI with synthetic tracks and a controllable publisher. Requires Playwright."""
+import csv
 import os
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -73,7 +74,14 @@ def main():
         expect(stop).to_be_visible()
         panel = page.locator('#sender-diagnostics')
         page.evaluate("""() => {
+            window.copies = [];
+            Object.defineProperty(navigator, 'clipboard', {value:{
+                writeText: async text => { copies.push(text); }
+            }});
+            window.sampleTime = 0;
             pubs[0].getStats = () => ({
+                uptimeMs: ++sampleTime * 1000, lastBitrateChangeMs: 730,
+                config: {label:'synthetic fixture'}, uploadRate:'unavailable',
                 captureFps:null, submittedFps:28, fps:27, targetFps:30,
                 videoChunks:100, encodeDelayMs:32, inFlight:2, encoderQueue:1, heldFrames:0,
                 requestedBitrate:12000000, targetBitrate:4400000, bitrateChanges:2,
@@ -92,10 +100,36 @@ def main():
                       'capture 1 · deadlines 3 · encoder 2 · upload 7',
                       'browser video 4 · relay video 5'):
             expect(snapshot).to_contain_text(value)
+        button = panel.locator('#copy-diagnostics')
+        page.evaluate("""() => {
+            for (let i = 0; i < 20; i++) document.dispatchEvent(new Event('visibilitychange'));
+        }""")
+        assert page.evaluate('copies.length') == 0
+        button.press('Enter')
+        expect(panel.locator('#copy-result')).to_have_text('Copied 15 samples.')
+        report = page.evaluate('copies[0]')
+        rows = list(csv.DictReader(report.splitlines()))
+        assert len(rows) == 15 and float(rows[0]['uptimeMs']) >= 6000
+        assert all(value == '' or value.replace('.', '', 1).isdigit()
+                   for row in rows for value in row.values())
+        assert 'config' not in rows[0] and rows[0]['uploadBps'] == rows[0]['sourceFps'] == ''
+        assert rows[0]['encoderSkippedTotal'] == '2' and rows[0]['lastBitrateChangeMs'] == '730'
+        page.evaluate("""() => {
+            navigator.clipboard.writeText = async () => { throw Error('unavailable'); };
+            const now = performance.now.bind(performance);
+            performance.now = () => now() + 16000;
+            document.dispatchEvent(new Event('visibilitychange'));
+        }""")
+        button.click()
+        manual = panel.locator('#copy-manually')
+        expect(manual).to_be_visible()
+        assert len(manual.input_value().splitlines()) < 16
+        page.evaluate("delete performance.now")
         page.evaluate("pubs[0].opts.onEvent('error',{message:'Upload interrupted'})")
         expect(badge).to_have_text('Failed')
         expect(panel).to_be_hidden()
         expect(snapshot).to_be_empty()
+        expect(manual).to_have_value('')
         expect(start).to_be_enabled(timeout=1000)
         assert page.evaluate("mic.readyState === 'ended' && source.readyState === 'live'")
         expect(mic).to_be_checked()

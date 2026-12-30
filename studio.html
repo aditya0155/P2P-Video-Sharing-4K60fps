@@ -124,6 +124,10 @@
                 <details id="sender-diagnostics" hidden>
                     <summary>Sender diagnostics</summary>
                     <div id="sender-snapshot"></div>
+                    <p>Last 15 seconds of numeric counters only. Totals count from broadcast start. Blank cells mean unavailable.</p>
+                    <button type="button" id="copy-diagnostics" class="studio-btn studio-btn-secondary">Copy diagnostic summary</button>
+                    <span id="copy-result" role="status"></span>
+                    <textarea id="copy-manually" aria-label="Diagnostic summary for manual copying" rows="4" readonly hidden></textarea>
                 </details>
             </section>
 

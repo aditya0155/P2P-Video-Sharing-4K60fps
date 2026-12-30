@@ -681,6 +681,7 @@
             this.statsCaptured = 0;
             this.statsSubmitted = 0;
             this.bitrateChanges = 0;
+            this.lastBitrateChangeMs = null;
             this.statsFrames = 0;
             this.statsBytes = 0;
             this.encoderConfig = null;
@@ -1096,7 +1097,7 @@
                     this.uploadRate, this.audioEnabled);
                 const projected = (next.bytes - prior.bytes) * 8 * this.fps / produced;
                 if (projected < target * 1.4) return false;
-                if (target !== this.bitrate) this.bitrateChanges++;
+                if (target !== this.bitrate) this._recordBitrateChange(now);
                 this.bitrate = target;
                 this.lastAdaptAt = this.lastRaiseAt = now;
             } else if (cause !== 'encoder') return false;
@@ -1623,6 +1624,11 @@
             this.lastRaiseAt = now;
         }
 
+        _recordBitrateChange(now) {
+            this.bitrateChanges++;
+            this.lastBitrateChangeMs = Math.round(now - this.startedAt);
+        }
+
         _setEncoderBitrate(bitrate) {
             const encoder = this.encoder;
             if (!encoder || encoder.state !== 'configured' || !this.encoderConfig) return false;
@@ -1643,7 +1649,7 @@
                 return false;
             }
             this.encoderConfig = Object.assign({}, this.encoderConfig, { bitrate });
-            if (bitrate !== this.bitrate) this.bitrateChanges++;
+            if (bitrate !== this.bitrate) this._recordBitrateChange(performance.now());
             this.bitrate = bitrate;
             // A reconfigure can leave the reference chain ambiguous; the next
             // frame is a cheap place to re-anchor it.
@@ -2301,6 +2307,7 @@
                 fps: frames / seconds,
                 requestedBitrate: this.requestedBitrate,
                 bitrateChanges: this.bitrateChanges,
+                lastBitrateChangeMs: this.lastBitrateChangeMs,
                 heldFrames: this.rateFrames.length,
                 pendingAckMs: this.pendingAck ? Math.round(now - this.pendingAck.startedAt) : null,
                 bitrate: (bytesDelta * 8) / seconds,
