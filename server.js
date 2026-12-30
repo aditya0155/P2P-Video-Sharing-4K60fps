@@ -1960,6 +1960,12 @@ server.requestTimeout = 15000;
 server.connectionsCheckingInterval = 5000;
 
 server.listen(PORT, '127.0.0.1', () => {
+    if (process.platform === 'win32' && PORT === 3000) {
+        const desktop = require('./studio_desktop').desktopServer();
+        desktop.on('error', err => console.warn('Windows Studio unavailable:', err.message));
+        desktop.listen(17321, '127.0.0.1');
+        server.once('close', () => { desktop.close(); desktop.closeAllConnections(); });
+    }
     console.log('Rydius Stream host is running on this laptop.');
     // FIRST, because it is the fact that invalidates every other observation
     // made against this window: if you are not looking at the expected path,

@@ -177,13 +177,54 @@ def main():
         expect(page.locator('#audio-preflight-text')).to_contain_text('picker returned video only')
         expect(page.locator('#studio-toast-text')).not_to_contain_text('No sound was shared')
         # A Firefox picker cannot grant tab/system audio. Don't offer a retry loop.
-        page.add_init_script("Object.defineProperty(navigator,'userAgent',{value:'Firefox/162.0'})")
+        page.add_init_script("""Object.defineProperty(navigator,'userAgent',{value:'Firefox/162.0'});
+                              Object.defineProperty(navigator,'platform',{value:'Win32'})""")
         page.reload()
         page.evaluate(SETUP)
         pick.click()
         expect(add_sound).to_be_hidden()
         expect(page.locator('#btn-audio-recovery')).to_be_hidden()
-        expect(page.locator('#audio-preflight-text')).to_contain_text('windows_studio.bat')
+        expect(page.locator('#audio-preflight-text')).to_contain_text('whole display')
+        # Simulate consent and the first relay acknowledgement, without opening
+        # a desktop picker or recording any part of the actual desktop.
+        page.evaluate("""() => {
+            const fetch = window.fetch;
+            window.fetch = (url, options) => {
+                if (!String(url).includes('127.0.0.1:17321')) return fetch(url, options);
+                window.desktopSettings = JSON.parse(options.body);
+                window.desktopSignal = options.signal;
+                return new Response(new ReadableStream({ start(controller) {
+                    window.send = event => controller.enqueue(new TextEncoder().encode(JSON.stringify(event)+'\\n'));
+                    options.signal.addEventListener('abort', () => controller.close());
+                }}));
+            };
+        }""")
+        page.locator('#sel-framerate').select_option('120')
+        desktop = page.locator('#btn-desktop-audio')
+        desktop.click()
+        page.wait_for_function('() => window.desktopSignal')
+        assert page.evaluate("desktopSettings.fps === 120 && source.readyState === 'live'")
+        page.evaluate("send({type:'cancelled'})")
+        expect(badge).to_have_text('Stopped')
+        assert page.evaluate("source.readyState === 'live'")
+        desktop.click()
+        page.wait_for_function('() => !desktopSignal.aborted')
+        page.evaluate("send({type:'approved'})")
+        expect(badge).to_have_text('Connecting')
+        assert page.evaluate("source.readyState === 'ended'")
+        page.evaluate("""send({type:'live',width:1920,height:1080,encoder:'copy'});
+            send({type:'level',percent:42});
+            send({type:'stats',fps:117,bitrate:9000000,dropped:2,queued:4})""")
+        expect(badge).to_have_text('Live')
+        expect(page.locator('#meter-fps')).to_have_text('117')
+        expect(page.locator('#chk-system-audio')).to_be_checked()
+        expect(page.locator('#sel-framerate')).to_be_disabled()
+        assert page.evaluate("document.querySelector('#outgoing-level').style.width === '42%'")
+        stop.click()
+        expect(badge).to_have_text('Stopped')
+        assert page.evaluate("desktopSignal.aborted")
+        expect(page.locator('#sel-framerate')).to_be_enabled()
+        pick.click()
         if mic.is_checked():
             page.locator('label[for="chk-mic"]').click()
         start.click()

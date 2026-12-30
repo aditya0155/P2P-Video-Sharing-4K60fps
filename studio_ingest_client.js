@@ -425,6 +425,55 @@
         return null;
     }
 
+    const RATE_LADDER = [240, 200, 180, 165, 144, 120, 90, 60, 30];
+
+    // isConfigSupported can report 1440p240 support in Gecko, then fail
+    // asynchronously on the very first encode. Prove output before opening
+    // the relay. A separate encoder keeps probe data off the network.
+    async function trialKeyframe(config, frame) {
+        let encoder, timer;
+        try {
+            return await new Promise(resolve => {
+                timer = setTimeout(() => resolve(false), 1100);
+                encoder = new global.VideoEncoder({
+                    output: chunk => resolve(chunk.type === 'key' && chunk.byteLength > 0),
+                    error: () => resolve(false)
+                });
+                encoder.configure(config);
+                encoder.encode(frame, {keyFrame:true});
+                encoder.flush().then(() => resolve(false), () => resolve(false));
+            });
+        } catch (_) {
+            return false;
+        } finally {
+            clearTimeout(timer);
+            try { encoder?.close(); } catch (_) { /* already closed */ }
+        }
+    }
+
+    async function negotiateVideoRate(options, stopped) {
+        const rates = [options.fps, ...RATE_LADDER.filter(rate => rate < options.fps)];
+        let sample;
+        try {
+            for (const fps of rates) {
+                if (stopped()) return null;
+                const config = await chooseEncoderConfig({...options, fps});
+                if (stopped()) return null;
+                if (!config) continue;
+                if (options.fps <= 60) return {config, fps};
+                if (!sample) {
+                    const canvas = new global.OffscreenCanvas(options.width, options.height);
+                    canvas.getContext('2d', {alpha:false}).fillRect(0, 0, options.width, options.height);
+                    sample = new global.VideoFrame(canvas, {timestamp:1});
+                }
+                if (await trialKeyframe(config, sample)) return {config, fps};
+            }
+            return null;
+        } finally {
+            sample?.close();
+        }
+    }
+
     /* ----------------------------------------------------------------------
        Upload queue
 
@@ -522,6 +571,7 @@
             this.width = upload.width;
             this.height = upload.height;
             this.fps = Math.min(240, Math.max(1, Math.round(opts.fps || 60)));
+            this.requestedFps = this.fps;
             this.bitrate = Math.min(50000000, Math.max(100000, Math.round(opts.bitrate || 6000000)));
             this.audioBitrate = Math.min(320000, Math.max(32000, Math.round(opts.audioBitrate || 128000)));
             // Remote pages upload through a tunnel; the relay tolerates more
@@ -1077,6 +1127,12 @@
                     this.pendingRate = null;
                 } else if (this.pendingTimestamps.length || encoder.encodeQueueSize) {
                     if (target < this.bitrate) {
+                        // Buffered codecs cannot empty their lookahead just
+                        // by withholding input. Release outstanding output
+                        // once, then retarget on the next empty tick.
+                        if (this.codecDepth && !encoder.encodeQueueSize && !this.drainPending) {
+                            this._drainEncoder(encoder, now);
+                        }
                         this.encoderSkipped += elapsedSlots;
                         this.uploadSkipped += elapsedSlots;
                         return;
@@ -1109,24 +1165,20 @@
                 return;
             }
             if (this.awaitingKey && now - this.lastKeyAt >= 200) this._requestKeyframe();
-            // At high refresh never turn an unchanged 60 Hz input into
-            // four identical 240 Hz submissions. Keep a low-rate refresh
-            // during static intervals so the relay and joining viewers
-            // still receive a decodable picture and periodic keyframes.
-            if (this.fps > 60) {
-                const serial = this.captureReader ? this.captureFrames
-                    : this.video?.getVideoPlaybackQuality?.().totalVideoFrames;
-                if (Number.isFinite(serial)) {
-                    if (serial === this.lastHighRateFrame && !this.forceKeyframe
-                            && now - this.lastHighRateAt < (this.encoderWarm ? 100 : 16)) {
-                        this.unchangedSlots += elapsedSlots;
-                        return;
-                    }
-                    this.lastHighRateFrame = serial;
-                    this.lastHighRateAt = now;
+            // Only the display track reader counts captured frames. Gecko's
+            // playback counters can freeze at zero on a covered preview even
+            // while VideoFrame(video) continues returning fresh pixels.
+            if (this.fps > 60 && this.captureReader && this.latestCapture
+                    && !this.canvasOnly && now - this.captureAt < 250) {
+                if (this.captureFrames === this.lastHighRateFrame && !this.forceKeyframe
+                        && now - this.lastHighRateAt < 15) {
+                    this.unchangedSlots += elapsedSlots;
+                    return;
                 }
+                this.lastHighRateFrame = this.captureFrames;
+                this.lastHighRateAt = now;
             }
-            const dueFrames = this.frameIndex === 0 || this.overloaded || this.fps > 60
+            const dueFrames = this.frameIndex === 0 || this.overloaded || (this.fps > 60 && this.captureReader)
                 ? 1 : Math.min(2, elapsedSlots);
             if (this.encoderWarm) {
                 this.encoderSkipped += elapsedSlots - dueFrames;
@@ -1378,7 +1430,8 @@
             // the encoder back over the link and start the queue growing again.
             if (!lowering && now - this.lastRaiseAt < ADAPT_RAISE_INTERVAL_MS) return;
             if (this.pendingTimestamps.length || this.encoder?.encodeQueueSize) {
-                this.pendingRate = {target: next, until: now + (lowering ? 100 : 500)};
+                const drainMs = this.codecDepth ? Math.min(400, 100 + 1000 * this.codecDepth / this.fps) : 100;
+                this.pendingRate = {target: next, until: now + (lowering ? drainMs : 500)};
                 return;
             }
             this._commitRate(next, now);
@@ -1833,21 +1886,23 @@
 
         async _start() {
             if (!global.VideoEncoder || !global.VideoFrame || !global.OffscreenCanvas) {
-                throw new Error('This browser cannot encode video with WebCodecs. Use Chrome or Edge on the host machine.');
+                throw new Error('This browser cannot encode video with WebCodecs.');
             }
 
-            const config = await chooseEncoderConfig({
+            const selected = await negotiateVideoRate({
                 width: this.width,
                 height: this.height,
                 fps: this.fps,
                 bitrate: this.bitrate,
                 cbr: this.cbr,
                 contentHint: this.contentHint
-            });
+            }, () => this.stopping);
             if (this.stopping) return;
-            if (!config) {
+            if (!selected) {
                 throw new Error(`This machine cannot encode H.264 at ${this.width}×${this.height} and ${this.fps} fps. Try a lower resolution or frame rate.`);
             }
+            const {config, fps} = selected;
+            this.fps = fps;
             this.encoderConfig = config;
 
             try {
@@ -2059,6 +2114,7 @@
                 inputWidth: this.width,
                 inputHeight: this.height,
                 targetFps: this.fps,
+                requestedFps: this.requestedFps,
                 videoChunks: this.videoChunks,
                 audioChunks: this.audioChunks,
                 keyframes: this.keyframes,
@@ -2103,6 +2159,7 @@
             h264CodecCandidates,
             uploadDimensions,
             chooseEncoderConfig,
+            negotiateVideoRate,
             frameHeader,
             frameMessage,
             videoFrameMessage,

@@ -14,7 +14,7 @@
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Orbitron:wght@500;600;700&family=Fira+Code:wght@400;500&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
-    <link rel="stylesheet" href="/streaming/studio.css?v=3.1.1">
+    <link rel="stylesheet" href="/streaming/studio.css?v=3.2.0">
 </head>
 <body>
     <div class="ambient-bg" aria-hidden="true">
@@ -48,21 +48,18 @@
         <section class="studio-notice is-info" id="studio-notice" aria-labelledby="studio-notice-title">
             <div class="studio-notice-head">
                 <i class="fa-solid fa-bolt" id="studio-notice-icon" aria-hidden="true"></i>
-                <h2 class="studio-notice-title" id="studio-notice-title">H.264, bitrate enforced at the relay</h2>
+                <h2 class="studio-notice-title" id="studio-notice-title">Broadcast in H.264</h2>
             </div>
 
             <p class="studio-notice-body" id="studio-notice-body">
-                This page captures the screen and encodes H.264, then hands the frames
-                to the relay on the machine serving this page. The relay re-encodes to the exact
-                resolution, frame rate and CBR bitrate you selected before publishing to the same
-                <code>live</code> path OBS uses. A remote browser sends the encoded frames through
-                the same tunnel as the stream.
+                Select your resolution, frame rate and bitrate before sharing. For a window, tab
+                or microphone, choose browser capture. Both modes publish to the same
+                <code>live</code> path OBS uses. Check the FPS meter for the actual sending rate.
             </p>
 
             <p class="studio-notice-foot" id="studio-notice-foot">
                 Encoding keeps running when you switch away from this tab.
-                On Windows with NVIDIA graphics, run <code>windows_studio.bat</code> from the project
-                folder for 4K60 and PC sound. It uses this relay without keeping a browser preview open.
+                On the Windows host, choose “Broadcast screen + PC sound” to use NVIDIA encoding directly.
             </p>
         </section>
 
@@ -110,7 +107,7 @@
                 <div id="audio-preflight" class="studio-signal" role="status" hidden>
                     <span id="audio-preflight-text"></span>
                     <button type="button" class="studio-btn studio-btn-secondary" id="btn-share-sound">Add PC or tab sound</button>
-                    <a class="studio-btn studio-btn-secondary" id="open-edge" hidden>Open Studio in Edge</a>
+                    <button type="button" class="studio-btn studio-btn-secondary" id="btn-desktop-audio" hidden>Broadcast screen + PC sound</button>
                 </div>
                 <div id="studio-pressure" class="studio-signal" role="status" hidden></div>
                 <div class="studio-transport">
@@ -130,8 +127,13 @@
                 <div class="studio-group">
                     <h2 class="studio-group-title"><i class="fa-solid fa-desktop" aria-hidden="true"></i> Source</h2>
 
+                    <div class="studio-field" id="desktop-source" hidden>
+                        <button class="studio-btn studio-btn-primary studio-btn-block" type="button" id="btn-desktop" disabled>Broadcast screen + PC sound</button>
+                        <p class="studio-hint">Windows host with NVIDIA graphics. Set the encoder below, then confirm your whole display and speaker audio in Windows. No microphone.</p>
+                    </div>
+
                     <div class="studio-field">
-                        <span class="studio-label" id="source-mode-label">Share</span>
+                        <span class="studio-label" id="source-mode-label">Browser capture</span>
                         <!-- Roving tabindex: a role="radiogroup" must be a single tab
                              stop with the arrow keys moving within it. studio.js
                              keeps tabIndex in sync with the .active class. -->
@@ -212,8 +214,8 @@
                         </div>
                     </div>
                     <p class="studio-hint" id="codec-hint">
-                        Studio requests a hardware encoder first. The browser may use software.
-                        The host relay applies your selected bitrate.
+                        Browser capture requests a hardware encoder first and tests high frame rates before going live.
+                        Windows capture uses NVIDIA directly. Larger output sizes upscale your source.
                     </p>
 
                     <div class="studio-field">
@@ -303,7 +305,7 @@
 
     <!-- The ingest client defines window.StudioIngest, which studio.js uses.
          Classic scripts execute in order, so this must stay before studio.js. -->
-    <script src="/streaming/studio_ingest_client.js?v=3.1.1"></script>
-    <script src="/streaming/studio.js?v=3.1.1"></script>
+    <script src="/streaming/studio_ingest_client.js?v=3.2.0"></script>
+    <script src="/streaming/studio.js?v=3.2.0"></script>
 </body>
 </html>

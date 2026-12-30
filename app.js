@@ -439,6 +439,10 @@ document.addEventListener('DOMContentLoaded', () => {
     let gainNode = null;
     let analyserNode = null;
     let audioSourceNode = null;
+    const directPlayerAudio = /Firefox\//i.test(navigator.userAgent);
+    let meterTrack = null;
+    let meterSource = null;
+    let meterAnalyser = null;
     let audioMeterAnimId = null;
 
     // === Precision Freeze Watchdog State ===
@@ -578,6 +582,16 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function connectPlayerToAudioNodes() {
+        // Zen can suspend Web Audio while the RTC element keeps playing.
+        // Leave speaker playback on the element. The optional HUD reads a
+        // separate, inaudible tap and cannot interrupt or double the sound.
+        if (directPlayerAudio) {
+            player.volume = lastVolumeMultiplier;
+            syncUnmuteOverlay();
+            if (meterTrack !== player.srcObject?.getAudioTracks()[0]) stopAudioMeter();
+            startAudioMeter();
+            return;
+        }
         if (!audioCtx) return;
         if (audioSourceNode) {
             startAudioMeter();
@@ -678,7 +692,25 @@ document.addEventListener('DOMContentLoaded', () => {
     function startAudioMeter() {
         if (!analyserNode || !hudAudioLevel || !telemetryHud || telemetryHud.style.display !== 'block') return;
         if (audioMeterAnimId) return;   // already running; never stack loops
-        const dataArray = new Uint8Array(analyserNode.frequencyBinCount);
+        if (directPlayerAudio) {
+            const track = player.srcObject?.getAudioTracks()[0];
+            if (!track || player.paused || player.muted) return;
+            if (meterTrack !== track) {
+                stopAudioMeter();
+                try {
+                    meterAnalyser = audioCtx.createAnalyser();
+                    meterAnalyser.fftSize = 64;
+                    meterSource = audioCtx.createMediaStreamSource(new MediaStream([track]));
+                    meterSource.connect(meterAnalyser);
+                    meterTrack = track;
+                } catch (_) {
+                    stopAudioMeter();
+                    return;
+                }
+            }
+        }
+        const analyser = directPlayerAudio ? meterAnalyser : analyserNode;
+        const dataArray = new Uint8Array(analyser.frequencyBinCount);
         audioMeterLastSampleAt = 0;
         audioMeterLastPct = -1;
 
@@ -689,12 +721,12 @@ document.addEventListener('DOMContentLoaded', () => {
             }
             if (!isConnected || player.paused || player.muted) {
                 renderAudioMeter(0);
-                stopAudioMeterLoop();   // idle: re-armed by mute/unmute + play/pause
+                stopAudioMeter();   // idle: re-armed by mute/unmute + play/pause
                 return;
             }
             if (now - audioMeterLastSampleAt >= AUDIO_METER_INTERVAL_MS) {
                 audioMeterLastSampleAt = now;
-                analyserNode.getByteFrequencyData(dataArray);
+                analyser.getByteFrequencyData(dataArray);
                 let sum = 0;
                 for (let i = 0; i < dataArray.length; i++) {
                     sum += dataArray[i];
@@ -709,6 +741,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function stopAudioMeter() {
         stopAudioMeterLoop();
+        meterSource?.disconnect();
+        meterSource = meterTrack = meterAnalyser = null;
         audioMeterLastPct = -1;
         if (hudAudioLevel) hudAudioLevel.style.setProperty('--level', '0');
     }
@@ -4119,7 +4153,7 @@ document.addEventListener('DOMContentLoaded', () => {
             }
             if (returnDriftChecks >= 3) {
                 returnDriftChecks = 0;
-                lastRenditionSwitchAt = performance.now();
+                // switchRendition stamps the cooldown if it accepts the rejoin.
                 rejoinDriftSec = 0;
                 switchRendition(activeStreamPath,
                     'Playback fell too far behind the live edge — rejoining at the live edge…');
@@ -4564,13 +4598,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (state === 'live') {
             playerLoader.style.display = 'none';
             offlineOverlay.style.display = 'none';
-            if (player.muted) {
-                unmuteOverlay.style.display = 'flex';
-                unmuteOverlay.setAttribute('aria-hidden', 'false');
-            } else {
-                unmuteOverlay.style.display = 'none';
-                unmuteOverlay.setAttribute('aria-hidden', 'true');
-            }
+            syncUnmuteOverlay();
         } else if (state === 'connecting') {
             playerLoader.style.display = showLoader ? 'flex' : 'none';
             offlineOverlay.style.display = 'none';
@@ -4861,11 +4889,13 @@ document.addEventListener('DOMContentLoaded', () => {
 
         function sample({now, path, pair, video, loss, jitter, mbps, active, paths, pathsAt, lastSwitch, decodeLimited}) {
             const prior = previous;
-            previous = active && video && pair
-                ? {now, path, id: pair.id, ssrc: video.ssrc, rx: video.packetsReceived,
+            // Some Zen stats reports omit the selected candidate pair. RTP
+            // counters still identify an overloaded decoder without RTT.
+            previous = active && video && (pair || decodeLimited || path === 'live-lite')
+                ? {now, path, id: pair?.id, ssrc: video.ssrc, rx: video.packetsReceived,
                     repaired: video.retransmittedPacketsReceived, freezes: video.freezeCount}
                 : null;
-            if (!prior || !previous || prior.path !== path || prior.id !== pair.id ||
+            if (!prior || !previous || prior.path !== path || prior.id !== previous.id ||
                     prior.ssrc !== video.ssrc || now - prior.now > 3000 || previous.rx <= prior.rx) {
                 samples = [];
                 healthySince = null;
@@ -4875,7 +4905,7 @@ document.addEventListener('DOMContentLoaded', () => {
             }
 
             const repaired = (previous.repaired - prior.repaired) / (previous.rx - prior.rx);
-            const rtt = pair.currentRoundTripTime * 1000;
+            const rtt = pair?.currentRoundTripTime * 1000;
             const stalled = previous.freezes > prior.freezes;
             const stressed = loss >= 4 || jitter >= 100 ||
                 (repaired > 0.04 && (rtt > 150 || stalled)) ||
@@ -4940,8 +4970,15 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function adaptInternetPlayback(pair, video, active) {
         const now = performance.now();
-        const decodeLimited = decodeDeficitActive && (video.frameWidth > 960 || video.frameHeight > 540)
-            && decodeDeficitRescueAllowed(now, connectionStartTime, lastRenditionSwitchAt);
+        // Don't spend the full startup grace period on a high-rate source
+        // that is already throwing away most incoming frames. Still require
+        // multiple bad windows, a warm connection and the switch cooldown.
+        const severe = lastReceivedFps >= 90 && lastPlrPct >= 60
+            && connectionStartTime > 0 && now - connectionStartTime >= 5000
+            && now - lastRenditionSwitchAt > DECODE_DEFICIT_COOLDOWN_MS;
+        const decodeLimited = decodeDeficitActive && (video.frameWidth > 960 || video.frameHeight > 540
+            || player.videoWidth > 960 || player.videoHeight > 540 || lastReceivedFps > 75)
+            && (severe || decodeDeficitRescueAllowed(now, connectionStartTime, lastRenditionSwitchAt));
         const decision = internetLink.sample({
             now, path: activeStreamPath, pair, video, decodeLimited,
             loss: lastLossPct, jitter: lastNetJitterMs, mbps: currentBitrateMbps,
@@ -5862,6 +5899,10 @@ document.addEventListener('DOMContentLoaded', () => {
                 player: {
                     paused: player.paused,
                     muted: player.muted,
+                    audioTrack: player.srcObject?.getAudioTracks()[0]?.readyState ?? 'missing',
+                    audioTrackMuted: player.srcObject?.getAudioTracks()[0]?.muted ?? null,
+                    audioOutput: audioSourceNode ? audioCtx.state : 'media element',
+                    effectiveVolume: player.muted ? 0 : lastVolumeMultiplier,
                     volume: player.volume,
                     readyState: player.readyState,
                     currentTime: player.currentTime,
@@ -6637,7 +6678,9 @@ document.addEventListener('DOMContentLoaded', () => {
     // versa: muting during a live session must bring the prompt back).
     function syncUnmuteOverlay() {
         if (!unmuteOverlay) return;
-        const show = player.muted && statusBadge.classList.contains('live');
+        const tracks = player.srcObject?.getAudioTracks?.();
+        const show = player.muted && statusBadge.classList.contains('live')
+            && (!tracks || tracks.some(t => t.readyState === 'live'));
         unmuteOverlay.style.display = show ? 'flex' : 'none';
         unmuteOverlay.setAttribute('aria-hidden', String(!show));
     }

@@ -212,6 +212,57 @@ test('a bandwidth-starved viewer uses host bitrate, waits for sound and returns 
     assert.equal(tick(100, calm), 'live-h264');
 });
 
+test('Zen keeps speaker output on the element and releases a stale meter after switching tracks', () => {
+    const fresh = {kind:'audio'};
+    const player = {volume:1, srcObject:{getAudioTracks:() => [fresh]}};
+    let released = 0;
+    const ctx = load('function connectPlayerToAudioNodes()', 'let lastVolumeMultiplier', {
+        directPlayerAudio:true, player, lastVolumeMultiplier:0.6, meterTrack:{kind:'audio'},
+        stopAudioMeter() { released++; }, startAudioMeter() {}, syncUnmuteOverlay() {},
+        audioCtx:{state:'suspended',createMediaElementSource:assert.fail}
+    });
+    ctx.connectPlayerToAudioNodes();
+    assert.equal(player.volume,0.6);
+    assert.equal(released,1);
+});
+
+test('severe high-rate decoder loss can prepare a lighter stream early but respects cooldown', () => {
+    let now = 4000;
+    const ctx = load('function adaptInternetPlayback(', 'function beginStatsLoop()', {
+        performance:{now:() => now}, lastReceivedFps:210, lastPlrPct:75,
+        connectionStartTime:500, lastRenditionSwitchAt:-60000, DECODE_DEFICIT_COOLDOWN_MS:60000,
+        decodeDeficitActive:true, decodeDeficitRescueAllowed:() => false,
+        player:{paused:false}, activeStreamPath:'live', isConnecting:false, isConnected:true,
+        lastLossPct:0, lastNetJitterMs:2, currentBitrateMbps:42, renditionPathsAt:3000,
+        renditionPathsItems:[], internetLink:{sample(o) { this.limited = o.decodeLimited; }}
+    });
+    const check = expected => {
+        ctx.adaptInternetPlayback(null,{frameHeight:2160},true);
+        assert.equal(ctx.internetLink.limited,expected);
+    };
+    check(false);
+    now = 6000;
+    check(true);
+    ctx.lastRenditionSwitchAt = 2000;
+    check(false);
+});
+
+test('Zen can request a lighter stream for a sustained decoder deficit without ICE pair stats', () => {
+    const helpers = load('function pathTrackNames(', 'async function pollStreamStatus()', {});
+    const link = load('function selectedMediaPair(', 'const internetLink =', helpers).createLinkController();
+    const paths = [{name:'live', ready:true, tracks:['H264','Opus']}];
+    const tick = i => link.sample({now:i*1000, active:true, pair:null, paths, path:'live',
+        video:{ssrc:1,packetsReceived:i*100}, loss:0, jitter:5, mbps:45,
+        decodeLimited:true, lastSwitch:-60000});
+    for (let i=0;i<3;i++) assert.equal(tick(i),null);
+    assert.equal(tick(3),'prepare');
+    paths.push({name:'live-lite',ready:true,tracks:['H264']});
+    assert.equal(tick(4),null);
+    assert.equal(tick(5),null);
+    paths[1].tracks.push('Opus');
+    assert.equal(tick(6),'live-lite');
+});
+
 test('failed handoff restores the original reader without pausing or releasing it', () => {
     const pc = {connectionState:'connected'};
     let cleanups = 0;

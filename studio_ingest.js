@@ -100,6 +100,12 @@ const MAX_QUEUE_SPAN_LOCAL_US = 1500000;
 const MAX_QUEUE_SPAN_REMOTE_US = 3000000;
 // Yield while catching up so a large burst cannot monopolize the host.
 const MAX_WRITES_PER_TURN = 3;
+// A Windows timer can wake every 15.6 ms. Three frames per wake caps
+// a 240 Hz stream at 192 fps. Allow one late wake plus a recovery frame,
+// preserving the due-time check on every packet.
+function writesPerTurn(fps) {
+    return Math.max(MAX_WRITES_PER_TURN, Math.ceil(fps * 0.016) + 1);
+}
 // A remote batch arrives as one burst covering several hundred milliseconds
 // of media. Without a playout buffer the relay writes the oldest frames in
 // that burst immediately, the viewer's jitter buffer oscillates, and decoded
@@ -288,12 +294,18 @@ const UHD_ENCODER = {name:'h264_nvenc', args:[
     '-preset', 'p1', '-tune', 'ull', '-rc-lookahead', '0', '-bf', '0', '-zerolatency', '1'
 ]};
 
-async function probeUhdEncoder(ffmpegPath) {
+function preferGpuRelay(config) {
+    return config.width * config.height * config.fps >= 1920 * 1080 * 60;
+}
+
+async function probeGpuEncoder(ffmpegPath, config, scaling) {
+    const size = scaling ? '2560x1440' : `${config.width}x${config.height}`;
     const result = await runFfmpegProbe(ffmpegPath, [
         '-hide_banner', '-loglevel', 'error', '-filter_threads', '1',
-        '-f', 'lavfi', '-i', 'color=c=black:s=2560x1440:r=60',
-        '-vf', 'format=nv12,hwupload_cuda,' + UHD_FILTER, '-frames:v', '3',
-        '-c:v', UHD_ENCODER.name, ...UHD_ENCODER.args, '-pix_fmt', 'cuda', '-f', 'null', '-'
+        '-f', 'lavfi', '-i', `color=c=black:s=${size}:r=${config.fps}`,
+        '-vf', 'format=nv12,hwupload_cuda' + (scaling ? ',' + UHD_FILTER : ''), '-frames:v', '3',
+        '-c:v', UHD_ENCODER.name, ...UHD_ENCODER.args, ...relayRateControl(UHD_ENCODER.name, config),
+        '-pix_fmt', 'cuda', '-f', 'null', '-'
     ], 5000);
     return result?.code === 0;
 }
@@ -972,7 +984,7 @@ function createStudioIngest(options = {}) {
                 scheduleVideoPump(session, Math.ceil((item.dueUs - nowUs) / 1000));
                 return;
             }
-            if (writes >= MAX_WRITES_PER_TURN) {
+            if (writes >= session.writesPerTurn) {
                 // Yield between batches of due frames so other requests can run.
                 scheduleVideoPump(session, VIDEO_MIN_WRITE_GAP_MS);
                 return;
@@ -1347,6 +1359,7 @@ function createStudioIngest(options = {}) {
             resyncs: 0,
             needKeyframe: false,
             videoQueue: [],
+            writesPerTurn: writesPerTurn(config.fps),
             muxVideo: createVideoTransportStream(),
             videoQueueBytes: 0,
             videoTimer: null,
@@ -1477,8 +1490,11 @@ function createStudioIngest(options = {}) {
         }
         const copy = process.env.STUDIO_VIDEO_MODE === 'copy' || nativeCopy;
         session.relayScaling = !copy && canScaleAtRelay(config, input);
-        const gpuScale = session.relayScaling && await probeUhdEncoder(ffmpegPath);
-        const videoEncoder = copy ? null : gpuScale ? UHD_ENCODER : await getVideoEncoder(ffmpegPath);
+        // High-rate video can saturate the host even without scaling. Keep
+        // decode and re-encode on the GPU whenever this exact profile works.
+        const gpu = !copy && (session.relayScaling || preferGpuRelay(config))
+            && await probeGpuEncoder(ffmpegPath, config, session.relayScaling);
+        const videoEncoder = copy ? null : gpu ? UHD_ENCODER : await getVideoEncoder(ffmpegPath);
         // The probe is asynchronous, so a second broadcast can start while it
         // runs. createSession() deliberately finishes the old session before
         // building the new one; without this check the superseded attempt
@@ -1494,10 +1510,10 @@ function createStudioIngest(options = {}) {
         if (videoEncoder) {
             const threads = relayThreadBudget(videoEncoder.name, os.availableParallelism?.());
             args.unshift(...threads.input);
-            if (gpuScale) {
+            if (gpu) {
                 args.unshift('-hwaccel', 'cuda', '-hwaccel_output_format', 'cuda',
                     '-threads:v', '1', '-extra_hw_frames', '8');
-                args.push('-vf', UHD_FILTER);
+                if (session.relayScaling) args.push('-vf', UHD_FILTER);
             } else if (session.relayScaling) {
                 args.push('-vf', 'scale=3840:2160:flags=fast_bilinear');
             }
@@ -1511,7 +1527,7 @@ function createStudioIngest(options = {}) {
                 ...relayVideoArgs(videoEncoder, config),
                 ...relayRateControl(videoEncoder.name, config),
                 '-sc_threshold', '0',
-                '-pix_fmt', gpuScale ? 'cuda' : 'yuv420p',
+                '-pix_fmt', gpu ? 'cuda' : 'yuv420p',
                 '-g', String(Math.max(1, Math.round(config.fps))),
                 // GOP length alone is a frame count. At 8 actual fps a
                 // nominal 60-frame GOP makes a new viewer wait 7.5 seconds.
@@ -1767,6 +1783,8 @@ function createStudioIngest(options = {}) {
 
 module.exports = {
     canScaleAtRelay,
+    preferGpuRelay,
+    writesPerTurn,
     relayVideoArgs,
     defaultFfmpegPath,
     stalledPipe,

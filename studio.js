@@ -75,15 +75,12 @@ document.addEventListener('DOMContentLoaded', () => {
     };
 
     const DEFAULT_NOTICE = {
-        title: 'H.264, bitrate enforced at the relay',
-        body: 'This page captures the screen and encodes H.264, then hands the frames '
-            + 'to the relay on the machine serving this page. The relay re-encodes to the exact '
-            + 'resolution, frame rate and CBR bitrate you selected before publishing to the same '
-            + '<code>live</code> path OBS uses. A remote browser sends the encoded frames through '
-            + 'the same tunnel as the stream.',
+        title: 'Broadcast in H.264',
+        body: 'Select your resolution, frame rate and bitrate before sharing. For a window, tab '
+            + 'or microphone, choose browser capture. Both modes publish to the same '
+            + '<code>live</code> path OBS uses. Check the FPS meter for the actual sending rate.',
         foot: 'Encoding keeps running when you switch away from this tab. '
-            + 'On Windows with NVIDIA graphics, run <code>windows_studio.bat</code> from the project '
-            + 'folder for 4K60 and PC sound. It uses this relay without keeping a browser preview open.',
+            + 'On the Windows host, choose “Broadcast screen + PC sound” to use NVIDIA encoding directly.',
         icon: 'fa-bolt',
         kind: 'info'
     };
@@ -125,7 +122,10 @@ document.addEventListener('DOMContentLoaded', () => {
     const audioPreflight = document.getElementById('audio-preflight');
     const audioPreflightText = document.getElementById('audio-preflight-text');
     const shareSoundBtn = document.getElementById('btn-share-sound');
-    const edgeLink = document.getElementById('open-edge');
+    const desktopBtn = document.getElementById('btn-desktop');
+    const desktopSoundBtn = document.getElementById('btn-desktop-audio');
+    const windowsPC = /Win/i.test(navigator.platform || '');
+    let desktopJob = null;
     const pressureNote = document.getElementById('studio-pressure');
     const previewToggle = document.getElementById('btn-preview');
     const previewPaused = document.getElementById('preview-paused');
@@ -320,7 +320,9 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function transportNoteText() {
-        if (unsupported) return 'Browser broadcasting is not supported in this browser.';
+        if (unsupported && !desktopJob) return windowsPC
+            ? 'Browser capture unavailable. Use “Broadcast screen + PC sound” on a Windows host with NVIDIA graphics.'
+            : 'Browser broadcasting is not supported in this browser.';
         if (canBroadcast === null) return 'Checking broadcast access…';
         if (canBroadcast === false) return 'Broadcasting is unavailable on this server.';
         if (isPublishing) return 'Live. Encoder settings are fixed until you stop.';
@@ -341,7 +343,9 @@ document.addEventListener('DOMContentLoaded', () => {
     function refreshTransport(note) {
         updateAudioPreflight();
         if (startBtn) startBtn.disabled = !canStartNow();
-        if (stopBtn) stopBtn.hidden = !isPublishing;
+        if (stopBtn) stopBtn.hidden = !isPublishing && !desktopJob;
+        const desktopBlocked = canBroadcast !== true || otherPublisherLive || isPublishing || isStarting || pickingSound;
+        desktopBtn.disabled = desktopSoundBtn.disabled = desktopBlocked;
         if (pickSourceBtn) {
             pickSourceBtn.disabled = unsupported || canBroadcast === false || isPublishing || isStarting;
         }
@@ -350,7 +354,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function resetMeters() {
         if (meterBitrate) meterBitrate.textContent = '0 kbps';
-        if (meterFps) meterFps.textContent = '0';
+        if (meterFps) {
+            meterFps.textContent = '0';
+            meterFps.title = '';
+        }
         if (meterResolution) meterResolution.textContent = '—';
         if (meterCodec) {
             meterCodec.textContent = '—';
@@ -397,6 +404,14 @@ document.addEventListener('DOMContentLoaded', () => {
     // setting-ignoring bug.
     function updateEncoderHint(locked) {
         if (!encoderHint) return;
+        if (desktopJob) {
+            encoderHint.textContent = 'Windows uses the selected resolution, frame rate limit, video bitrate, audio bitrate and CBR setting. Content type applies only to browser capture.';
+            return;
+        }
+        if (locked && publisher?.requestedFps && publisher.fps !== publisher.requestedFps) {
+            encoderHint.textContent = `The browser could not encode ${publisher.requestedFps} fps. This broadcast targets ${publisher.fps} fps. Stop to change settings.`;
+            return;
+        }
         if (legacyRelay && resolutionSelect?.value === '2160') {
             encoderHint.textContent = 'The host is still running the older 4K encoder. Restart start_host.bat and reload Studio to enable relay scaling.';
             return;
@@ -705,7 +720,7 @@ document.addEventListener('DOMContentLoaded', () => {
             return;
         }
         if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
-            showToast('This browser cannot capture a screen. Chrome, Edge or another Chromium browser is required.', 'error');
+            showToast('This browser cannot capture a screen.', 'error');
             return;
         }
 
@@ -1002,22 +1017,20 @@ document.addEventListener('DOMContentLoaded', () => {
         const shared = sharedAudioTrack();
         const tapUnavailable = isPublishing && publisher && !publisher.audioEnabled;
         const missing = !shared;
-        audioPreflight.hidden = !hasSource() || (!missing && !tapUnavailable);
+        audioPreflight.hidden = Boolean(desktopJob) || !hasSource() || (!missing && !tapUnavailable);
         if (audioPreflight.hidden) return;
         shareSoundBtn.hidden = Boolean(tapUnavailable || isStarting || !missing || firefoxPicker);
-        if (edgeLink) {
-            edgeLink.hidden = !missing || !firefoxPicker || isPublishing || isStarting
-                || !/Win/i.test(navigator.platform || '');
-            if (!edgeLink.hidden) edgeLink.href = 'microsoft-edge:' + location.origin + '/streaming/studio';
-        }
+        desktopSoundBtn.hidden = !missing || !windowsPC || isPublishing || isStarting;
         if (audioRecoveryBtn) audioRecoveryBtn.hidden = !missing || firefoxPicker || isPublishing || isStarting;
         let message;
         if (!missing) message = 'Audio could not start. Stop and restart from this tab to reconnect audio.';
         else if (firefoxPicker) {
-            message = 'Firefox and Zen shared video only. For PC sound on Windows, '
-                + 'use windows_studio.bat with NVIDIA or open this page in Chrome or Edge.';
+            message = 'The browser shared video only.' + (windowsPC
+                ? (isPublishing ? ' Stop first, then choose “Broadcast screen + PC sound”.'
+                    : ' For PC sound, confirm a whole display in Windows. This replaces the browser selection.')
+                : ' You can add a microphone.');
         } else if (tapUnavailable) message = 'Video only. Stop the broadcast to add a sound source.';
-        else if (soundPickFailed) message = 'The picker returned video only. In Chrome or Edge, choose Entire Screen and turn on Share system audio. On Windows with NVIDIA you can also use windows_studio.bat.';
+        else if (soundPickFailed) message = 'The picker returned video only. Choose Entire Screen and enable Share system audio if available.';
         else message = 'No PC sound selected. You can add audio without changing the picture.';
         if (audioPreflightText.textContent !== message) audioPreflightText.textContent = message;
     }
@@ -1073,7 +1086,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     async function handleCaptureEnded() {
-        if (isTearingDown) return;
+        if (isTearingDown || desktopJob) return;
         await stopBroadcast();
         setStatus('idle', 'Stopped');
         refreshTransport('Sharing stopped. Choose a source to broadcast again.');
@@ -1249,6 +1262,10 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         isPublishing = true;
+        if (localPublisher.fps && localPublisher.fps !== fps) {
+            framerateSelect.value = String(localPublisher.fps);
+            showToast(`The browser could not encode ${fps} fps. Using ${localPublisher.fps} fps.`, 'warning');
+        }
         refreshAudioHint();
         // A monitor that includes Studio can feed the preview back into itself.
         const surface = displayStream.getVideoTracks()[0]?.getSettings?.()?.displaySurface;
@@ -1304,7 +1321,7 @@ document.addEventListener('DOMContentLoaded', () => {
             setStatus('live', 'Live');
             refreshTransport();
             if (localPublisher.audioEnabled || !audioPreflight || audioPreflight.hidden) {
-                showToast(`H.264 target ${dims.width}×${dims.height}, ${fps} fps, `
+                showToast(`H.264 target ${dims.width}×${dims.height}, ${localPublisher.fps || fps} fps, `
                     + `${bitrateKbps} kbps video${audioNote}.`, kind);
             }
         } else {
@@ -1723,7 +1740,125 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
+    // Media stays in the Windows sender. This connection only carries
+    // selected settings, consent state, and measurements from the sender.
+    async function startDesktop() {
+        if (!windowsPC || desktopBtn.disabled || desktopJob || pickingSource || isTearingDown) return;
+        const settings = {
+            height: Number(resolutionSelect.value), fps: Number(framerateSelect.value),
+            kbps: Number(bitrateSlider.value), audioBitrate: Number(audioBitrateSelect.value),
+            cbr: cbrCheckbox.checked
+        };
+        if (!settings.height) {
+            showToast('Select an output resolution before choosing a Windows display.', 'warning');
+            resolutionSelect.focus();
+            return;
+        }
+        const job = new AbortController();
+        desktopJob = job;
+        isStarting = true;
+        const pausedText = previewPaused.textContent;
+        const previousMic = micCheckbox.checked;
+        const controls = [micCheckbox, micGain, systemAudioCheckbox, systemGain, ...modeButtons];
+        controls.forEach(control => { control.disabled = true; });
+        setEncoderControlsLocked(true);
+        setStatus('connecting', 'Confirm in Windows');
+        refreshTransport('Choose a display and confirm sharing in Windows.');
+        let failed = false;
+        try {
+            if (await isAlreadyPublishing()) throw new Error('Another publisher is live. Stop it before broadcasting.');
+            if (job.signal.aborted) return;
+            const response = await fetch('http://127.0.0.1:17321/broadcast', {
+                method:'POST', headers:{'Content-Type':'application/json', 'X-Studio-Intent':'desktop'},
+                credentials:'omit', redirect:'error', signal:job.signal, body:JSON.stringify(settings)
+            });
+            if (response.status === 409) throw new Error('Another Windows sharing request is active.');
+            if (!response.ok || !response.body) throw new Error('Windows capture is unavailable for this Studio address.');
+            const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+            let buffer = '';
+            while (!job.signal.aborted) {
+                const {value, done} = await reader.read();
+                if (done || job.signal.aborted) break;
+                buffer += value;
+                const lines = buffer.split('\n');
+                buffer = lines.pop();
+                for (const line of lines) {
+                    const event = JSON.parse(line);
+                    if (event.type === 'cancelled') return;
+                    if (event.type === 'error') throw new Error(event.message);
+                    if (event.type === 'preparing') refreshTransport('Preparing Windows speaker capture…');
+                    if (event.type === 'approved') {
+                        teardownAudioGraph();
+                        teardownCapture();
+                        updateSourceUi();
+                        previewEmpty.hidden = true;
+                        previewPaused.hidden = false;
+                        previewPaused.textContent = 'Windows capture · Waiting for the relay…';
+                        audioHint.textContent = 'Starting speaker capture. The microphone is off.';
+                        micCheckbox.checked = false;
+                        systemAudioCheckbox.checked = true;
+                        systemGainRow.hidden = true;
+                        setStatus('connecting', 'Connecting');
+                        refreshTransport('Waiting for the first frame…');
+                    }
+                    if (event.type === 'live') {
+                        isStarting = false;
+                        isPublishing = true;
+                        setStatus('live', 'Live');
+                        previewPaused.textContent = 'Sharing the entire display and PC sound. Preview off to save GPU time.';
+                        audioHint.textContent = 'Windows speaker audio is being sent. The microphone is off.';
+                        meters.hidden = false;
+                        resetMeters();
+                        meterResolution.textContent = event.width + '×' + event.height;
+                        meterResolution.title = 'Windows output resolution';
+                        meterCodec.textContent = 'H.264 (NVENC)';
+                        meterKeyframes.textContent = '—';
+                        meterDropped.title = 'Frames dropped by the relay';
+                        refreshTransport(event.encoder === 'copy' ? 'Live. The relay forwards the GPU output directly.' : 'Live. The relay is re-encoding video.');
+                    }
+                    if (event.type === 'level') outgoingLevel.style.width = event.percent + '%';
+                    if (event.type === 'stats') {
+                        meterFps.textContent = String(event.fps);
+                        meterFps.title = 'Frames acknowledged per second. Network bursts can temporarily exceed the target.';
+                        meterBitrate.textContent = formatBitrate(event.bitrate);
+                        meterDropped.textContent = String(event.dropped);
+                        pressureNote.hidden = event.queued < settings.fps / 3 && event.fps >= settings.fps * 0.9;
+                        pressureNote.textContent = event.fps + ' of ' + settings.fps + ' fps sent. '
+                            + event.queued + ' frames waiting for upload.';
+                    }
+                }
+            }
+            if (!job.signal.aborted && !isPublishing) throw new Error('Windows capture ended before the first frame.');
+        } catch (err) {
+            if (!job.signal.aborted) {
+                failed = true;
+                showToast(err instanceof TypeError
+                    ? 'Restart start_host.bat on this Windows PC and allow Studio to connect locally. Windows capture requires NVIDIA graphics.'
+                    : err.message, 'error');
+            }
+        } finally {
+            job.abort();
+            desktopJob = null;
+            isPublishing = isStarting = false;
+            controls.forEach(control => { control.disabled = false; });
+            micCheckbox.checked = previousMic;
+            systemGainRow.hidden = false;
+            previewPaused.textContent = pausedText;
+            meters.hidden = pressureNote.hidden = true;
+            stopLevelMeter();
+            if (!hasSource()) teardownCapture();
+            updateSourceUi();
+            syncAudioAvailability();
+            setEncoderControlsLocked(false);
+            setStatus(failed ? 'error' : 'idle', failed ? 'Failed' : 'Stopped');
+            refreshTransport();
+        }
+    }
+
     function initTransport() {
+        document.getElementById('desktop-source').hidden = !windowsPC;
+        desktopBtn.addEventListener('click', startDesktop);
+        desktopSoundBtn.addEventListener('click', startDesktop);
         previewToggle?.addEventListener('click', () => {
             previewChoice = previewPaused.hidden;
             setPreviewCovered(previewChoice);
@@ -1805,6 +1940,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
         if (stopBtn) {
             stopBtn.addEventListener('click', async () => {
+                if (desktopJob) {
+                    desktopJob.abort();
+                    return;
+                }
                 if (isTearingDown) return;
                 await stopBroadcast();
                 setStatus('idle', 'Stopped');
@@ -1826,7 +1965,7 @@ document.addEventListener('DOMContentLoaded', () => {
             return 'The start request timed out. Is the host server still running?';
         }
         if (/WebCodecs|VideoEncoder|OffscreenCanvas/i.test(message)) {
-            return 'This browser cannot encode H.264 with WebCodecs. Use Chrome or Edge.';
+            return 'H.264 is unavailable in this browser. On the Windows host, use “Broadcast screen + PC sound”.';
         }
         if (/host machine|host laptop|host-only/i.test(message)) {
             return 'This server still restricts broadcasting to the host laptop. Update the host and reload.';
@@ -1842,6 +1981,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // than beforeunload because it fires on mobile and bfcache navigations.
 
     window.addEventListener('pagehide', () => {
+        desktopJob?.abort();
         if (cancelRelayWait) cancelRelayWait();
         // Best-effort and synchronous: an await here would not complete during
         // unload. The client's DELETE uses keepalive, and the relay also frees
@@ -1904,8 +2044,8 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
             unsupported = true;
             setStatus('error', 'Unsupported');
-            refreshTransport('This browser cannot capture a screen. Use Chrome, Edge or another Chromium browser on a computer.');
-            showToast('Screen capture is not available in this browser. Use Chrome, Edge or another Chromium browser on a computer.', 'error');
+            refreshTransport();
+            if (windowsPC) checkBroadcastAccess();
             return;
         }
 
@@ -1913,6 +2053,7 @@ document.addEventListener('DOMContentLoaded', () => {
             unsupported = true;
             setStatus('error', 'Unsupported');
             refreshTransport('The ingest client did not load. Reload the page.');
+            if (windowsPC) checkBroadcastAccess();
             showToast('The ingest client did not load. Reload the page.', 'error');
             return;
         }
@@ -1920,8 +2061,8 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!window.VideoEncoder || !window.VideoFrame || !window.OffscreenCanvas) {
             unsupported = true;
             setStatus('error', 'Unsupported');
-            refreshTransport('This browser cannot encode H.264 with WebCodecs. Use Chrome or Edge.');
-            showToast('This browser cannot encode H.264 with WebCodecs. Use Chrome or Edge.', 'error');
+            refreshTransport();
+            if (windowsPC) checkBroadcastAccess();
             return;
         }
 

@@ -28,6 +28,9 @@ class WindowsStudioTests(unittest.TestCase):
                 self.assertEqual(args[args.index('-g') + 1], str(fps))
                 self.assertEqual(',fps=' in graph, fps <= 60)
                 self.assertEqual(args[args.index('-bf') + 1], '0')
+                self.assertEqual(args[args.index('-delay') + 1], '4' if fps > 60 else '0')
+                self.assertEqual(args[args.index('-forced-idr') + 1], '1')
+                self.assertIn('-force_key_frames', args)
 
     def test_clock_absorbs_bursts_and_recovers_after_a_pause(self):
         clock = VideoClock(60)
@@ -38,6 +41,9 @@ class WindowsStudioTests(unittest.TestCase):
         stamps = [clock.stamp(i // 2 * 16000) for i in range(1000)]
         self.assertTrue(all(a < b for a, b in zip(stamps, stamps[1:])))
         self.assertLess(abs(stamps[-1] - 499 * 16000), 4200)
+        clock = VideoClock(240)
+        stamps = [clock.stamp((n // 4) * 1000000 // 60) for n in range(240)]
+        self.assertEqual(stamps, [n * 1000000 // 240 + 1 for n in range(240)])
 
     def test_pcm_uses_whole_stereo_blocks_and_pads_silence(self):
         speakers = Speakers()

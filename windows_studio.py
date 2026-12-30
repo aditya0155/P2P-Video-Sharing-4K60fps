@@ -15,12 +15,12 @@ from urllib.parse import urlsplit
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / '.studio-runtime'))
 PUBLIC = 'https://stream.rydius.in'
-RATES = (30, 60, 90, 120, 144, 165, 180, 200, 240)
+RATES = (15, 24, 30, 60, 90, 120, 144, 165, 180, 200, 240)
 PCM_SIZE = 480 * 4  # 10 ms stereo at 48 kHz, independent of video FPS
 AUD = b'\0\0\0\1\x09'
 
 
-def encoder_command(width, height, bitrate, monitor, fps=60):
+def encoder_command(width, height, bitrate, monitor, fps=60, cbr=False):
     ffmpeg = os.getenv('BRIDGE_FFMPEG') or next(
         ROOT.glob('ffmpeg_win/*/bin/ffmpeg.exe'), None) or shutil.which('ffmpeg')
     if not ffmpeg:
@@ -39,9 +39,13 @@ def encoder_command(width, height, bitrate, monitor, fps=60):
             '-filter_complex', graph, '-an', '-fps_mode', 'passthrough',
             '-c:v', 'h264_nvenc', '-preset', 'p1' if fps > 60 else 'p2',
             '-tune', 'ull', '-profile:v', 'main', '-bf', '0', '-g', str(fps),
-            '-rc', 'vbr', '-b:v', str(bitrate), '-maxrate', str(bitrate),
+            '-rc', 'cbr' if cbr else 'vbr', '-b:v', str(bitrate), '-maxrate', str(bitrate),
             '-bufsize', str(bitrate // 2), '-rc-lookahead', '0', '-zerolatency', '1',
-            '-delay', '0', '-aud', '1', '-colorspace', 'bt709', '-color_range', 'tv',
+            # Let NVENC overlap capture and bitstream readback at high rates.
+            # Four surfaces cost 17 ms at 240 fps without B-frame reordering.
+            '-delay', '4' if fps > 60 else '0', '-aud', '1',
+            '-colorspace', 'bt709', '-color_range', 'tv',
+            '-forced-idr', '1', '-force_key_frames', 'expr:if(isnan(prev_forced_t),1,gte(t,prev_forced_t+1))',
             '-flush_packets', '1', '-f', 'h264', 'pipe:1']
 
 
@@ -128,10 +132,11 @@ class VideoClock:
         self.index += 1
         pts = target + self.offset
         if self.fps > 60:
-            # Arrival can be slightly uneven even on a healthy driver.
-            # Keep a one-frame jitter allowance for variable refresh capture.
+            # A single Windows wake can deliver four 240 Hz frames. Preserve
+            # their spacing instead of stamping the tail microseconds apart.
+            # A slower source still tracks elapsed time within one timer tick.
             step = 1000000 // self.fps
-            pts = max(elapsed_us - step, min(pts, elapsed_us + step))
+            pts = max(elapsed_us - step, min(pts, elapsed_us + max(16000, step)))
         elif abs(elapsed_us - pts) > 600000:
             # CFR captures can arrive hundreds of ms apart and then catch
             # up in a single read. Preserve their grid within the relay's
@@ -200,13 +205,14 @@ class Relay:
             self.conn.close()
 
 
-def broadcast(origin, height, mbps, monitor, sound, stop, report, fps=60, *, command=None):
-    width = height * 16 // 9
-    bitrate = int(mbps * 1000000)
+def broadcast(origin, height, mbps, monitor, sound, stop, report, fps=60, *, command=None,
+              telemetry=None, audio_bitrate=192000, cbr=False):
+    width = 854 if height == 480 else height * 16 // 9
+    bitrate = round(mbps * 1000000)
     if fps not in RATES:
         raise ValueError('Unsupported capture rate.')
-    config = dict(width=width, height=height, fps=fps, bitrate=bitrate, cbr=False,
-                  audio=sound, audioBitrate=192000, remote=True, sequenced=True,
+    config = dict(width=width, height=height, fps=fps, bitrate=bitrate, cbr=cbr,
+                  audio=sound, audioBitrate=audio_bitrate, remote=True, sequenced=True,
                   videoSource='desktop-nvenc')
     relay = Relay(origin)
     speakers = Speakers() if sound else None
@@ -238,12 +244,13 @@ def broadcast(origin, height, mbps, monitor, sound, stop, report, fps=60, *, com
         relay.start(config)
         if stop.is_set():
             return
-        process = subprocess.Popen(command or encoder_command(width, height, bitrate, monitor, fps),
+        process = subprocess.Popen(command or encoder_command(width, height, bitrate, monitor, fps, cbr),
                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW)
         reader = threading.Thread(target=capture, daemon=True)
         reader.start()
         count = prev_count = sent = audio_count = 0
+        peak = last_level = 0
         epoch = None
         clock = VideoClock(fps)
         last = time.monotonic()
@@ -281,17 +288,31 @@ def broadcast(origin, height, mbps, monitor, sound, stop, report, fps=60, *, com
             if speakers:
                 due = (time.monotonic_ns() - epoch) // 10000000 + 1
                 while audio_count < due:
-                    batch.extend(packet(2, audio_count * 10000 + 1, speakers.take(audio_count == 0)))
+                    block = speakers.take(audio_count == 0)
+                    if telemetry:
+                        samples = memoryview(block).cast('h')
+                        peak = max(peak, max(samples), -min(samples))
+                    batch.extend(packet(2, audio_count * 10000 + 1, block))
                     total += 1
                     audio_count += 1
             if not batch:
                 continue
             relay.send(batch, total, stop)
+            if stop.is_set():
+                break
+            if telemetry and relay.batch == 1:
+                telemetry(dict(type='live', width=width, height=height, encoder=relay.session['videoEncoder']))
             sent += len(batch)
             now = time.monotonic()
-            if now - last >= 3:
+            if telemetry and speakers and now - last_level >= 0.15:
+                telemetry(dict(type='level', percent=round(peak * 100 / 32768)))
+                peak, last_level = 0, now
+            if now - last >= (1 if telemetry else 3):
                 actual = (count - prev_count) / (now - last)
                 rate = sent * 8 / (now - last) / 1e6
+                if telemetry:
+                    telemetry(dict(type='stats', fps=round(actual, 1), bitrate=round(rate * 1e6),
+                                   dropped=relay.dropped, queued=frames.qsize()))
                 drops = f'{relay.dropped} relay drops' if relay.session['videoEncoder'] == 'copy' else 'relay transcode'
                 report(f'{width}×{height}   {actual:.1f}/{fps} fps sent   {rate:.1f} Mbps   '
                        f'{frames.qsize()} waiting   {drops}   '
@@ -422,5 +443,102 @@ def main():
         stop.set()
 
 
+def from_studio(origin, height, fps, kbps, audio_bitrate, cbr):
+    """Only the local Windows dialog can start capture, never an HTTP request."""
+    import importlib.util
+    import tkinter as tk
+    from tkinter import ttk
+
+    if origin not in (PUBLIC, 'http://127.0.0.1:3000', 'http://localhost:3000'):
+        raise ValueError('Unknown Studio destination.')
+
+    stop = threading.Event()
+    finished = threading.Event()
+
+    def disconnected():
+        try:
+            os.read(0, 1)
+        finally:
+            stop.set()
+
+    threading.Thread(target=disconnected, daemon=True).start()
+    root = tk.Tk()
+    root.title('Rydius Studio')
+    root.attributes('-topmost', True)
+    form = ttk.Frame(root, padding=20)
+    form.pack()
+    needs_audio = importlib.util.find_spec('pyaudiowpatch') is None
+    prompt = (f'Broadcast your entire display and all PC sound to\n{origin}?\n\n'
+              f'{height}p at up to {fps} fps. Your microphone stays off.')
+    if needs_audio:
+        prompt += '\nThis will install PyAudioWPatch in the project folder first.'
+    ttk.Label(form, text=prompt).pack(anchor='w')
+    ttk.Label(form, text='Display number (0 is the first display)').pack(anchor='w', pady=(12, 3))
+    display = ttk.Combobox(form, values=list(range(16)), state='readonly', width=6)
+    display.current(0)
+    display.pack(anchor='w')
+    buttons = ttk.Frame(form)
+    buttons.pack(fill='x', pady=(16, 0))
+    started = False
+    deadline = time.monotonic() + 45
+
+    def emit(event):
+        print(json.dumps(event), flush=True)
+
+    def send(monitor):
+        try:
+            if needs_audio:
+                emit(dict(type='preparing'))
+                subprocess.run([sys.executable, '-m', 'pip', 'install', '--only-binary=:all:',
+                                '--target', str(ROOT / '.studio-runtime'), 'PyAudioWPatch==0.2.12.9'],
+                               stdout=sys.stderr, check=True, timeout=90,
+                               creationflags=subprocess.CREATE_NO_WINDOW)
+            if not stop.is_set():
+                emit(dict(type='approved'))
+                broadcast(origin, int(height), int(kbps) / 1000, monitor, True, stop,
+                          lambda line: None, int(fps), telemetry=emit,
+                          audio_bitrate=int(audio_bitrate), cbr=cbr == '1')
+        except Exception as exc:
+            emit(dict(type='error', message=str(exc)[:400]))
+        finally:
+            finished.set()
+
+    def approve():
+        nonlocal started
+        if started or stop.is_set() or time.monotonic() >= deadline:
+            return
+        started = True
+        share.destroy()
+        display.configure(state='disabled')
+        cancel.configure(text='Stop sharing')
+        root.title('Sharing with Rydius Studio')
+        root.attributes('-topmost', False)
+        root.iconify()
+        threading.Thread(target=send, args=(display.current(),)).start()
+
+    cancel = ttk.Button(buttons, text='Cancel', command=stop.set)
+    cancel.pack(side='left')
+    share = ttk.Button(buttons, text='Install and broadcast' if needs_audio else 'Start broadcasting',
+                       command=approve)
+    share.pack(side='right')
+    cancel.focus_set()
+    root.protocol('WM_DELETE_WINDOW', stop.set)
+
+    def poll():
+        if not started and (stop.is_set() or time.monotonic() >= deadline):
+            emit(dict(type='cancelled'))
+            root.destroy()
+        elif finished.is_set():
+            root.destroy()
+        else:
+            root.after(100, poll)
+
+    root.after(100, poll)
+    root.mainloop()
+
+
 if __name__ == '__main__':
-    main()
+    if sys.argv[1:2] == ['--from-studio']:
+        from_studio(*sys.argv[2:])
+    else:
+        main()

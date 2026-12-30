@@ -23,6 +23,13 @@ test('simultaneous fallback requests share the same startup and skip unsupported
     assert.equal(args.at(-1), 'rtsp://127.0.0.1:6554/live-lite');
     assert.equal(args[args.indexOf('-fps_mode') + 1], 'passthrough');
     assert.equal(args[args.indexOf('-c:a') + 1], 'libopus');
+    const gpu = internetRenditionArgs('rtsp://127.0.0.1:6554/live', true);
+    assert.equal(gpu[gpu.indexOf('-c:v')+1], 'h264_nvenc');
+    for (const path of [args,gpu]) {
+        const filter = path[path.indexOf('-vf')+1];
+        assert.match(filter,/prev_selected_t\*60/);
+        assert.ok(filter.indexOf('select=') < filter.indexOf('scale'));
+    }
 });
 
 function packet(type, data, pts = 12345678900) {
@@ -89,7 +96,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 function publisher(window = {}, now = () => 5000) {
     vm.runInNewContext(fs.readFileSync(__dirname + '/studio_ingest_client.js', 'utf8'),
-        {window, performance: {now}, console});
+        {window, performance: {now}, console, setTimeout, clearTimeout});
     const pub = window.StudioIngest.createPublisher({fps: 60});
     pub.running = true;
     return pub;
@@ -497,6 +504,56 @@ test('Gecko still primes with a busy input queue and recovers depth after a shor
     assert.equal(pub.encoderSkipped,0);
 });
 
+test('relay prefers the GPU at high pixel rates even without scaling', () => {
+    assert.equal(relay.writesPerTurn(60),3);
+    assert.ok(relay.writesPerTurn(240) > 240 * 0.016);
+    assert.equal(relay.preferGpuRelay({width:1920,height:1080,fps:30}), false);
+    assert.equal(relay.preferGpuRelay({width:1920,height:1080,fps:60}), true);
+    assert.equal(relay.preferGpuRelay({width:1920,height:1080,fps:120}), true);
+    assert.equal(relay.preferGpuRelay({width:1280,height:720,fps:240}), true);
+});
+
+test('a covered Gecko preview with frozen counters cannot cap 120 fps to 10', () => {
+    let now = 1000;
+    const pub = publisher({}, () => now);
+    pub.fps = 120;
+    pub.startedAt = now;
+    pub.video = {getVideoPlaybackQuality: () => ({totalVideoFrames:0})};
+    pub._frameForEncode = timestamp => ({timestamp, close() {}});
+    pub.encoder = {state:'configured', encodeQueueSize:0, encode(frame) {
+        pub._onChunk({type:'key', timestamp:frame.timestamp, byteLength:1, copyTo() {}});
+    }};
+    for (; now < 2000; now++) pub._tick();
+    assert.equal(pub.videoChunks, 120);
+    assert.equal(pub.unchangedSlots, 0);
+});
+
+test('a false positive codec probe steps down before opening the relay', async () => {
+    const closed = [];
+    const scope = {
+        OffscreenCanvas: class { getContext() { return {fillRect() {}}; } },
+        VideoFrame: class { close() { closed.push('frame'); } },
+        VideoEncoder: class {
+            static async isConfigSupported(config) { return {config, supported:true}; }
+            constructor(callbacks) { this.callbacks = callbacks; }
+            configure(config) { this.rate = config.framerate; }
+            encode() {
+                if (this.rate > 165) this.callbacks.error(new Error('unsupported'));
+                else this.callbacks.output({type:'key', byteLength:10});
+            }
+            async flush() {}
+            close() { closed.push(this.rate); }
+        }
+    };
+    publisher(scope);
+    const selected = await scope.StudioIngest._pure.negotiateVideoRate({
+        width:2560, height:1440, fps:240, bitrate:9250000, cbr:true
+    }, () => false);
+    assert.equal(selected.fps,165);
+    assert.equal(selected.config.framerate,165);
+    assert.deepEqual(closed,[240,200,180,165,'frame']);
+});
+
 test('240 fps is preserved end to end and slow capture avoids duplicate encodes', () => {
     const scope = {};
     let now = 1000;
@@ -509,17 +566,20 @@ test('240 fps is preserved end to end and slow capture avoids duplicate encodes'
     pub.running = true;
     pub.startedAt = now;
     pub.captureReader = {};
+    pub.latestCapture = {};
     pub._frameForEncode = timestamp => ({timestamp, close() {}});
     pub.encoder = {state:'configured', encodeQueueSize:0, encode(frame) {
         pub._onChunk({type:'key', timestamp:frame.timestamp, byteLength:1, copyTo() {}});
     }};
     for (; now < 2000; now++) {
         pub.captureFrames = Math.floor((now - 1000) * 0.24);
+        pub.captureAt = now;
         pub._tick();
     }
     assert.equal(pub.videoChunks,240);
     for (; now < 3000; now++) {
         pub.captureFrames = 240 + Math.floor((now - 2000) * 0.06);
+        pub.captureAt = now;
         pub._tick();
     }
     assert.equal(pub.videoChunks,300);
@@ -701,6 +761,27 @@ test('rate control drains internal work before a downshift and forces an IDR', (
     assert.deepEqual(calls,[900000,true]);
     assert.equal(pub.lastAdaptAt,5000);
     assert.equal(pub.pendingRate,null);
+});
+
+test('a buffered Gecko downshift flushes the tail once instead of starving the encoder', async () => {
+    const pub = publisher();
+    pub.codecDepth = 16;
+    pub.expectBufferedCodec = true;
+    pub.encoderConfig = {bitrate:4000000};
+    pub.bitrate = 4000000;
+    pub.pendingTimestamps = [4750000, 4800000];
+    pub.pendingRate = {target:2000000, until:5300};
+    const actions = [];
+    pub.encoder = {state:'configured', encodeQueueSize:0,
+        async flush() { actions.push('flush'); },
+        configure(config) { actions.push(config.bitrate); },
+        encode(frame, opts) { actions.push(opts.keyFrame); }};
+    pub._frameForEncode = () => ({close() {}});
+    pub._tick();
+    await Promise.resolve();
+    pub.lastVideoSlot--;
+    pub._tick();
+    assert.deepEqual(actions,['flush',2000000,true]);
 });
 
 test('an expired drain request cannot freeze capture or apply stale bitrate', () => {

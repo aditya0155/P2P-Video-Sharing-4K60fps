@@ -3117,9 +3117,9 @@ class StudioPageChecks(_SiteUnderTest):
         versions = set(re.findall(
             r"/streaming/(?:studio\.css|studio\.js|studio_ingest_client\.js)\?v=([^\"']+)",
             self.studio_html))
-        self.assertEqual(versions, {"3.1.1"},
+        self.assertEqual(versions, {"3.2.0"},
                          "studio assets must share one cache version, got {}".format(versions))
-        self.assertIn('href="/streaming/studio?v=3.1.1"', self.html)
+        self.assertIn('href="/streaming/studio?v=3.2.0"', self.html)
 
     def test_studio_match_source_clears_the_existing_resolution_cap(self):
         run_js_check(self, "studio-match-source-clears-the-existing-resolution-cap")
@@ -5525,7 +5525,7 @@ class StreamingHardeningChecks(unittest.TestCase):
     def test_switch_cooldown_is_only_stamped_never_reset(self):
         # Closes the relocation bypass: the cooldown anchor must be assigned at
         # its declaration and by the two functions that deliberately switch
-        # (switchRendition, maybeRejoinOnReturn) and nowhere else. A reset
+        # (switchRendition, restorePreviousReader) and nowhere else. A reset
         # smuggled into startTelemetry() OR beginStatsLoop() — which
         # startTelemetry() also calls, and which the tab-resume path calls
         # directly — would reopen the 60s cooldown on the next stats tick.
