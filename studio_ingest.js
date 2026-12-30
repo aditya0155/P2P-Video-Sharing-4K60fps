@@ -488,19 +488,16 @@ function createVideoTransportStream() {
     };
 }
 
+// Both Annex B start codes end in this sequence. Search the complete
+// prefix natively while repairing a queue of large dependent pictures.
+const ANNEX_B_PREFIX = Buffer.from([0, 0, 1]);
+
 // True when an Annex B access unit contains an IDR slice. The relay uses this
 // to resume decoding only at a valid reference after a queue discontinuity.
 function containsIdr(payload) {
-    for (let i = 0; i + 3 < payload.length; i += 1) {
-        if (payload[i] !== 0 || payload[i + 1] !== 0) continue;
-        let header = -1;
-        if (payload[i + 2] === 1) {
-            header = i + 3;
-        } else if (payload[i + 2] === 0 && payload[i + 3] === 1) {
-            header = i + 4;
-        }
-        if (header < 0 || header >= payload.length) continue;
-        if ((payload[header] & 0x1f) === 5) return true;
+    for (let i = payload.indexOf(ANNEX_B_PREFIX); i >= 0 && i + 3 < payload.length;
+            i = payload.indexOf(ANNEX_B_PREFIX, i + 3)) {
+        if ((payload[i + 3] & 0x1f) === 5) return true;
     }
     return false;
 }

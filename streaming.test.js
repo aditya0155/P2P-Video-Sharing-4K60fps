@@ -77,6 +77,20 @@ test('60fps release clock sheds transient delay without burst writes', () => {
     assert.ok(Math.abs(last - 8020000) < 2);
 });
 
+test('relay IDR search respects slice boundaries and mixed Annex B start codes', () => {
+    const delta = Buffer.concat([
+        Buffer.from([0, 0, 0, 1, 0x41, 0, 0, 3, 1, 0x65]),
+        Buffer.alloc(64000, 1),
+        Buffer.from([0, 0, 1, 0x61])
+    ]);
+    for (const prefix of [[0, 0, 1], [0, 0, 0, 1]]) {
+        const batch = Buffer.concat([delta, Buffer.from([...prefix, 0x65])]);
+        assert.equal(relay.containsIdr(batch.subarray(0, delta.length)), false);
+        assert.equal(relay.containsIdr(batch.subarray(0, -1)), false);
+        assert.equal(relay.containsIdr(batch), true);
+    }
+});
+
 test('queue loss discards dependants up to a buffered IDR or requests one', () => {
     const delta = Buffer.from([0, 0, 1, 0x41]);
     const key = Buffer.from([0, 0, 0, 1, 0x67, 0, 0, 1, 0x65]);
