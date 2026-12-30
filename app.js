@@ -164,7 +164,7 @@ document.addEventListener('DOMContentLoaded', () => {
     let connectionAttemptId = 0;         // Invalidates work awaiting ICE config before a pc exists
     let elementStreamSessionId = -1;     // Which session built the stream currently on the element
     let viewerPausedByChoice = false;    // True when the viewer (not a controller) paused playback
-    let activeStreamPath = 'live';       // Path chosen for this session: live, live-av1 or live-h264
+    let activeStreamPath = 'live';       // Path chosen for this session: live, live-av1, live-h264 or live-lite
     // A decode-rescue verdict is SESSION-ONLY now. It used to be persisted in
     // localStorage, and a single transient hiccup then pinned a viewer to the
     // old 720p rendition across reloads even after the decoder and source had
@@ -393,6 +393,7 @@ document.addEventListener('DOMContentLoaded', () => {
     let abrCalmSec = 0;                 // Consecutive calm seconds (rendition upgrade)
     let abrDowngradedForLink = false;   // ABR moved this viewer down (not decode pressure)
     let lastRenditionSwitchAt = -60000; // ABR switch cooldown anchor (performance.now ms)
+    let renditionPathsAt = 0;
     let renditionPathsItems = null;     // Latest /v3/paths/list snapshot while connected (ABR ladder)
     let renditionPollInterval = null;   // Slow paths poll that keeps the ladder fresh while connected
     let lastPresentedFrames = 0;        // rVFC metadata.presentedFrames accumulator (real render count)
@@ -505,6 +506,8 @@ document.addEventListener('DOMContentLoaded', () => {
     const MAX_CAP_RECOVERIES = 2;
     let statsSkippedTicks = 0;          // Stats ticks dropped to the in-flight guard (diagnostics)
     let disconnectGraceTimer = null;      // Grace window before treating an ICE 'disconnected' blip as a real drop
+    let retryWithRelay = false;
+    let previousReader = null;
     let reconnectAttempts = 0;            // Fast-reconnect backoff exponent (1s → 2s → 4s → 5s cap)
     let muteConfirmTimeout = null;        // Debounce window to confirm a muted track is really dead
     let activeVideoTrack = null;         // Track carrying the per-session mute/ended handlers
@@ -2294,8 +2297,7 @@ document.addEventListener('DOMContentLoaded', () => {
             && (lastNetJitterMs === null || lastNetJitterMs < ABR_JITTER_CALM_MS);
         // Between the calm and stress bounds: ambiguous, not calm, not stressed.
         // Counts at 1/4 rate so it still terminates.
-        const abrAmbiguous = !abrStressed && !abrCalm
-            && (lastLossPct === null || lastLossPct < ABR_LOSS_STRESS_PCT);
+        const abrAmbiguous = !abrStressed && !abrCalm;
         if (abrStressed) {
             abrBadSec += 1;
             abrCalmSec = 0;
@@ -2426,13 +2428,8 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         }
 
-        // --- Sustained presentation deficit: 720p H.264 rescue ---
-        // The decode-pressure ratio below cannot see this failure: the jitter
-        // buffer discards frames before the decoder sees them, so
-        // decoded/emitted stays near 1.0 while the viewer gets a slideshow.
-        // This branch acts on received-vs-presented instead, and only for the
-        // H264 source that publishes the 720p rendition. A viewer already at
-        // or below 720p has nothing to gain from a teardown.
+        // AV1 software decode can fall behind even on a healthy connection.
+        // H.264 viewers use the on-demand lower resolution in adaptInternetPlayback.
         if (decodeDeficitActive
             && decodeDeficitRescueAllowed(now, connectionStartTime, lastRenditionSwitchAt)
             && !isConnecting && Array.isArray(renditionPathsItems)) {
@@ -3065,8 +3062,40 @@ document.addEventListener('DOMContentLoaded', () => {
             // a legacy codec first negotiate it.
             configureCodecPreferences(audioTransceiver, 'audio');
 
-            // Handle incoming track event robustly
+            // SDP can deliver tracks seconds before the internet path connects.
+            // Keep the working reader on screen through signaling and ICE.
+            let waitingVideo = null;
+            let videoReady = false;
             peerConnection.ontrack = (event) => {
+                if (switchSeamPending && event.track.kind === 'video' && pc.connectionState !== 'connected') {
+                    waitingVideo = event;
+                    return;
+                }
+                if (event.track.kind === 'video' && previousReader && !videoReady) {
+                    // ICE may connect well before the first keyframe. Warm the
+                    // incoming decoder without attaching a second audio output.
+                    if (previousReader.cancelPreview) return;
+                    const preview = document.createElement('video');
+                    preview.muted = true;
+                    preview.playsInline = true;
+                    const finish = () => {
+                        if (superseded() || videoReady || !previousReader) return;
+                        videoReady = true;
+                        pc.ontrack(event);
+                    };
+                    // Limit overlap on a constrained downlink. A blocked offscreen
+                    // element must never prevent playback on the real element.
+                    const deadline = setTimeout(finish, 1500);
+                    previousReader.cancelPreview = () => {
+                        clearTimeout(deadline);
+                        preview.onloadeddata = null;
+                        preview.srcObject = null;
+                    };
+                    preview.onloadeddata = finish;
+                    preview.srcObject = new MediaStream([event.track]);
+                    preview.play().catch(finish);
+                    return;
+                }
                 console.log("[WebRTC] Track received! Kind:", event.track.kind, "ID:", event.track.id, "Streams count:", event.streams.length);
                 
                 // BOTH kinds, same target — see reapplyBufferTargets(): the
@@ -3096,12 +3125,12 @@ document.addEventListener('DOMContentLoaded', () => {
                     // recovery (2-4s of black) against a healthy new session.
                     activeVideoTrack = event.track;
                     event.track.onmute = () => {
-                        if (superseded()) return;
+                        if (peerConnection !== pc) return;
                         console.warn("[FreezeGuard] Video track MUTED by remote/network. Confirming in 2s...");
                         if (muteConfirmTimeout) clearTimeout(muteConfirmTimeout);
                         muteConfirmTimeout = setTimeout(() => {
                             muteConfirmTimeout = null;
-                            if (superseded()) return;
+                            if (peerConnection !== pc) return;
                             if (event.track.muted && isConnected) {
                                 console.error("[FreezeGuard] Video track still muted after 2s. Triggering recovery...");
                                 triggerFreezeRecovery('track_muted');
@@ -3109,7 +3138,7 @@ document.addEventListener('DOMContentLoaded', () => {
                         }, 2000);
                     };
                     event.track.onunmute = () => {
-                        if (superseded()) return;
+                        if (peerConnection !== pc) return;
                         console.log("[FreezeGuard] Video track UNMUTED. Stream resumed.");
                         if (muteConfirmTimeout) {
                             clearTimeout(muteConfirmTimeout);
@@ -3117,7 +3146,7 @@ document.addEventListener('DOMContentLoaded', () => {
                         }
                     };
                     event.track.onended = () => {
-                        if (superseded()) return;
+                        if (peerConnection !== pc) return;
                         console.warn("[FreezeGuard] Video track ENDED unexpectedly.");
                         if (muteConfirmTimeout) {
                             clearTimeout(muteConfirmTimeout);
@@ -3136,28 +3165,10 @@ document.addEventListener('DOMContentLoaded', () => {
                     return;
                 }
 
-                // ABR seam: this track belongs to a REPLACEMENT session, and
-                // `player.srcObject` still holds the previous (now ended) stream
-                // that cleanupConnection(true) deliberately left on screen. The
-                // add-track path below would append to it, and a video element
-                // renders its FIRST video track — so the new picture would never
-                // be shown. Swap in a fresh single-track stream instead. That is
-                // the moment the frozen last frame becomes the live picture.
+                // Swap audio and video together in either track arrival order.
+                // Appending would leave the old video as the element's first track.
                 if (switchSeamPending && event.track.kind === 'video') {
                     const replacement = new MediaStream();
-                    // Every track this session has produced so far, NOT just this
-                    // video one. A single-track stream is the bug this replaces:
-                    // the audio track is very often delivered FIRST (ontrack for
-                    // audio precedes video on a WHEP answer), so by the time the
-                    // seam closes the audio track is already sitting in the
-                    // previous, now-stale stream. Swapping in a video-only
-                    // stream silently DROPPED the audio, and the viewer got a
-                    // picture with no sound. It is order-dependent, which is why
-                    // it presented as "sometimes video, sometimes music" rather
-                    // than as a reliable fault. Taking the tracks off the peer
-                    // connection (the same source Stage 2 uses) makes the result
-                    // identical whichever track arrives first, and a track that
-                    // has not arrived yet still appends through the branch below.
                     peerConnection.getReceivers().forEach(r => {
                         if (r.track) replacement.addTrack(r.track);
                     });
@@ -3212,7 +3223,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     return;
                 }
                 player.play().then(() => {
-                    if (superseded()) return;
+                    if (superseded() || viewerPausedByChoice) return;
                     console.log(`[WebRTC] Video playback running after adding ${event.track.kind} track.`);
                     initAudioContext();
                     connectPlayerToAudioNodes();
@@ -3236,7 +3247,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
             // Monitor connection state
             peerConnection.onconnectionstatechange = () => {
-                const state = peerConnection.connectionState;
+                if (peerConnection !== pc) return;
+                const state = pc.connectionState;
                 console.log("[WebRTC] Connection state changed to:", state);
                 hudIce.innerText = state;
 
@@ -3249,6 +3261,11 @@ document.addEventListener('DOMContentLoaded', () => {
                             disconnectGraceTimer = null;
                             console.log("[WebRTC] Transient ICE blip self-healed. Session preserved without reconnect.");
                         }
+                        if (waitingVideo) {
+                            const video = waitingVideo;
+                            waitingVideo = null;
+                            pc.ontrack(video);
+                        }
                         handleConnected();
                         break;
                     case 'disconnected':
@@ -3259,7 +3276,7 @@ document.addEventListener('DOMContentLoaded', () => {
                             console.warn("[WebRTC] ICE disconnected. Waiting 2500ms for self-recovery before teardown...");
                             disconnectGraceTimer = setTimeout(() => {
                                 disconnectGraceTimer = null;
-                                if (peerConnection && peerConnection.connectionState === 'disconnected') {
+                                if (peerConnection === pc && pc.connectionState === 'disconnected') {
                                     console.warn("[WebRTC] Connection did not self-recover. Tearing down.");
                                     handleDisconnected();
                                 }
@@ -3267,6 +3284,7 @@ document.addEventListener('DOMContentLoaded', () => {
                         }
                         break;
                     case 'failed':
+                        retryWithRelay = true;
                         if (disconnectGraceTimer) {
                             clearTimeout(disconnectGraceTimer);
                             disconnectGraceTimer = null;
@@ -3281,13 +3299,14 @@ document.addEventListener('DOMContentLoaded', () => {
             };
 
             peerConnection.oniceconnectionstatechange = () => {
-                const state = peerConnection.iceConnectionState;
+                if (peerConnection !== pc) return;
+                const state = pc.iceConnectionState;
                 console.log("[WebRTC] ICE Connection state changed to:", state);
                 hudIce.innerText = state;
             };
 
             peerConnection.onicegatheringstatechange = () => {
-                console.log("[WebRTC] ICE Gathering state changed to:", peerConnection.iceGatheringState);
+                if (!superseded()) console.log("[WebRTC] ICE Gathering state changed to:", pc.iceGatheringState);
             };
 
             peerConnection.onicecandidate = (event) => {
@@ -3306,7 +3325,7 @@ document.addEventListener('DOMContentLoaded', () => {
             // Tailscale link". Fired per candidate-gathering attempt, so it
             // is reported once per connection.
             peerConnection.onicecandidateerror = (event) => {
-                if (!event || !event.errorCode || iceErrorNoticed) return;
+                if (superseded() || !event || !event.errorCode || iceErrorNoticed) return;
                 iceErrorNoticed = true;
                 const server = typeof event.url === 'string' && event.url ? event.url : 'the STUN/TURN server';
                 console.warn(`[WebRTC] ICE candidate error ${event.errorCode} from ${server}: ${event.errorText || 'no detail'}`);
@@ -3333,23 +3352,27 @@ document.addEventListener('DOMContentLoaded', () => {
             // srflx candidate and break receivers behind strict NAT. Early-exit on 'complete'
             // keeps typical startup fast; the cap only binds on very slow networks.
             //
-            // The exit condition is "a ROUTABLE candidate exists", not "3s elapsed".
-            // That distinction decides whether a hard network can ever connect. This
-            // page never calls getUserMedia, so Chrome mDNS-obfuscates its host
-            // candidates as `xxxx.local`; MediaMTX is Pion and resolves no mDNS, so an
-            // offer carrying only those has literally nothing to connect to. A fixed
-            // 3s deadline would POST that useless offer on exactly the network the
-            // code elsewhere diagnoses as "blocks UDP STUN" — where gathering may
-            // still be running and a `turns:` relay needs longer than 3s to allocate —
-            // and every retry would repeat it identically. Waiting for a non-mDNS
-            // candidate (or for gathering to complete) costs nothing on a normal link,
-            // where a host candidate appears in single-digit milliseconds.
+            // A private IPv4 host candidate can arrive long before STUN or
+            // TURN. For a remote viewer wait for a public path, and give a
+            // configured relay its full allocation window after an ICE failure.
+            const localPage = ['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname);
+            const hasTurn = iceServers.some(server =>
+                [].concat(server.urls || []).some(url => /^turns?:/i.test(url)));
+            const waitForRelay = hasTurn && retryWithRelay && !localPage;
             const hasRoutableCandidate = () => {
                 const sdp = pc.localDescription && (pc.localDescription.value || pc.localDescription.sdp);
                 if (!sdp) return false;
-                return sdp.split('\r\n').some((line) =>
-                    line.startsWith('a=candidate:')
-                    && !/ [0-9a-f]{8}-[0-9a-f-]+\.local \d+ /i.test(line));
+                return sdp.split(/\r?\n/).some(line => {
+                    if (!line.startsWith('a=candidate:')) return false;
+                    const fields = line.split(/\s+/);
+                    const address = fields[4];
+                    const type = fields[7];
+                    if (!address || address.endsWith('.local')) return false;
+                    if (type === 'relay') return true;
+                    if (waitForRelay) return false;
+                    if (localPage || !iceServers.length || type === 'srflx' || type === 'prflx') return true;
+                    return /^[23][0-9a-f]{3}:/i.test(address);
+                });
             };
             console.log("[WebRTC] Waiting up to 6s for a routable ICE candidate...");
             // ATTEMPT-OWNED TIMER HANDLES.
@@ -3553,6 +3576,7 @@ document.addEventListener('DOMContentLoaded', () => {
             }
             connectTimeout = setTimeout(() => {
                 if (isConnecting && !isConnected) {
+                    retryWithRelay = true;
                     console.warn("[WebRTC] No ICE connection 15s after the SDP answer.");
                     handleDisconnected();
                 }
@@ -3638,6 +3662,7 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         connectionStartTime = performance.now();
         healthyPlaybackSeconds = 0;
+        retryWithRelay = false;
         reconnectAttempts = 0; // Connected cleanly: the next drop restarts the 1s → 2s → 4s → 5s probe ladder
         updateUIState('live');
         
@@ -3678,6 +3703,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function handleDisconnected() {
         console.log("[WebRTC] Handling disconnection. Cleaning up...");
+        if (previousReader && restorePreviousReader()) return;
         if (connectTimeout) {
             clearTimeout(connectTimeout);
             connectTimeout = null;
@@ -3704,9 +3730,41 @@ document.addEventListener('DOMContentLoaded', () => {
         schedulePoll();
     }
 
-    // Close the seam once the replacement owns the element. If the previous
-    // stream had video, an audio-first track leaves its last frame attached.
+    function restorePreviousReader() {
+        const saved = previousReader;
+        if (saved.pc.connectionState !== 'connected' || saved.track?.readyState === 'ended') return false;
+        previousReader = null;
+        saved.cancelPreview?.();
+        stopFreezeWatchdog();
+        stopTelemetry();
+        cleanupConnection(true);
+        peerConnection = saved.pc;
+        activeVideoTrack = saved.track;
+        whepSessionUrl = saved.url;
+        activeStreamPath = saved.path;
+        // Keep session IDs monotonic so stale stats callbacks cannot re-enter.
+        elementStreamSessionId = ++currentSessionId;
+        lastRenditionSwitchAt = performance.now();
+        isConnected = false;
+        handleConnected();
+        addSystemMessage('Quality change unavailable. Kept the previous stream.');
+        return true;
+    }
+
+    // Release exactly the old WHEP resource, even if the new session failed.
+    function releasePreviousReader() {
+        if (!previousReader) return;
+        previousReader.cancelPreview?.();
+        const { pc, url } = previousReader;
+        previousReader = null;
+        if (url && url !== whepSessionUrl) {
+            fetch(url, { method: 'DELETE', keepalive: true }).catch(() => {});
+        }
+        pc.close();
+    }
+
     function closeRenditionSeam() {
+        releasePreviousReader();
         switchSeamPending = false;
         if (switchSeamTimer) {
             clearTimeout(switchSeamTimer);
@@ -3724,6 +3782,7 @@ document.addEventListener('DOMContentLoaded', () => {
             return;
         }
         switchSeamPending = false;
+        if (previousReader && restorePreviousReader()) return;
         console.warn('[ABR] Replacement rendition produced no video track; reconnecting.');
         stopFreezeWatchdog();
         stopTelemetry();
@@ -3734,17 +3793,8 @@ document.addEventListener('DOMContentLoaded', () => {
         connectStream();
     }
 
-    // Gracefully clean up connection and send WHEP DELETE to server.
-    // keepPicture=true is the ABR path: it releases every network resource but
-    // deliberately leaves `player.srcObject` attached. The old MediaStream's
-    // track is ended by the pc.close() below, so the element freezes on the
-    // LAST DECODED FRAME instead of going black, until the new pc's ontrack
-    // swaps in the new stream. Nulling srcObject here (the old behaviour) made
-    // every rendition switch a guaranteed black screen: 2-4s of it per switch
-    // against the project's own WHEP + keyframe figure, which is 120-240
-    // dropped frames at 60fps. Simulated against the real thresholds that is
-    // 21-30s of hard black per 10-minute session (3.5-5%) on any link that
-    // alternates stressed/calm — i.e. every hotspot and every tailnet.
+    // During a quality switch, detach callbacks but leave the old reader
+    // playing until the new one takes over. A full teardown releases both.
     function cleanupConnection(keepPicture = false) {
         console.log("[WebRTC] Cleaning up PeerConnection...");
         connectionAttemptId += 1;
@@ -3794,6 +3844,7 @@ document.addEventListener('DOMContentLoaded', () => {
             gatherTimeout = null;
         }
 
+        if (!keepPicture) releasePreviousReader();
         // Send WHEP DELETE to instantly free MediaMTX resources
         if (whepSessionUrl) {
             try {
@@ -3868,6 +3919,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // Teardown WHEP session on tab close, hide, or refresh
     function teardownSession() {
+        releasePreviousReader();
         if (whepSessionUrl) {
             try {
                 fetch(whepSessionUrl, { method: 'DELETE', keepalive: true }).catch(() => {});
@@ -3895,17 +3947,21 @@ document.addEventListener('DOMContentLoaded', () => {
         const poll = async () => {
             if (busy) return;
             busy = true;
+            const controller = new AbortController();
+            const timeout = setTimeout(() => controller.abort(), 5000);
             try {
                 const response = await fetch(window.location.origin + '/stream-api/v3/paths/list', {
-                    cache: 'no-store', signal: globalThis.AbortSignal?.timeout?.(5000)
+                    cache: 'no-store', signal: controller.signal
                 });
                 if (!response.ok) return;
                 const data = await response.json();
-                if (pollSessionId !== currentSessionId) return;
-                if (isConnected) renditionPathsItems = Array.isArray(data.items) ? data.items : null;
+                if (pollSessionId !== currentSessionId || !isConnected) return;
+                renditionPathsItems = Array.isArray(data.items) ? data.items : null;
+                renditionPathsAt = performance.now();
             } catch (err) {
-                /* ladder refresh failed; the previous snapshot stays */
+                // A failed refresh must never authorize a stale switch.
             } finally {
+                clearTimeout(timeout);
                 busy = false;
             }
         };
@@ -3913,9 +3969,8 @@ document.addEventListener('DOMContentLoaded', () => {
         poll();
     }
 
-    // Adaptive rendition switch (ABR): tear the current WHEP session down and
-    // reconnect to a different rendition. A brief connecting paint is honest;
-    // everything else (chat, volume, latency mode) carries over.
+    // Keep a working reader alive during quality changes. Same-path recovery
+    // still releases the failed reader immediately.
     //
     // This is the single choke point for EVERY path change — ABR steps, the
     // connected-but-black limbo rejoin, the drift rejoin and the decode-pressure
@@ -3924,11 +3979,14 @@ document.addEventListener('DOMContentLoaded', () => {
     // hands the old frame to the new session instead of destroying it, and it
     // honours a viewer who paused rather than silently resuming them.
     async function switchRendition(pathName, message) {
-        if (isConnecting || !isConnected) return;
+        if (isConnecting || !isConnected || previousReader) return;
         console.log(`[ABR] Switching rendition ${activeStreamPath} -> ${pathName}`);
         lastRenditionSwitchAt = performance.now();
         abrBadSec = 0;
         abrCalmSec = 0;
+        const previousPath = activeStreamPath;
+        // A viewer already using TURN may depend on the relay for every path.
+        if (lastRouteText === 'relay (TURN)') retryWithRelay = true;
         activeStreamPath = pathName;
         addSystemMessage(message);
         playSfx('pop');
@@ -3939,7 +3997,17 @@ document.addEventListener('DOMContentLoaded', () => {
         // "stressed" forever), but a rebuild must not override their choice.
         const wasPaused = player.paused;
         viewerPausedByChoice = wasPaused;
-        // Teardown clears seam state, so arm it after releasing the old peer.
+        if (previousPath !== pathName && !wasPaused && player.srcObject && peerConnection?.connectionState === 'connected') {
+            releasePreviousReader();
+            previousReader = { pc: peerConnection, url: whepSessionUrl, path: previousPath, track: activeVideoTrack };
+            // The old reader can only report events while it owns the player.
+            // Its established track and connection monitors resume on rollback.
+            peerConnection.ontrack = null;
+            peerConnection = null;
+            activeVideoTrack = null;
+            whepSessionUrl = null;
+        }
+        // Teardown clears seam state, so arm it after detaching the old peer.
         cleanupConnection(true);
         switchSeamPending = true;
         // The connection watchdog owns the handshake. Once ICE connects, the
@@ -4488,7 +4556,8 @@ document.addEventListener('DOMContentLoaded', () => {
         statusBadge.className = `status-badge ${state}`;
         statusText.innerText = state.toUpperCase();
         renderStreamSummary(state);
-        playerLoader.setAttribute('aria-hidden', String(state !== 'connecting'));
+        const showLoader = state === 'connecting' && !previousReader;
+        playerLoader.setAttribute('aria-hidden', String(!showLoader));
         offlineOverlay.setAttribute('aria-hidden', String(state !== 'offline'));
 
         if (state === 'live') {
@@ -4502,7 +4571,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 unmuteOverlay.setAttribute('aria-hidden', 'true');
             }
         } else if (state === 'connecting') {
-            playerLoader.style.display = 'flex';
+            playerLoader.style.display = showLoader ? 'flex' : 'none';
             offlineOverlay.style.display = 'none';
             unmuteOverlay.style.display = 'none';
             unmuteOverlay.setAttribute('aria-hidden', 'true');
@@ -4736,6 +4805,166 @@ document.addEventListener('DOMContentLoaded', () => {
         beginStatsLoop();
     }
 
+    // Resolve the media transport first. On a network handover the old and
+    // new pairs can both report "succeeded" for several seconds.
+    function selectedMediaPair(stats, inbound) {
+        const transport = inbound?.transportId && stats.get(inbound.transportId);
+        if (transport?.selectedCandidatePairId) return stats.get(transport.selectedCandidatePairId);
+        let selected = null;
+        let nominated = null;
+        let active = null;
+        stats.forEach(report => {
+            if (report.type === 'transport' && report.selectedCandidatePairId) {
+                active = stats.get(report.selectedCandidatePairId) || active;
+            }
+            if (report.type !== 'candidate-pair' || report.state !== 'succeeded') return;
+            if (report.selected) selected = report;
+            if (report.nominated && (!nominated || report.bytesReceived > nominated.bytesReceived)) {
+                nominated = report;
+            }
+        });
+        return active || selected || nominated;
+    }
+
+    function mediaRoute(stats, pair) {
+        if (!pair) return '--';
+        const local = stats.get(pair.localCandidateId || pair.localId);
+        const remote = stats.get(pair.remoteCandidateId || pair.remoteId);
+        const types = [local?.candidateType, remote?.candidateType];
+        if (types.includes('relay')) return 'relay (TURN)';
+        if (types.includes('srflx') || types.includes('prflx')) return 'direct (punched)';
+        if (!types.every(type => type === 'host')) return '--';
+        // A host candidate can be a global IPv6 address. A redacted address
+        // or a private network (including VPN) cannot prove same-PC playback.
+        const address = (remote.address || remote.ip || '').toLowerCase();
+        if (/^(127\.|::1$|::ffff:127\.)/.test(address)) return 'direct (local)';
+        if (/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|169\.254\.|f[cd][\da-f]{2}:|fe[89ab][\da-f]:)/.test(address)) {
+            return 'direct (private)';
+        }
+        if (/^(?:[1-9]\d{0,2}\.|[23][\da-f]{3}:)/.test(address)) return 'direct (public)';
+        return 'direct';
+    }
+
+    // One observation per active stats interval. Keep network symptoms
+    // separate from a slow decoder and from a paused or occluded element.
+    function createLinkController() {
+        let samples = [];
+        let previous = null;
+        let highRate = 0;
+        let sourceSample = null;
+        let sourceRate = null;
+        let nextRequest = 0;
+        let healthySince = null;
+        let nextUpgrade = 0;
+        let strikes = 0;
+
+        function sample({now, path, pair, video, loss, jitter, mbps, active, paths, pathsAt, lastSwitch, decodeLimited}) {
+            const prior = previous;
+            previous = active && video && pair
+                ? {now, path, id: pair.id, ssrc: video.ssrc, rx: video.packetsReceived,
+                    repaired: video.retransmittedPacketsReceived, freezes: video.freezeCount}
+                : null;
+            if (!prior || !previous || prior.path !== path || prior.id !== pair.id ||
+                    prior.ssrc !== video.ssrc || now - prior.now > 3000 || previous.rx <= prior.rx) {
+                samples = [];
+                healthySince = null;
+                highRate = 0;
+                sourceSample = sourceRate = null;
+                return null;
+            }
+
+            const repaired = (previous.repaired - prior.repaired) / (previous.rx - prior.rx);
+            const rtt = pair.currentRoundTripTime * 1000;
+            const stalled = previous.freezes > prior.freezes;
+            const stressed = loss >= 4 || jitter >= 100 ||
+                (repaired > 0.04 && (rtt > 150 || stalled)) ||
+                (stalled && (loss >= 1 || jitter >= 45));
+            const calm = loss != null && loss < 1 && jitter != null && jitter < 40 &&
+                !(repaired > 0.01) && !stalled;
+            if (!calm) healthySince = null;
+            else if (healthySince === null) healthySince = now;
+
+            samples.push({now, stressed, decodeLimited});
+            samples = samples.filter(item => now - item.now <= 11000);
+            if (!Array.isArray(paths)) return null;
+            const ready = name => paths.find(item => item?.name === name && (item.ready || item.online));
+            const source = ready('live');
+            if (!source || !pathTrackNames(source).includes('H264')) return null;
+            const original = chooseStreamPath(paths, false);
+            if (path === 'live-lite') {
+                if (original && healthySince !== null && now - healthySince >= 45000 &&
+                        now >= nextUpgrade && now - lastSwitch > 60000) return original;
+                return null;
+            }
+            if (path !== original) return null;
+            // A congested receiver may never see the source's actual bitrate.
+            // Measure the publisher at the relay using consecutive path polls.
+            if (Number.isFinite(source.bytesReceived) && Number.isFinite(pathsAt) &&
+                    sourceSample?.at !== pathsAt) {
+                const dt = pathsAt - sourceSample?.at;
+                const bytes = source.bytesReceived - sourceSample?.bytes;
+                sourceRate = dt >= 2000 && dt < 12000 && bytes > 0 &&
+                    sourceSample?.id === source.source?.id ? 8 * bytes / dt / 1000 : null;
+                sourceSample = {at: pathsAt, bytes: source.bytesReceived, id: source.source?.id};
+            }
+            if (Number.isFinite(mbps)) highRate = Math.max(highRate * 0.98, mbps);
+            if (healthySince !== null && now - healthySince > 120000) strikes = 0;
+            if (now - lastSwitch <= 60000) return null;
+
+            const bad = samples.filter(item => item.stressed).length;
+            const slow = samples.filter(item => item.decodeLimited).length;
+            const decoder = decodeLimited && slow >= 3;
+            const network = stressed && bad >= 4 && (sourceRate ?? highRate) >= 2.15;
+            if (!network && !decoder) return null;
+            const lite = ready('live-lite');
+            if (!lite) {
+                if (now < nextRequest) return null;
+                nextRequest = now + 30000;
+                return 'prepare';
+            }
+            const tracks = pathTrackNames(lite);
+            const needsSound = pathTrackNames(source).some(codec => codec !== 'H264');
+            if (!(network && bad >= 7) && !(decoder && slow >= 5)) return null;
+            if (!tracks.includes('H264') || (needsSound && !tracks.includes('OPUS'))) return null;
+            // Retests cost a handshake. Back off if full quality congests
+            // the same viewer repeatedly, up to ten minutes between attempts.
+            nextUpgrade = now + (decoder ? 600000 : Math.min(600000, 90000 * 2 ** strikes));
+            strikes = Math.min(3, strikes + 1);
+            return 'live-lite';
+        }
+        return { sample };
+    }
+
+    const internetLink = createLinkController();
+
+    function adaptInternetPlayback(pair, video, active) {
+        const now = performance.now();
+        const decodeLimited = decodeDeficitActive && (video.frameWidth > 960 || video.frameHeight > 540)
+            && decodeDeficitRescueAllowed(now, connectionStartTime, lastRenditionSwitchAt);
+        const decision = internetLink.sample({
+            now, path: activeStreamPath, pair, video, decodeLimited,
+            loss: lastLossPct, jitter: lastNetJitterMs, mbps: currentBitrateMbps,
+            active: active && Boolean(player) && !player.paused && !isConnecting && isConnected,
+            pathsAt: renditionPathsAt,
+            paths: now - renditionPathsAt < 8000 ? renditionPathsItems : null,
+            lastSwitch: lastRenditionSwitchAt
+        });
+        if (!decision) return false;
+        if (decision === 'prepare') {
+            // Keep playing the original while the relay warms up. Only a
+            // fresh MediaMTX path observation can authorize the actual switch.
+            fetch('/stream-api/renditions/lite', {
+                method: 'POST', headers: { 'X-Stream-Intent': 'playback' },
+                signal: globalThis.AbortSignal?.timeout?.(4000)
+            }).catch(() => {});
+            return false;
+        }
+        switchRendition(decision, decision === 'live-lite'
+            ? 'Switching to a lighter stream to keep playback smooth.'
+            : 'Playback has stabilized. Trying full quality again.');
+        return true;
+    }
+
     // (Re)arm the 1s stats tick without touching the measurement baselines.
     // startTelemetry() zeroes them for a fresh session; this path is also used
     // when a backgrounded tab returns, where keeping the pre-hide baselines is
@@ -4858,7 +5087,6 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
                 let videoStats = null;
                 let audioStats = null;
-                let candidatePairStats = null;
 
                 stats.forEach(report => {
                     if (report.type === 'inbound-rtp' && report.kind === 'video') {
@@ -4873,10 +5101,8 @@ document.addEventListener('DOMContentLoaded', () => {
                     if (report.type === 'inbound-rtp' && report.kind === 'audio') {
                         audioStats = report;
                     }
-                    if (report.type === 'candidate-pair' && report.state === 'succeeded' && (report.nominated || report.selected || !candidatePairStats)) {
-                        candidatePairStats = report;
-                    }
                 });
+                const candidatePairStats = selectedMediaPair(stats, videoStats || audioStats);
 
                 measureAudioStats(audioStats);
 
@@ -5579,24 +5805,9 @@ document.addEventListener('DOMContentLoaded', () => {
                     if (streamRtt) streamRtt.textContent = 'Measuring connection';
                 }
 
-                // Route display: resolve the selected pair's candidate types so
-                // the HUD (and the diagnostic export) shows whether media flows
-                // DIRECT (host/srflx — hole punch worked) or through the TURN
-                // RELAY (strict NAT fallback). This is the first thing to check
-                // when a remote viewer reports stutter: a relayed path with
-                // rising RTT explains almost every "it's laggy" report.
-                if (candidatePairStats) {
-                    const local = candidatePairStats.localId ? stats.get(candidatePairStats.localId) : null;
-                    const remote = candidatePairStats.remoteId ? stats.get(candidatePairStats.remoteId) : null;
-                    const types = [local && local.candidateType, remote && remote.candidateType];
-                    lastRouteText = types.includes('relay')
-                        ? 'relay (TURN)'
-                        : (types.includes('srflx') || types.includes('prflx') ? 'direct (punched)' : 'direct (local)');
-                    if (hudRoute) hudRoute.innerText = lastRouteText;
-                } else if (hudRoute) {
-                    hudRoute.innerText = '--';
-                    lastRouteText = '--';
-                }
+                lastRouteText = mediaRoute(stats, candidatePairStats);
+                if (hudRoute) hudRoute.innerText = lastRouteText;
+                if (videoStats && adaptInternetPlayback(candidatePairStats, videoStats, measurementValid)) return;
 
                 // Anti-stutter / live-edge supervision runs once per stats tick.
                 superviseAdaptiveBuffer();

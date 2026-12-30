@@ -168,6 +168,69 @@ test('ignore unrelated WHEP teardown destinations while playing valid SDP', asyn
     }
 });
 
+test('route display follows the selected transport, including relay and public IPv6', () => {
+    const ctx = load('function selectedMediaPair(', 'const internetLink =', {});
+    const pair = {type:'candidate-pair', state:'succeeded', localCandidateId:'l', remoteCandidateId:'r'};
+    const remote = {candidateType:'host'};
+    const stats = new Map([
+        ['old', {type:'candidate-pair', state:'succeeded', nominated:true}],
+        ['t', {type:'transport', selectedCandidatePairId:'current'}],
+        ['current', pair], ['l', {candidateType:'host'}], ['r', remote]
+    ]);
+    assert.equal(ctx.selectedMediaPair(stats, {transportId:'t'}), pair);
+    assert.equal(ctx.mediaRoute(stats, pair), 'direct');
+    for (const [address, route] of [['127.0.0.1','local'], ['192.168.0.1','private'],
+                                    ['2001:db8::1','public'], ['203.0.113.2','public']]) {
+        remote.address = address;
+        assert.equal(ctx.mediaRoute(stats, pair), 'direct (' + route + ')');
+    }
+    remote.candidateType = 'srflx';
+    assert.equal(ctx.mediaRoute(stats, pair), 'direct (punched)');
+    stats.get('l').candidateType = 'relay';
+    assert.equal(ctx.mediaRoute(stats, pair), 'relay (TURN)');
+});
+
+test('a bandwidth-starved viewer uses host bitrate, waits for sound and returns to the OBS audio bridge', () => {
+    const paths = [{name:'live', ready:true, tracks:['H264','MPEG-4 Audio']},
+        {name:'live-h264', ready:true, tracks:['H264','Opus']}];
+    const helpers = load('function pathTrackNames(', 'async function pollStreamStatus()', {});
+    const link = load('function selectedMediaPair(', 'const internetLink =', helpers).createLinkController();
+    function tick(i, options = {}) {
+        const pathsAt = Math.floor(i/5)*5000;
+        paths[0].bytesReceived = pathsAt * 500; // 4 Mbps even if only 1 Mbps reaches the viewer.
+        return link.sample({now:i*1000, path:'live-h264', pathsAt, paths, active:true, pair:{id:'p'},
+            video:{ssrc:1, packetsReceived:i*100}, loss:9, jitter:20, mbps:1, lastSwitch:-60000, ...options});
+    }
+    for (let i = 0; i < 5; i++) assert.equal(tick(i), null);
+    assert.equal(tick(5), 'prepare');
+    paths.push({name:'live-lite', ready:true, tracks:['H264']});
+    for (let i = 6; i <= 9; i++) assert.equal(tick(i), null);
+    paths[2].tracks.push('Opus');
+    assert.equal(tick(10), 'live-lite');
+    const calm = {path:'live-lite', loss:0, lastSwitch:10000};
+    for (let i = 11; i < 100; i++) assert.equal(tick(i, calm), null);
+    assert.equal(tick(100, calm), 'live-h264');
+});
+
+test('failed handoff restores the original reader without pausing or releasing it', () => {
+    const pc = {connectionState:'connected'};
+    let cleanups = 0;
+    const ctx = load('function restorePreviousReader()', 'function releasePreviousReader()', {
+        previousReader:{pc, path:'live', url:'/old', track:{readyState:'live'}},
+        currentSessionId:7, performance:{now:() => 12345},
+        stopFreezeWatchdog() {}, stopTelemetry() {}, addSystemMessage() {},
+        cleanupConnection(keepPicture) { assert.equal(keepPicture, true); cleanups++; },
+        handleConnected() {}
+    });
+    assert.equal(ctx.restorePreviousReader(), true);
+    assert.equal(cleanups, 1);
+    assert.equal(ctx.peerConnection, pc);
+    assert.equal(ctx.activeStreamPath, 'live');
+    assert.equal(ctx.whepSessionUrl, '/old');
+    assert.equal(ctx.previousReader, null);
+    assert.equal(ctx.elementStreamSessionId, 8);
+});
+
 test('AAC rescue selects the rendition actually published by the bridge', () => {
     const bridge = require('./codec_bridge');
     const ctx = load('function pathTrackNames(', 'async function pollStreamStatus()', {});

@@ -2,6 +2,28 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const relay = require('./studio_ingest');
+const {createInternetRendition, internetRenditionArgs} = require('./internet_rendition');
+
+test('simultaneous fallback requests share the same startup and skip unsupported broadcasts', async () => {
+    let polls = 0;
+    let tracks = ['AV1', 'Opus'];
+    const worker = createInternetRendition(async () => {
+        polls++;
+        return [{name:'live', ready:true, tracks}, {name:'live-lite', ready:true}];
+    });
+    assert.equal(await worker.request(), false);
+    tracks = ['H264', 'Opus'];
+    const first = worker.request();
+    assert.equal(worker.request(), first);
+    assert.equal(await first, true);
+    assert.equal(polls, 2);
+    worker.close();
+    assert.equal(await worker.request(), false);
+    const args = internetRenditionArgs('rtsp://127.0.0.1:6554/live');
+    assert.equal(args.at(-1), 'rtsp://127.0.0.1:6554/live-lite');
+    assert.equal(args[args.indexOf('-fps_mode') + 1], 'passthrough');
+    assert.equal(args[args.indexOf('-c:a') + 1], 'libopus');
+});
 
 function packet(type, data, pts = 12345678900) {
     const header = Buffer.alloc(relay.HEADER_BYTES);
@@ -115,7 +137,7 @@ test('codec-internal work stays bounded even when encodeQueueSize is zero', () =
 
 test('resumed telemetry ignores obsolete requests and recovers when video reports never appear', async () => {
     const source = fs.readFileSync(__dirname + '/app.js', 'utf8');
-    const body = source.slice(source.indexOf('    function beginStatsLoop()'),
+    const body = source.slice(source.indexOf('    function selectedMediaPair('),
         source.indexOf('    function stopTelemetry()'));
     let now = 0, requests = 0, switches = 0, releases = 0, resolveOld;
     const sandbox = {
@@ -125,7 +147,9 @@ test('resumed telemetry ignores obsolete requests and recovers when video report
             requests++;
             return requests === 1 ? new Promise(r => {resolveOld = r;}) : Promise.resolve(new Map());
         }},
-        isConnected:true, player:null, viewerPausedByChoice:false,
+        isConnected:true, player:null, viewerPausedByChoice:false, isConnecting:false,
+        lastLossPct:null, lastNetJitterMs:null, currentBitrateMbps:null,
+        renditionPathsItems:null, lastRenditionSwitchAt:-60000,
         viewerIsActive:() => true, viewerMeasurementValid:() => true, measureAudioStats() {},
         activeStreamPath:'live', noMediaRejoinCount:0, connectionStartTime:0, hudRoute:null, hudLatency:{}, streamRtt:null,
         superviseAdaptiveBuffer() { releases++; }, switchRendition() { switches++; }
@@ -505,7 +529,7 @@ test('quota-limited x264 relays bound decoder and encoder pools independently', 
 
 test('failed stats require independent presentation failure, and fresh frames protect the peer', async () => {
     const source = fs.readFileSync(__dirname + '/app.js','utf8');
-    const body = source.slice(source.indexOf('    function beginStatsLoop()'),
+    const body = source.slice(source.indexOf('    function selectedMediaPair('),
         source.indexOf('    function stopTelemetry()'));
     let now = 0, switches = 0;
     const env = {
@@ -848,6 +872,48 @@ test('correcting a malformed PCM suffix preserves exactly-once delivery of the v
     assert.equal(session.audioFrames, 3);
     assert.deepEqual(session.pendingAudio.map(data => data[0]), [1,2,3]);
     assert.deepEqual(session.batchCursor, {next:1, committed:0, previous:3});
+});
+
+test('remote 44 Mbps input bursts retain timestamps through a 6 Mbps relay', () => {
+    let now = 0;
+    const timers = [], pts = [];
+    const context = {module:{}, require, Buffer, console, __dirname,
+        process:{env:{}, hrtime:{bigint:() => BigInt(now)*1000n}},
+        setTimeout(fn, ms) { timers.push({fn, at:now + ms*1000}); return {}; }};
+    vm.runInNewContext(fs.readFileSync(__dirname + '/studio_ingest.js','utf8'), context);
+    const manager = context.module.exports.createStudioIngest({log() {}});
+    const config = {remote:true, fps:24, bitrate:6000000};
+    const session = Object.assign(queuedStudioSession(manager), {
+        config, videoSocket:{write(stamp) { pts.push(stamp); return true; }},
+        videoQueue:[], videoQueueBytes:0, videoFrames:0, videoBytes:0, receivedVideo:0,
+        droppedVideo:0, lateDropUs:1500000, maxQueueSpanUs:3000000, maxJitterUs:2500000,
+        lastReleaseUs:0, playoutMarginUs:720000, queueFrameLimit:73,
+        queueByteLimit:relay.queueByteBudget(config,720000), muxVideo:(_, stamp) => stamp
+    });
+    function advance(target) {
+        while (timers.length && timers[0].at <= target) {
+            const timer = timers.shift();
+            now = timer.at;
+            timer.fn();
+        }
+        now = target;
+    }
+    const frames = Array.from({length:48}, (_, i) => Math.round(i * 1e6 / 24));
+    let peak = 0;
+    for (let i = 0; i < 8; i++) {
+        advance(i * 250000);
+        const batch = frames.slice(i*6, i*6+6).map((stamp, j) => {
+            const frame = Buffer.alloc(Math.ceil(44000000/8/24));
+            frame.set([0,0,1,j === 0 ? 0x65 : 0x41]);
+            return packet(1, frame, 1 + stamp);
+        });
+        assert.equal(submitStudioBatch(manager, i, Buffer.concat(batch)).status, 200);
+        peak = Math.max(peak, session.videoQueueBytes);
+    }
+    advance(4000000);
+    assert.ok(peak > 4*1024*1024 && peak <= session.queueByteLimit);
+    assert.equal(session.droppedVideo, 0);
+    assert.deepEqual(pts, frames);
 });
 
 test('blocked PCM does not retain entire mixed uploads after video drains', () => {

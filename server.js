@@ -9,6 +9,7 @@ const gzip = require('util').promisify(zlib.gzip);
 const { URL } = require('url');
 const { execFileSync } = require('child_process');
 const { createStudioIngest } = require('./studio_ingest');
+const { createInternetRendition } = require('./internet_rendition');
 
 const PORT = Number.parseInt(process.env.PORT || '3000', 10);
 const MEDIAMTX_HOST = '127.0.0.1';
@@ -359,7 +360,8 @@ function proxyToMediaMTX(req, res, requestUrl) {
             try {
                 const upstreamOrigin = `http://${MEDIAMTX_HOST}:${targetPort}`;
                 const createdReader = req.method === 'POST' && proxyRes.statusCode === 201
-                    && /^\/live(?:-av1|-h264)?\/whep$/.test(targetPath);
+                    && /^\/live(?:-av1|-h264|-lite)?\/whep$/.test(targetPath);
+                if (createdReader && targetPath === '/live-lite/whep') internetRendition.joining();
                 const location = new URL(responseHeaders.location, upstreamOrigin + targetPath);
                 if (location.origin === upstreamOrigin) {
                     if (createdReader && !location.username && !location.password
@@ -1379,6 +1381,23 @@ function studioRequestAllowed(req) {
         || req.headers['forwarded']);
 }
 
+async function readMediaPaths() {
+    try {
+        const response = await fetch(
+            `http://127.0.0.1:${MEDIAMTX_API_PORT}/v3/paths/list`,
+            { signal: AbortSignal.timeout(2000) }
+        );
+        if (!response.ok) {
+            await response.body?.cancel();
+            return null;
+        }
+        const data = await response.json();
+        return Array.isArray(data?.items) ? data.items : null;
+    } catch (_) {
+        return null;
+    }
+}
+
 // Is something already publishing to the studio's `live` path?
 //
 // MediaMTX sets overridePublisher on `live`, so the newest publisher wins.
@@ -1400,23 +1419,13 @@ function isForeignPublisher(live, activeStudio) {
 }
 
 async function livePathHasForeignPublisher() {
-    try {
-        const response = await fetch(
-            `http://127.0.0.1:${MEDIAMTX_API_PORT}/v3/paths/list`,
-            { signal: AbortSignal.timeout(2000) }
-        );
-        if (!response.ok) {
-            await response.body?.cancel();
-            return null;
-        }
-        const data = await response.json();
-        const items = Array.isArray(data && data.items) ? data.items : [];
-        const live = items.find((item) => item && item.name === 'live');
-        return isForeignPublisher(live, studioIngest.hasActiveSession());
-    } catch (_) {
-        return null;
-    }
+    const items = await readMediaPaths();
+    if (!items) return null;
+    const live = items.find(item => item && item.name === 'live');
+    return isForeignPublisher(live, studioIngest.hasActiveSession());
 }
+
+const internetRendition = createInternetRendition(readMediaPaths);
 
 function writeStudioNotFound(res) {
     res.writeHead(404, setCorsHeaders({
@@ -1548,6 +1557,25 @@ const server = http.createServer((req, res) => {
                 'Content-Length': Buffer.byteLength(body)
             }));
             res.end(body);
+            return;
+        }
+        if (requestUrl.pathname === '/stream-api/renditions/lite') {
+            req.resume();
+            res.setHeader('Cache-Control', 'no-store');
+            if (req.method !== 'POST') {
+                res.setHeader('Allow', 'POST');
+                res.writeHead(405).end();
+                return;
+            }
+            if (!studioRequestAllowed(req) || req.headers['x-stream-intent'] !== 'playback') {
+                res.writeHead(403).end();
+                return;
+            }
+            Promise.resolve(internetRendition.request()).then(accepted => {
+                if (!res.destroyed) res.writeHead(accepted ? 202 : 503).end();
+            }).catch(() => {
+                if (!res.destroyed) res.writeHead(503).end();
+            });
             return;
         }
         if (requestUrl.pathname === '/stream-api/studio/capabilities') {
@@ -1969,6 +1997,7 @@ server.listen(PORT, '127.0.0.1', () => {
 // broadcast silently displaces nothing while the old feed stays frozen on air.
 for (const signal of ['SIGINT', 'SIGTERM']) {
     process.on(signal, () => {
+        internetRendition.close();
         try { studioIngest.closeAll(); } catch (_) { /* best effort */ }
         process.exit(0);
     });

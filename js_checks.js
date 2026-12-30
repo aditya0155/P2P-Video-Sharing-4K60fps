@@ -549,6 +549,7 @@ function makePollSandbox(options = {}) {
     const calls = { fetch: [], ui: [], connect: 0, schedule: 0, json: 0, messages: [] };
     const replies = (options.replies || []).slice();
     const sandbox = {
+        AbortController, setTimeout, clearTimeout,
         isConnected: Boolean(options.isConnected),
         isConnecting: Boolean(options.isConnecting),
         connectionAttemptId: 0,
@@ -697,6 +698,7 @@ Object.assign(cases, {
         const scenario = (isConnected, connectionStartTime) => {
             const calls = { cleared: [], ui: [], messages: [], order: [] };
             const sandbox = {
+                previousReader: null,
                 connectTimeout: 42,
                 disconnectGraceTimer: null,
                 connectionStartTime,
@@ -3617,6 +3619,7 @@ Object.assign(cases, {
             },
             MediaStream: function () { return { getTracks: () => [], addTrack() {} }; },
             // Session state a connected, non-paused viewer is in.
+            previousReader: null, lastRouteText: 'direct',
             switchSeamPending: false,
             switchSeamTimer: null,
             connectionAttemptId: 0,
@@ -6104,7 +6107,7 @@ Object.assign(cases, {
             console: quietConsole(),
             setTimeout(callback, ms) { timer = { callback, ms }; return timer; },
             stopFreezeWatchdog() {}, stopTelemetry() {},
-            cleanupConnection() { cleanup++; }, connectStream() { reconnect++; }
+            previousReader: null, cleanupConnection() { cleanup++; }, connectStream() { reconnect++; }
         });
         sandbox.expireRenditionSeam = fn;
         fn();

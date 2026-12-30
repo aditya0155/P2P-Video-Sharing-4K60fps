@@ -1689,6 +1689,7 @@ function createStudioIngest(options = {}) {
 }
 
 module.exports = {
+    defaultFfmpegPath,
     stalledPipe,
     createStudioIngest,
     createFrameReader,

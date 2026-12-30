@@ -185,9 +185,8 @@ paths:
   live:
     # Instant publisher reconnect when OBS starts/stops
     overridePublisher: yes
-    # GPU companion rendition: codec_bridge.js watches this path and publishes
-    # the *other* codec (AV1 source -> live-h264 fallback, H264 source ->
-    # live-av1 low-bitrate rendition) with NVENC on the RTX 4070.
+    # The bridge handles codec compatibility and AAC audio conversion.
+    # server.js manages the on-demand lower bitrate independently.
     # runOnUnavailable kills any leftover ffmpeg (see PID guard in the script).
     runOnAvailable: node "codec_bridge.js"
     runOnAvailableRestart: true
@@ -201,3 +200,6 @@ paths:
     overridePublisher: yes
   live-h264:
     overridePublisher: yes
+  # Shared by viewers with sustained network loss, started by the host on demand.
+  live-lite:
+    overridePublisher: no

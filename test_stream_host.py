@@ -114,7 +114,7 @@ class HostChecks(unittest.TestCase):
 
     def test_gzip_refresh_after_same_size_replacement(self):
         with tempfile.TemporaryDirectory() as tmp:
-            for name in ('index.html', 'studio_ingest.js', 'server.js'):
+            for name in ('index.html', 'studio_ingest.js', 'internet_rendition.js', 'server.js'):
                 shutil.copyfile(ROOT / name, Path(tmp) / name)
             asset = Path(tmp) / 'app.js'
             with host(tmp) as port:
