@@ -208,8 +208,72 @@ class Relay:
             self.conn.close()
 
 
+class StudioProgress:
+    """One bounded counter window shared with the existing Windows dialog poll."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.epoch = self.last = self.pending = self.last_ack = None
+        self.parsed = self.previous_parsed = 0
+        self.acked = self.previous_acked = self.sent = 0
+        self.max_gap = self.max_wait = self.max_ack = None
+        self.dropped = None
+        self.pending_frames = 0
+        self.queue = self.relay = None
+
+    def sending(self, epoch, queue, relay, oldest, video_count, gap):
+        with self.lock:
+            if self.epoch is None:
+                self.epoch = self.last = epoch
+                self.queue, self.relay = queue, relay
+            self.pending = time.monotonic_ns()
+            self.pending_frames = video_count
+            if oldest is not None:
+                self.max_wait = max(self.max_wait or 0, self.pending - oldest)
+            if gap is not None:
+                self.max_gap = max(self.max_gap or 0, gap)
+
+    def acknowledged(self, size):
+        with self.lock:
+            self.last_ack = time.monotonic_ns()
+            self.max_ack = max(self.max_ack or 0, self.last_ack - self.pending)
+            self.acked += self.pending_frames
+            self.sent += size
+            self.dropped = self.relay.dropped
+            self.pending = None
+            self.pending_frames = 0
+
+    def close(self):
+        with self.lock:
+            self.last = self.queue = self.relay = None
+
+    def sample(self):
+        with self.lock:
+            now = time.monotonic_ns()
+            if self.last is None or now - self.last < 1_000_000_000:
+                return None
+            seconds = (now - self.last) / 1e9
+            parsed = self.parsed  # single writer in the FFmpeg reader
+            acknowledged = self.acked - self.previous_acked
+            event = dict(type='stats', uptimeMs=round((now - self.epoch) / 1e6),
+                         intervalMs=round(seconds * 1000), queued=self.queue.qsize(),
+                         parsedFps=round((parsed - self.previous_parsed) / seconds, 1),
+                         fps=round(acknowledged / seconds, 1), acknowledgedFrames=acknowledged,
+                         bitrate=round(self.sent * 8 / seconds), pendingFrames=self.pending_frames,
+                         pendingAckMs=None if self.pending is None else round((now - self.pending) / 1e6),
+                         lastAckAgeMs=None if self.last_ack is None else round((now - self.last_ack) / 1e6),
+                         maxPtsGapMs=None if self.max_gap is None else round(self.max_gap / 1000, 1),
+                         maxQueueWaitMs=None if self.max_wait is None else round(self.max_wait / 1e6, 1),
+                         maxAckMs=None if self.max_ack is None else round(self.max_ack / 1e6, 1),
+                         dropped=self.dropped or 0, relayDroppedTotal=self.dropped,
+                         retriesTotal=self.relay.retries)
+            self.previous_parsed, self.previous_acked = parsed, self.acked
+            self.last, self.sent = now, 0
+            self.max_gap = self.max_wait = self.max_ack = None
+            return event
+
+
 def broadcast(origin, height, mbps, monitor, sound, stop, report, fps=60, *, command=None,
-              telemetry=None, audio_bitrate=192000, cbr=False):
+              telemetry=None, progress=None, audio_bitrate=192000, cbr=False):
     width = 854 if height == 480 else height * 16 // 9
     bitrate = round(mbps * 1000000)
     if fps not in RATES:
@@ -221,21 +285,20 @@ def broadcast(origin, height, mbps, monitor, sound, stop, report, fps=60, *, com
     speakers = Speakers() if sound else None
     frames = Queue(maxsize=2 * fps)
     failure = []
-    # FFmpeg stdout starts after encoding. Count complete access units here,
-    # independently of when the upload loop receives its acknowledgements.
-    parsed = previous_parsed = 0
+    # Direct callers without a dialog can still sample on completed posts.
+    sample_on_ack = telemetry and progress is None
+    if sample_on_ack:
+        progress = StudioProgress()
     previous_pts = None
-    max_gap_us = max_wait_ms = max_ack_ms = None
     process = reader = None
 
     def capture():
-        nonlocal parsed
         try:
             for frame in access_units(process.stdout):
                 if stop.is_set():
                     return
-                if telemetry:
-                    parsed += 1
+                if progress:
+                    progress.parsed += 1
                 frames.put_nowait((time.monotonic_ns(), frame))
             if not stop.is_set():
                 detail = process.stderr.read(2048).decode(errors='replace')
@@ -281,12 +344,13 @@ def broadcast(origin, height, mbps, monitor, sound, stop, report, fps=60, *, com
             if epoch is None:
                 continue
             oldest = first[0] if first else None
+            batch_gap = None
             while first:
                 captured, data = first
                 stamp = clock.stamp((captured - epoch) // 1000)
-                if telemetry:
+                if progress:
                     if previous_pts is not None:
-                        max_gap_us = max(max_gap_us or 0, stamp - previous_pts)
+                        batch_gap = max(batch_gap or 0, stamp - previous_pts)
                     previous_pts = stamp
                 batch.extend(struct.pack('>BIQ', 1, len(data), stamp))
                 batch.extend(data)
@@ -299,6 +363,7 @@ def broadcast(origin, height, mbps, monitor, sound, stop, report, fps=60, *, com
                     first = frames.get_nowait()
                 except Empty:
                     break
+            video_count = total
             # Use the wall clock for PCM, including intervals with a frozen
             # or slow GPU. Never round fractional samples per video frame.
             if speakers:
@@ -313,16 +378,13 @@ def broadcast(origin, height, mbps, monitor, sound, stop, report, fps=60, *, com
                     audio_count += 1
             if not batch:
                 continue
-            if telemetry:
-                post_start = time.monotonic_ns()
-                if oldest is not None:
-                    max_wait_ms = max(max_wait_ms or 0, (post_start - oldest) / 1e6)
+            if progress:
+                progress.sending(epoch, frames, relay, oldest, video_count, batch_gap)
             relay.send(batch, total, stop)
-            if telemetry:
-                # Includes retry waits. No extra timer or per-frame event.
-                max_ack_ms = max(max_ack_ms or 0, (time.monotonic_ns() - post_start) / 1e6)
             if stop.is_set():
                 break
+            if progress:
+                progress.acknowledged(len(batch))
             if telemetry and relay.batch == 1:
                 telemetry(dict(type='live', width=width, height=height, encoder=relay.session['videoEncoder']))
             sent += len(batch)
@@ -330,22 +392,13 @@ def broadcast(origin, height, mbps, monitor, sound, stop, report, fps=60, *, com
             if telemetry and speakers and now - last_level >= 0.15:
                 telemetry(dict(type='level', percent=round(peak * 100 / 32768)))
                 peak, last_level = 0, now
+            if sample_on_ack:
+                event = progress.sample()
+                if event:
+                    telemetry(event)
             if now - last >= (1 if telemetry else 3):
                 actual = (count - prev_count) / (now - last)
                 rate = sent * 8 / (now - last) / 1e6
-                if telemetry:
-                    current = parsed
-                    telemetry(dict(type='stats', fps=round(actual, 1), bitrate=round(rate * 1e6),
-                                   dropped=relay.dropped or 0, queued=frames.qsize(),
-                                   relayDroppedTotal=relay.dropped, retriesTotal=relay.retries,
-                                   uptimeMs=round((time.monotonic_ns() - epoch) / 1e6),
-                                   intervalMs=round((now - last) * 1000),
-                                   parsedFps=round((current - previous_parsed) / (now - last), 1),
-                                   maxPtsGapMs=None if max_gap_us is None else round(max_gap_us / 1000, 1),
-                                   maxQueueWaitMs=None if max_wait_ms is None else round(max_wait_ms, 1),
-                                   maxAckMs=round(max_ack_ms, 1)))
-                    previous_parsed = current
-                    max_gap_us = max_wait_ms = max_ack_ms = None
                 drops = (f'{relay.dropped} relay drops' if relay.dropped is not None
                          else 'relay drops unavailable')
                 report(f'{width}×{height}   {actual:.1f}/{fps} fps sent   {rate:.1f} Mbps   '
@@ -356,6 +409,8 @@ def broadcast(origin, height, mbps, monitor, sound, stop, report, fps=60, *, com
             raise failure[0]
     finally:
         stop.set()
+        if progress:
+            progress.close()
         if process:
             if process.poll() is None:
                 process.kill()
@@ -516,8 +571,13 @@ def from_studio(origin, height, fps, kbps, audio_bitrate, cbr):
     started = False
     deadline = time.monotonic() + 45
 
+    progress = StudioProgress()
+    output_lock = threading.Lock()
+
     def emit(event):
-        print(json.dumps(event), flush=True)
+        # Keep poll samples and worker events on distinct NDJSON lines.
+        with output_lock:
+            print(json.dumps(event), flush=True)
 
     def send(monitor):
         try:
@@ -530,7 +590,7 @@ def from_studio(origin, height, fps, kbps, audio_bitrate, cbr):
             if not stop.is_set():
                 emit(dict(type='approved'))
                 broadcast(origin, int(height), int(kbps) / 1000, monitor, True, stop,
-                          lambda line: None, int(fps), telemetry=emit,
+                          lambda line: None, int(fps), telemetry=emit, progress=progress,
                           audio_bitrate=int(audio_bitrate), cbr=cbr == '1')
         except Exception as exc:
             emit(dict(type='error', message=str(exc)[:400]))
@@ -565,6 +625,13 @@ def from_studio(origin, height, fps, kbps, audio_bitrate, cbr):
         elif finished.is_set():
             root.destroy()
         else:
+            if started and not stop.is_set():
+                event = progress.sample()
+                if event and not stop.is_set():
+                    try:
+                        emit(event)
+                    except OSError:
+                        stop.set()
             root.after(100, poll)
 
     root.after(100, poll)

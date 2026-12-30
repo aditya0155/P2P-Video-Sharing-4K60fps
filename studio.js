@@ -1494,18 +1494,25 @@ document.addEventListener('DOMContentLoaded', () => {
         appendSample({
             uptimeMs: event.uptimeMs, intervalMs: event.intervalMs, targetFps: settings.fps,
             sourceFps: null, submittedFps: null, parsedFps: event.parsedFps,
-            acknowledgedFps: event.fps, maxPtsGapMs: event.maxPtsGapMs,
+            acknowledgedFps: event.fps, acknowledgedFrames: event.acknowledgedFrames,
+            pendingFrames: event.pendingFrames, pendingAckMs: event.pendingAckMs,
+            lastAckAgeMs: event.lastAckAgeMs, maxPtsGapMs: event.maxPtsGapMs,
             queuedFrames: event.queued, maxQueueWaitMs: event.maxQueueWaitMs,
             maxAckMs: event.maxAckMs, acknowledgedBps: event.bitrate,
             requestedBps: settings.kbps * 1000, retriesTotal: event.retriesTotal,
             relayDroppedTotal: drops
         });
+        const pending = event.pendingAckMs === null ? 'none'
+            : show(event.pendingAckMs, ' ms');
+        const age = event.lastAckAgeMs === null ? 'none yet' : show(event.lastAckAgeMs, ' ms ago');
+        const completed = event.maxAckMs === null ? 'none completed' : show(event.maxAckMs, ' ms');
         diagnostics.hidden = false;
         snapshot.textContent = [
             `Windows FPS · target ${settings.fps} · H.264 read from FFmpeg ${show(event.parsedFps)} · acknowledged ${show(event.fps)}`,
             `Waiting to upload ${show(event.queued)} frames · retries ${show(event.retriesTotal)} · relay drops ${show(drops)}`,
-            `Peaks over last sample (${show(event.intervalMs, ' ms')}) · video timestamp gap ${show(event.maxPtsGapMs, ' ms')} · wait before upload ${show(event.maxQueueWaitMs, ' ms')} · upload through acknowledgement ${show(event.maxAckMs, ' ms')}`,
-            'Capture FPS, encoder submission, encode delay and local drops are unavailable. Samples update after acknowledged uploads.'
+            `Pending upload age ${pending} · video frames in batch ${show(event.pendingFrames)} · last acknowledgement ${age}`,
+            `Peaks over last sample (${show(event.intervalMs, ' ms')}) · video timestamp gap ${show(event.maxPtsGapMs, ' ms')} · wait before upload ${show(event.maxQueueWaitMs, ' ms')} · upload through acknowledgement ${completed}`,
+            'Capture FPS, encoder submission, encode delay and local drops are unavailable.'
         ].join('\n');
     }
 
@@ -1523,10 +1530,13 @@ document.addEventListener('DOMContentLoaded', () => {
             return;
         }
         const active = desktopJob || publisher;
+        const count = samples.length;
         const report = [samples[0].header, ...samples.map(sample => sample.row)].join('\n');
         try {
             await navigator.clipboard.writeText(report);
-            if ((desktopJob || publisher) === active) copyResult.textContent = 'Copied ' + (report.split('\n').length - 1) + ' samples.';
+            if ((desktopJob || publisher) === active) {
+                copyResult.textContent = count === 1 ? 'Copied 1 sample.' : `Copied ${count} samples.`;
+            }
         } catch {
             if ((desktopJob || publisher) !== active) return;
             copyResult.textContent = 'Clipboard unavailable. Copy the selected text manually.';
@@ -1896,6 +1906,8 @@ document.addEventListener('DOMContentLoaded', () => {
                     if (event.type === 'error') throw new Error(event.message);
                     if (event.type === 'preparing') refreshTransport('Preparing Windows speaker capture…');
                     if (event.type === 'approved') {
+                        // Preserve samples collected while the first upload is pending.
+                        resetMeters();
                         teardownAudioGraph();
                         teardownCapture();
                         updateSourceUi();
@@ -1916,7 +1928,6 @@ document.addEventListener('DOMContentLoaded', () => {
                         previewPaused.textContent = 'Sharing the entire display and PC sound. Preview off to save GPU time.';
                         audioHint.textContent = 'Windows speaker audio is being sent. The microphone is off.';
                         meters.hidden = false;
-                        resetMeters();
                         meterResolution.textContent = event.width + '×' + event.height;
                         meterResolution.title = 'Windows output resolution';
                         meterCodec.textContent = 'H.264 (NVENC)';
