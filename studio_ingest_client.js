@@ -617,12 +617,10 @@
             this.running = false;
             this.stopping = false;
             this.startedAt = 0;
-            // Fractional frame credit. The heartbeat ticks faster than the
-            // requested frame rate; encoding on every tick would push more
-            // frames than the stream declares. This accumulator spends one
-            // credit per encoded frame so the wire rate matches the rate.
+            // The heartbeat, capture and output callbacks share one slot clock.
+            // Only the current slot may wait for a picture or encoder capacity.
             this.lastVideoSlot = -1;
-            this.waitingForCapture = false;
+            this.deferredSlot = null;
             this.lastKeyAt = 0;
             this.forceKeyframe = false;
             this.lastForcedKeyAt = -Infinity;
@@ -791,6 +789,11 @@
                 for (const message of this.audioPreroll) this._sendPcm(message);
                 this.audioPreroll.length = 0;
                 this.emit('first-frame', {});
+            }
+            // Output can free capacity before this high-rate slot expires.
+            // Reuse the latest track picture, never queue another surface.
+            if (this.deferredSlot === 'encoder' && !this.stopping && !this.drainPending) {
+                this._tick(true);
             }
         }
 
@@ -1077,22 +1080,23 @@
             return true;
         }
 
-        _tick() {
+        _tick(fromOutput = false) {
             if (!this.running) return;
             const now = performance.now();
             const latestSlot = Math.floor(Math.max(0, now - this.startedAt) * this.fps / 1000);
             let elapsedSlots = latestSlot - this.lastVideoSlot;
-            // A heartbeat can beat the track reader by a few milliseconds.
-            // Retry only a slot deferred for unchanged capture. All other
-            // decisions (including backpressure) remain final for that slot.
-            if (this.waitingForCapture) {
-                if (elapsedSlots === 0) {
-                    if (this.captureFrames === this.lastHighRateFrame) return;
-                    elapsedSlots = 1;
-                } else {
-                    this.unchangedSlots++;
-                }
-                this.waitingForCapture = false;
+            if (this.deferredSlot && elapsedSlots > 0) {
+                if (this.deferredSlot === 'encoder') this.encoderSkipped++;
+                else this.unchangedSlots++;
+                this.deferredSlot = null;
+            }
+            // Output may retry a deferred slot but must never drive a new one.
+            if (fromOutput && this.deferredSlot !== 'encoder') return;
+            if (this.deferredSlot) {
+                if (this.deferredSlot === 'encoder' && !fromOutput) return;
+                if (this.deferredSlot === 'capture' && this.captureFrames === this.lastHighRateFrame) return;
+                this.deferredSlot = null;
+                elapsedSlots = 1;
             }
             if (elapsedSlots < 1) return;
 
@@ -1165,8 +1169,15 @@
             const pendingLimit = probing ? PIPELINE_PROBE_LIMIT : !this.encoderWarm ? priming
                 : Math.max(this.codecDepth + (this.overloaded ? 2 : 5),
                     this.overloaded ? Math.max(2, priming) : ENCODER_QUEUE_LIMIT + 2);
+            const highRateCapture = this.fps > 60 && this.captureReader && this.latestCapture
+                && !this.canvasOnly && now - this.captureAt < 250;
             if (this.pendingTimestamps.length >= pendingLimit) {
-                if (this.encoderWarm) this.encoderSkipped += elapsedSlots;
+                if (this.encoderWarm && !this.overloaded && highRateCapture) {
+                    this.encoderSkipped += elapsedSlots - 1;
+                    this.deferredSlot = 'encoder';
+                } else if (this.encoderWarm) {
+                    this.encoderSkipped += elapsedSlots;
+                }
                 return;
             }
 
@@ -1181,12 +1192,11 @@
             // Only the display track reader counts captured frames. Gecko's
             // playback counters can freeze at zero on a covered preview even
             // while VideoFrame(video) continues returning fresh pixels.
-            if (this.fps > 60 && this.captureReader && this.latestCapture
-                    && !this.canvasOnly && now - this.captureAt < 250) {
+            if (highRateCapture) {
                 if (this.captureFrames === this.lastHighRateFrame && !this.forceKeyframe
                         && now - this.lastHighRateAt < 15) {
                     this.unchangedSlots += elapsedSlots - 1;
-                    this.waitingForCapture = true;
+                    this.deferredSlot = 'capture';
                     return;
                 }
                 this.lastHighRateFrame = this.captureFrames;
@@ -2013,7 +2023,7 @@
             this.encoderWarm = false;
             const interval = 1000 / this.fps;
             this.lastVideoSlot = -1;
-            this.waitingForCapture = false;
+            this.deferredSlot = null;
             this.lastKeyAt = 0;
             this.frameIndex = 0;
 
