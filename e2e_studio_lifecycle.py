@@ -71,8 +71,31 @@ def main():
         pick.click()
         start.click()
         expect(stop).to_be_visible()
+        panel = page.locator('#sender-diagnostics')
+        page.evaluate("""() => {
+            pubs[0].getStats = () => ({
+                captureFps:null, submittedFps:28, fps:27, targetFps:30,
+                videoChunks:100, encodeDelayMs:32, inFlight:2, encoderQueue:1, heldFrames:0,
+                requestedBitrate:12000000, targetBitrate:4400000, bitrateChanges:2,
+                queuedBytes:96000, pendingAckMs:137, uploadRetries:0,
+                encoderSkipped:12, scheduleSkipped:3, uploadSkipped:7, captureSkipped:1,
+                droppedVideo:4, serverDropped:5, droppedAudio:0, unchangedSlots:6, encoderRestarts:0
+            });
+        }""")
+        expect(panel).to_be_visible()
+        panel.locator('summary').press('Enter')
+        snapshot = panel.locator('#sender-snapshot')
+        expect(snapshot).to_be_visible()
+        for value in ('source unavailable · submitted 28.0 · encoded 27.0',
+                      '32 ms · in flight 2', '4.40 Mbps of 12.00 Mbps · changes 2',
+                      '96000 bytes · pending batch age 137 ms',
+                      'capture 1 · deadlines 3 · encoder 2 · upload 7',
+                      'browser video 4 · relay video 5'):
+            expect(snapshot).to_contain_text(value)
         page.evaluate("pubs[0].opts.onEvent('error',{message:'Upload interrupted'})")
         expect(badge).to_have_text('Failed')
+        expect(panel).to_be_hidden()
+        expect(snapshot).to_be_empty()
         expect(start).to_be_enabled(timeout=1000)
         assert page.evaluate("mic.readyState === 'ended' && source.readyState === 'live'")
         expect(mic).to_be_checked()

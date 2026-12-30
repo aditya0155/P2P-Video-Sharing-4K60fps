@@ -678,6 +678,9 @@
             this.statusFailures = 0;
             this.statusPolling = false;
             this.statsAt = 0;
+            this.statsCaptured = 0;
+            this.statsSubmitted = 0;
+            this.bitrateChanges = 0;
             this.statsFrames = 0;
             this.statsBytes = 0;
             this.encoderConfig = null;
@@ -1093,6 +1096,7 @@
                     this.uploadRate, this.audioEnabled);
                 const projected = (next.bytes - prior.bytes) * 8 * this.fps / produced;
                 if (projected < target * 1.4) return false;
+                if (target !== this.bitrate) this.bitrateChanges++;
                 this.bitrate = target;
                 this.lastAdaptAt = this.lastRaiseAt = now;
             } else if (cause !== 'encoder') return false;
@@ -1639,6 +1643,7 @@
                 return false;
             }
             this.encoderConfig = Object.assign({}, this.encoderConfig, { bitrate });
+            if (bitrate !== this.bitrate) this.bitrateChanges++;
             this.bitrate = bitrate;
             // A reconfigure can leave the reference chain ambiguous; the next
             // frame is a cheap place to re-anchor it.
@@ -2280,12 +2285,24 @@
             const frames = this.videoChunks - this.statsFrames;
             const bytes = this.videoBytes + this.audioBytes;
             const bytesDelta = bytes - this.statsBytes;
+            // Use the same sample window for all three stages. The preview
+            // fallback has no track reader, so source cadence is unknown.
+            const captured = this.captureFrames - this.statsCaptured;
+            const submitted = this.frameIndex - this.statsSubmitted;
+            this.statsCaptured = this.captureFrames;
+            this.statsSubmitted = this.frameIndex;
             this.statsAt = now;
             this.statsFrames = this.videoChunks;
             this.statsBytes = bytes;
 
             return {
+                captureFps: this.captureReader ? captured / seconds : null,
+                submittedFps: submitted / seconds,
                 fps: frames / seconds,
+                requestedBitrate: this.requestedBitrate,
+                bitrateChanges: this.bitrateChanges,
+                heldFrames: this.rateFrames.length,
+                pendingAckMs: this.pendingAck ? Math.round(now - this.pendingAck.startedAt) : null,
                 bitrate: (bytesDelta * 8) / seconds,
                 targetBitrate: this.bitrate,
                 uploadRate: this.uploadRate * 8,

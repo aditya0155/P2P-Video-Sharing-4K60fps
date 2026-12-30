@@ -156,6 +156,8 @@ document.addEventListener('DOMContentLoaded', () => {
     const meterResolution = document.getElementById('meter-resolution');
     const meterCodec = document.getElementById('meter-codec');
     const meterDropped = document.getElementById('meter-dropped');
+    const diagnostics = document.getElementById('sender-diagnostics');
+    const snapshot = document.getElementById('sender-snapshot');
     const meterKeyframes = document.getElementById('meter-keyframes');
 
     const toast = document.getElementById('studio-toast');
@@ -353,6 +355,11 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function resetMeters() {
+        if (diagnostics) {
+            diagnostics.hidden = true;
+            diagnostics.open = false;
+            snapshot.textContent = '';
+        }
         if (meterBitrate) meterBitrate.textContent = '0 kbps';
         if (meterFps) {
             meterFps.textContent = '0';
@@ -1487,10 +1494,25 @@ document.addEventListener('DOMContentLoaded', () => {
             pressureNote.hidden = !cause;
             if (cause) pressureNote.textContent = `${Math.round(stats.fps)} of ${stats.targetFps} fps. ${cause}`;
         }
+        const codecSkipped = (stats.encoderSkipped || 0) - upload - scheduling;
+        if (diagnostics && Number.isFinite(stats.submittedFps)) {
+            diagnostics.hidden = false;
+            const source = stats.captureFps == null ? 'unavailable' : stats.captureFps.toFixed(1);
+            const ack = stats.pendingAckMs == null ? '—' : `${stats.pendingAckMs} ms`;
+            snapshot.textContent = [
+                `FPS · source ${source} · submitted ${stats.submittedFps.toFixed(1)} · encoded ${stats.fps.toFixed(1)} · target ${stats.targetFps}`,
+                `Smoothed output age ${stats.videoChunks ? stats.encodeDelayMs + ' ms' : '—'} · in flight ${stats.inFlight} · encoder queue ${stats.encoderQueue} · held for rate change ${stats.heldFrames}`,
+                `Video target ${formatBitrate(stats.targetBitrate)} of ${formatBitrate(stats.requestedBitrate)} · changes ${stats.bitrateChanges}`,
+                `Waiting to upload ${stats.queuedBytes} bytes · pending batch age ${ack} · retries ${stats.uploadRetries}`,
+                `Skipped since start · capture ${stats.captureSkipped} · deadlines ${scheduling} · encoder ${codecSkipped} · upload ${upload}`,
+                `Dropped since start · browser video ${stats.droppedVideo} · relay video ${stats.serverDropped} · browser audio ${stats.droppedAudio}`,
+                `Intervals without a new picture ${stats.unchangedSlots} · encoder restarts ${stats.encoderRestarts}`
+            ].join('\n');
+        }
         if (meterDropped) {
             meterDropped.textContent = String(dropped);
             meterDropped.title = `${stats.droppedVideo || 0} dropped by the browser, `
-                + `${(stats.encoderSkipped || 0) - upload - scheduling} skipped by the encoder, `
+                + `${codecSkipped} skipped by the encoder, `
                 + `${upload} waiting for upload, ${scheduling} missed deadlines, `
                 + `${stats.captureSkipped || 0} missing capture frames, `
                 + `${stats.unchangedSlots || 0} intervals without a new picture, `
