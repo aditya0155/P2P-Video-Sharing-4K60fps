@@ -6,7 +6,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from windows_studio import AUD, PCM_SIZE, RATES, Relay, Speakers, VideoClock, access_units, broadcast, encoder_command, packet
+from windows_studio import AUD, PCM_SIZE, RATES, Relay, Speakers, StudioProgress, VideoClock, access_units, broadcast, encoder_command, packet
 
 
 class WindowsStudioTests(unittest.TestCase):
@@ -122,6 +122,106 @@ class WindowsStudioTests(unittest.TestCase):
         self.assertEqual((second['uptimeMs'], second['intervalMs']), (2500, 1000))
         self.assertEqual(second['maxPtsGapMs'], 8.3)
         self.assertEqual(batches, [packet(1, 1, frame), packet(1, 8334, frame) + packet(1, 16001, frame)])
+
+    def test_dialog_samples_pending_upload_and_counts_each_ack_once(self):
+        for cancel in (False, True):
+            with self.subTest(cancel=cancel):
+                self._poll_held_upload(cancel)
+
+    def _poll_held_upload(self, cancel):
+        stop, sending, parsed = threading.Event(), threading.Event(), threading.Event()
+        release, second = threading.Event(), threading.Event()
+        progress = StudioProgress()
+        events, errors = [], []
+        now = 1_000_000_000
+        frame = AUD + b'abc'
+        first_batch = packet(1, 1, frame) + packet(2, 1, bytes(PCM_SIZE))
+
+        def chunks():
+            yield frame + AUD
+            self.assertTrue(sending.wait(3))
+            yield b'abc' + frame + AUD
+            parsed.set()
+            self.assertTrue(stop.wait(3))
+            yield b''
+
+        pipe = chunks()
+
+        def send(batch, count, signal):
+            if relay.batch == 0:
+                self.assertEqual(count, 2)
+                self.assertEqual(batch, first_batch)
+                sending.set()
+                self.assertTrue(release.wait(3))
+                if not signal.is_set():
+                    relay.batch = 1
+                    relay.dropped = 0
+            else:
+                second.set()
+                self.assertTrue(signal.wait(3))
+
+        def worker():
+            try:
+                broadcast('mock', 1080, 12, 0, True, stop, lambda line: None, 120,
+                          command=['fixture'], telemetry=events.append, progress=progress)
+            except Exception as error:
+                errors.append(error)
+
+        with patch('windows_studio.Relay') as factory, patch('windows_studio.time') as clock, \
+                patch('windows_studio.subprocess') as process, patch('windows_studio.Speakers') as audio:
+            audio.return_value.open.return_value = 'mock'
+            audio.return_value.take.return_value = bytes(PCM_SIZE)
+            relay = factory.return_value
+            relay.batch = relay.retries = 0
+            relay.dropped = None
+            relay.session = {'videoEncoder': 'copy'}
+            relay.send.side_effect = send
+            process.Popen.return_value.stdout.read1.side_effect = lambda size: next(pipe)
+            clock.monotonic_ns.side_effect = lambda: now
+            clock.monotonic.side_effect = lambda: now / 1e9
+            thread = threading.Thread(target=worker)
+            self.assertIsNone(progress.sample())
+            thread.start()
+            try:
+                self.assertTrue(parsed.wait(3))
+                for index in (1, 2):
+                    now += 1_000_000_000
+                    row = progress.sample()
+                    self.assertEqual(row['parsedFps'], 3 if index == 1 else 0)
+                    self.assertEqual((row['queued'], row['pendingFrames']), (2, 1))
+                    self.assertEqual((row['fps'], row['bitrate'], row['acknowledgedFrames']), (0, 0, 0))
+                    self.assertEqual(row['pendingAckMs'], index * 1000)
+                    for key in ('lastAckAgeMs', 'maxAckMs', 'relayDroppedTotal'):
+                        self.assertIsNone(row[key])
+                    self.assertIsNone(progress.sample())
+                    self.assertEqual(events, [])
+                if not cancel:
+                    release.set()
+                    self.assertTrue(second.wait(3))
+                    now += 1_000_000_000
+                    row = progress.sample()
+                    self.assertEqual((row['fps'], row['acknowledgedFrames'], row['pendingFrames']), (1, 1, 2))
+                    self.assertEqual(row['bitrate'], len(first_batch) * 8)
+                    self.assertEqual((row['maxAckMs'], row['lastAckAgeMs']), (2000, 1000))
+                    self.assertEqual(row['relayDroppedTotal'], 0)
+                    now += 1_000_000_000
+                    row = progress.sample()
+                    self.assertEqual((row['fps'], row['bitrate'], row['acknowledgedFrames']), (0, 0, 0))
+                    self.assertEqual((row['lastAckAgeMs'], row['pendingAckMs']), (2000, 2000))
+                    self.assertIsNone(row['maxAckMs'])
+            finally:
+                stop.set()
+                release.set()
+                thread.join(3)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(errors, [])
+            self.assertEqual([event['type'] for event in events], [] if cancel else ['live', 'level'])
+            audio.return_value.close.assert_called_once()
+            relay.close.assert_called_once()
+            process.Popen.return_value.stdout.close.assert_called_once()
+            now += 1_000_000_000
+            self.assertIsNone(progress.sample())
+            self.assertIsNone(progress.queue)
 
     def test_remote_destination_must_be_https(self):
         for address in ('http://example.org', 'https://example.org/path', 'https://name@example.org'):

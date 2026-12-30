@@ -269,29 +269,49 @@ def main():
         page.evaluate("send({type:'approved'})")
         expect(badge).to_have_text('Connecting')
         assert page.evaluate("source.readyState === 'ended'")
+        page.evaluate("""() => {
+            Object.defineProperty(navigator, 'clipboard', {value:{
+                writeText: async text => { window.nativeReport = text; }
+            }});
+            send({type:'stats', fps:0, acknowledgedFrames:0, parsedFps:119, queued:118,
+                  bitrate:0, intervalMs:1000, uptimeMs:1000, pendingFrames:1, pendingAckMs:990,
+                  lastAckAgeMs:null, maxAckMs:null, dropped:0, relayDroppedTotal:null});
+        }""")
+        panel.locator('summary').press('Enter')
+        expect(badge).to_have_text('Connecting')
+        expect(snapshot).to_contain_text('Pending upload age 990 ms')
+        expect(snapshot).to_contain_text('last acknowledgement none yet')
+        expect(snapshot).to_contain_text('none completed')
+        button.click()
+        expect(panel.locator('#copy-result')).to_have_text('Copied 1 sample.')
+        pending = list(csv.DictReader(page.evaluate('nativeReport').splitlines()))[0]
+        assert pending['pendingAckMs'] == '990' and pending['pendingFrames'] == '1'
+        assert pending['acknowledgedFrames'] == pending['acknowledgedFps'] == pending['acknowledgedBps'] == '0'
+        assert pending['lastAckAgeMs'] == pending['maxAckMs'] == pending['relayDroppedTotal'] == ''
         page.evaluate("""send({type:'live',width:1920,height:1080,encoder:'copy'});
             send({type:'level',percent:42});
             send({type:'stats',fps:117,bitrate:9000000,dropped:2,queued:4})""")
         expect(badge).to_have_text('Live')
         expect(page.locator('#meter-fps')).to_have_text('117')
-        panel.locator('summary').press('Enter')
         expect(snapshot).to_contain_text('H.264 read from FFmpeg unavailable')
         expect(snapshot).to_contain_text('relay drops 2')
         page.evaluate("""() => {
-            Object.defineProperty(navigator, 'clipboard', {value:{
-                writeText: async text => { window.nativeReport = text; }
-            }});
             send({type:'stats', fps:95, parsedFps:119, queued:28, bitrate:8200000,
                   intervalMs:1100, uptimeMs:2100, maxQueueWaitMs:214, maxPtsGapMs:16.7,
-                  maxAckMs:350, retriesTotal:1, dropped:0, relayDroppedTotal:null});
+                  maxAckMs:350, pendingAckMs:null, pendingFrames:0, lastAckAgeMs:0, retriesTotal:1, dropped:0, relayDroppedTotal:null});
         }""")
         expect(snapshot).to_contain_text('H.264 read from FFmpeg 119 · acknowledged 95')
         expect(snapshot).to_contain_text('relay drops unavailable')
         expect(snapshot).to_contain_text('wait before upload 214 ms')
         expect(page.locator('#meter-dropped')).to_have_text('—')
         button.click()
-        expect(panel.locator('#copy-result')).to_have_text('Copied 2 samples.')
+        expect(panel.locator('#copy-result')).to_have_text('Copied 3 samples.')
+        expect(snapshot).to_contain_text('Pending upload age none')
+        expect(snapshot).to_contain_text('last acknowledgement 0 ms ago')
         rows = list(csv.DictReader(page.evaluate('nativeReport').splitlines()))
+        assert rows.pop(0) == pending
+        assert rows[0]['pendingAckMs'] == rows[0]['lastAckAgeMs'] == ''
+        assert rows[1]['pendingAckMs'] == '' and rows[1]['lastAckAgeMs'] == '0'
         assert rows[0]['parsedFps'] == '' and rows[0]['relayDroppedTotal'] == '2'
         assert rows[1]['sourceFps'] == rows[1]['submittedFps'] == rows[1]['relayDroppedTotal'] == ''
         assert rows[1]['maxAckMs'] == '350' and rows[1]['acknowledgedFps'] == '95'
