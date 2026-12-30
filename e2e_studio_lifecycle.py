@@ -6,6 +6,8 @@ from urllib.parse import urlsplit
 
 from playwright.sync_api import sync_playwright, expect
 
+from analyze_sender import analyze
+
 ROOT = Path(__file__).resolve().parent
 URL = 'http://127.0.0.1/streaming/studio'
 
@@ -108,6 +110,9 @@ def main():
         button.press('Enter')
         expect(panel.locator('#copy-result')).to_have_text('Copied 15 samples.')
         report = page.evaluate('copies[0]')
+        summary = analyze(report)
+        assert summary.startswith('Browser') and 'sourceFps  unavailable' in summary
+        assert 'queuedBytes  96000 / 96000 / 96000' in summary
         rows = list(csv.DictReader(report.splitlines()))
         assert len(rows) == 15 and float(rows[0]['uptimeMs']) >= 6000
         assert all(value == '' or value.replace('.', '', 1).isdigit()
@@ -308,7 +313,10 @@ def main():
         expect(panel.locator('#copy-result')).to_have_text('Copied 3 samples.')
         expect(snapshot).to_contain_text('Pending upload age none')
         expect(snapshot).to_contain_text('last acknowledgement 0 ms ago')
-        rows = list(csv.DictReader(page.evaluate('nativeReport').splitlines()))
+        report = page.evaluate('nativeReport')
+        summary = analyze(report)
+        assert summary.startswith('Windows native') and 'Insufficient evidence' in summary
+        rows = list(csv.DictReader(report.splitlines()))
         assert rows.pop(0) == pending
         assert rows[0]['pendingAckMs'] == rows[0]['lastAckAgeMs'] == ''
         assert rows[1]['pendingAckMs'] == '' and rows[1]['lastAckAgeMs'] == '0'
