@@ -685,6 +685,7 @@
             this.uploadWindowBytes = 0;
             this.uploadWindowMs = 0;
             this.uploadSamples = 0;
+            this.uploadWindowBacklog = false;
             this.uploadRetries = 0;
             this.recoveredAcks = 0;
             this.idleRetries = 0;
@@ -1421,12 +1422,20 @@
         // idles while the encoder produces the next frames, so a healthy
         // 4 Mbps stream always looks like a 4 Mbps link and the adaptation
         // walks the bitrate down until the picture collapses.
-        _noteUpload(bytes, elapsedMs) {
+        _noteUpload(bytes, elapsedMs, queuedAtSend = 0) {
             if (!(bytes > 0) || !(elapsedMs > 0)) return;
             const now = performance.now();
             this.uploadWindowBytes += bytes;
             this.uploadWindowMs += elapsedMs;
             this.uploadSamples += 1;
+            // On a remote page one round trip can produce over 150 ms of
+            // media. If every POST empties the queue, its measured rate is
+            // often just the media rate. Still react to a batch nearing its
+            // limit or a queue approaching the video shedding threshold.
+            if (this.remote && (queuedAtSend > 0 || this.queue.bytes >= Math.min(
+                    this.batchBytes, this._videoQueueLimit() / 2))) {
+                this.uploadWindowBacklog = true;
+            }
             if (this.uploadWindowMs < ADAPT_MIN_WINDOW_MS
                     || this.uploadWindowBytes < ADAPT_MIN_BYTES) {
                 return;
@@ -1436,6 +1445,8 @@
             this.uploadRate = this.uploadRate
                 ? (this.uploadRate * (1 - UPLOAD_RATE_ALPHA)) + (sample * UPLOAD_RATE_ALPHA)
                 : sample;
+            const backlog = this.uploadWindowBacklog;
+            this.uploadWindowBacklog = false;
             this.uploadWindowBytes = 0;
             this.uploadWindowMs = 0;
             this.batchBytes = this._batchLimit();
@@ -1448,6 +1459,7 @@
             this.pendingRate = null;
             if (next === this.bitrate) return;
             const lowering = next < this.bitrate;
+            if (lowering && this.remote && !backlog) return;
             if (lowering && this.queue.bytes < Math.min(this._videoQueueLimit() / 2,
                     (this.bitrate / 8 + (this.audioEnabled ? PCM_BYTES_PER_SEC : 0)) * 0.15)) return;
             // Lower quickly, raise slowly: a brief tunnel burst must not push
@@ -1520,6 +1532,7 @@
                     this.batchBytes, BATCH_DELAY_MS, () => this._waitForBatchDelay(BATCH_DELAY_MS));
                 if (!batch || !this.running || !this.session) return;
 
+                const queuedAtSend = this.queue.bytes;
                 const blob = new global.Blob(batch.map((item) => item.data));
                 const abort = new AbortController();
                 this.pumpAbort = abort;
@@ -1614,7 +1627,7 @@
                     return;
                 }
 
-                if (!pending?.stalled) this._noteUpload(blob.size, performance.now() - startedAt);
+                if (!pending?.stalled) this._noteUpload(blob.size, performance.now() - startedAt, queuedAtSend);
                 if (sequenced) batchId++;
                 else {
                     try { accepted = JSON.parse(text); } catch (err) { /* older relay */ }
@@ -2016,6 +2029,7 @@
             this.uploadWindowBytes = 0;
             this.uploadWindowMs = 0;
             this.uploadSamples = 0;
+            this.uploadWindowBacklog = false;
             this.pendingRate = null;
             this.lastAdaptAt = 0;
             this.lastRaiseAt = 0;
